@@ -15,7 +15,7 @@ Nowy kod OpenGenTree żyje w osobnych miejscach (`src/ogt/`, `scripts/ogt/`, `do
 | `src/name-search.ts` | `searchableSurnames` dodaje nazwiska mężów i ojca (`derivedSurnames` z `src/ogt/search-names.ts`) | OGT-061 |
 | `src/person-name.ts` | `setShownSurnameFallback`: osoba bez nazwiska i bez nazwiska po ślubie wyświetla nazwisko podane przez OpenGenTree (ostatni mąż, `src/ogt/married-name.ts`); bez ustawionego hooka zachowanie Stroma bez zmian | OGT-061 |
 | `src/person-picker.ts` | lista wyników: dopisek „po mężu / z domu / mąż / ojciec” (`personContextLine`) — od 3.36.0 w `matchHtml`, jako zapas, gdy Strom nie pokazuje własnego dopisku ani trafienia z wyszukiwania pełnotekstowego | OGT-061 |
-| `src/windows/window-title.ts` | `appTitleName` zwraca `BRAND_NAME` („OpenGenTree”, „OpenGenTree Beta”) zamiast „Strom” — Strom 3.36 ustawia tytuł okna sam, przy każdej zmianie drzewa | OGT-070 |
+| `src/windows/window-title.ts` | `appTitleName` zwraca `BRAND_NAME` („OpenGenTree”, „OpenGenTree Beta”) zamiast „Strom” — Strom 3.36 ustawia tytuł okna sam, przy każdej zmianie drzewa; oczekiwania w `src/windows/__tests__/window-title.test.ts` i `section-window.test.ts` zmienione na „OpenGenTree” | OGT-070 |
 | `.gitignore` | `/public/` (katalog generowany) | OGT-009 |
 | `.github/workflows/deploy.yml` | **usunięty**: publikował na GitLab autora i tworzył jego wydania; zastępuje go `.github/workflows/ci.yml` (sprawdzenia bez publikacji) | OGT-009 |
 

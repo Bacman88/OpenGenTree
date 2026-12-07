@@ -11,6 +11,7 @@ import { describe, it, expect } from 'vitest';
 import type { TreeId } from '../../types.js';
 import { OVERVIEW_SECTION_KEYS, overviewSectionKey, parseSatelliteParams, satelliteUrl } from '../window-role.js';
 import {
+// OGT-070: the app's name in titles is OpenGenTree (src/windows/window-title.ts)
     SECTION_BOUNDS_KEY, SECTION_WINDOW_SIZE, boundsOnScreen, placeSectionWindow, rememberSectionBounds, rememberedSectionBounds,
 } from '../section-window-place.js';
 import { placeNextTo, type ScreenGeometry } from '../window-registry.js';
@@ -97,12 +98,12 @@ describe('where a section\'s window opens (P2)', () => {
 describe('the section window\'s title (K1.2)', () => {
     it('"{section} · Research overview · {tree} – Strom"; without a tree "{section} · Research overview – Strom"', () => {
         expect(windowTitle({ role: 'satellite', kind: 'overview', treeName: 'Vrtišek', beta: false, section: 'Diary' }))
-            .toBe('Diary · Research overview · Vrtišek – Strom');
+            .toBe('Diary · Research overview · Vrtišek – OpenGenTree');
         expect(windowTitle({ role: 'satellite', kind: 'overview', treeName: '', beta: true, section: 'Queue' }))
-            .toBe('Queue · Research overview – Strom Beta');
+            .toBe('Queue · Research overview – OpenGenTree Beta');
         // The whole overview's window: as before.
         expect(windowTitle({ role: 'satellite', kind: 'overview', treeName: 'Vrtišek', beta: false, section: null }))
-            .toBe('Research overview – Vrtišek – Strom');
+            .toBe('Research overview – Vrtišek – OpenGenTree');
     });
 });
 
