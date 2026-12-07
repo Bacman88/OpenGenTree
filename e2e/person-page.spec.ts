@@ -59,10 +59,44 @@ async function seedFisek(page: Page, s1: Record<string, unknown> = {}): Promise<
 
 const win = (page: Page) => page.locator('#person-page-modal');
 
+/** Windows under Full details (spec 151 §5, §6: they follow the protection) – for tests that look at the living's details. */
+async function fullDataWindows(page: Page): Promise<void> {
+    await page.evaluate(() => window.Strom.SettingsManager.setOutputPrivacy('full'));
+}
+
+/** The window's protection of the living from its bar (spec 151 §6): the popover's block, then closed. */
+async function windowPrivacy(page: Page, mode: 'full' | 'initials' | 'minimal' | 'anonymous'): Promise<void> {
+    await win(page).locator('.pp-head .pv-compact').click();
+    await page.locator('.pv-pop input[name="pv-pop"][value="' + mode + '"]').check();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.pv-pop')).toHaveCount(0);
+}
+
 async function openPageFromMenu(page: Page, name = 'Jan'): Promise<void> {
     await card(page, name).click();
     await page.locator('.context-menu .context-menu-header--page').click();
     await expect(win(page)).toBeVisible();
+}
+
+/** The fan's sectors under its visible zoom buttons (a grid of points over each, the gap around them too). */
+function underButtons(fan: Locator): Promise<string[]> {
+    return fan.evaluate((el) => {
+        const hits = new Set<string>();
+        for (const btn of el.querySelectorAll<HTMLElement>('.pp-anc-zoom, .pp-anc-zbtn')) {
+            const r = btn.getBoundingClientRect();
+            if (!r.width || getComputedStyle(btn).display === 'none') continue;
+            for (let i = 0; i <= 12; i++) {
+                for (let j = 0; j <= 6; j++) {
+                    const x = r.left - 4 + (r.width + 8) * i / 12, y = r.top - 4 + (r.height + 8) * j / 6;
+                    for (const hit of document.elementsFromPoint(x, y)) {
+                        const s = hit.closest('.fan-sector');
+                        if (s && el.contains(s)) hits.add(s.getAttribute('data-fan-key') ?? '?');
+                    }
+                }
+            }
+        }
+        return [...hits];
+    });
 }
 
 test.describe('desktop', () => {
@@ -151,7 +185,8 @@ test.describe('desktop', () => {
         await openPageFromMenu(page);
         const w = win(page);
         await w.locator('.pp-more').click();
-        await expect(w.locator('.pp-menu-item:visible')).toHaveText(['Edit person', 'Focus in tree']);
+        // The person's family on top (spec 164 §8): selected in the view the page came from.
+        await expect(w.locator('.pp-menu-item:visible')).toHaveText([/^Family\s*selects the family in the view the page came from\s*\d+$/, 'Edit person', 'Focus in tree', 'Give a family tree…']);
         await w.locator('[data-pp-menu="edit"]').click();
         const editor = page.locator('#person-modal');
         await expect(editor).toBeVisible();
@@ -163,11 +198,11 @@ test.describe('desktop', () => {
         await page.keyboard.press('Escape');
         await expect(w).toHaveCount(0);
 
-        // A locked person.
+        // A locked person: no Edit; Give a family tree… stays (it does not change the person).
         await page.evaluate(() => window.Strom.UI.runPersonMenuAction('jan' as never, 'toggle-lock'));
         await openPageFromMenu(page);
         await w.locator('.pp-more').click();
-        await expect(w.locator('.pp-menu-item:visible')).toHaveText(['Focus in tree']);
+        await expect(w.locator('.pp-menu-item:visible')).toHaveText([/^Family/, 'Focus in tree', 'Give a family tree…']);
         await page.keyboard.press('Escape');
         await page.keyboard.press('Escape');
         await expect(w).toHaveCount(0);
@@ -177,7 +212,8 @@ test.describe('desktop', () => {
         await page.evaluate(() => { window.Strom.DataManager.isReadOnly = () => true; });
         await openPageFromMenu(page);
         await w.locator('.pp-more').click();
-        await expect(w.locator('.pp-menu-item:visible')).toHaveText(['Focus in tree']);
+        // Selecting the family changes no data: offered in a read-only view too.
+        await expect(w.locator('.pp-menu-item:visible')).toHaveText([/^Family/, 'Focus in tree']);
         // Focus in tree closes the window.
         await w.locator('[data-pp-menu="focus"]').click();
         await expect(w).toHaveCount(0);
@@ -196,7 +232,7 @@ test.describe('desktop', () => {
         await expect(dlg.locator('[data-ppx-media="images"]')).toBeChecked();
         await expect(dlg.locator('[data-ppx-group="sources"]')).toBeChecked();
         await expect(dlg.locator('[data-ppx-group="history"]')).toHaveCount(0);
-        await expect(dlg.locator('[data-ppx-privacy]')).toHaveCount(4);
+        await expect(dlg.locator('input[name="ppx-privacy"]')).toHaveCount(5);
         await expect(dlg.locator('.ppx-note', { hasText: 'Applies to living people only' })).toContainText('Evelina Mala');
         await expect(dlg.locator('#ppx-size-mb')).toContainText('MB');
         // Desktop: no Share.
@@ -307,26 +343,31 @@ test.describe('desktop', () => {
         await expect(w.locator('h1')).toContainText('Rosa Fiskova');
         await w.locator('.pp-save').click();
         const dlg = page.locator('#person-page-export-modal');
-        await expect(dlg.locator('[data-ppx-privacy]')).toHaveCount(4);
+        await expect(dlg.locator('input[name="ppx-privacy"]')).toHaveCount(5);
         // Nothing remembered yet: initials + birth year (K2.4).
-        await expect(dlg.locator('[data-ppx-privacy="initials"]')).toHaveAttribute('aria-checked', 'true');
+        await expect(dlg.locator('input[name="ppx-privacy"][value="initials"]')).toBeChecked();
         await expect(dlg.locator('.ppx-note', { hasText: 'Applies to living people only' })).toContainText('Evelina Mala');
         // The choice and the names it covers lead (after the file name): in view at the dialog's first height (1280 × 720),
         // not under the scroll area's fade.
         const inView = await dlg.evaluate((el) => {
             const body = el.querySelector('.modal-content')!.getBoundingClientRect();
-            const note = el.querySelector('.ppx-privacy + .ppx-note')!.getBoundingClientRect();
+            const note = el.querySelector('.ppx-who')!.getBoundingClientRect();
             return note.top >= body.top && note.bottom <= body.bottom - 24;
         });
         expect(inView).toBe(true);
-        // Sources and excerpts stay on: only the living lose them, the note says so (K2.7).
-        await expect(dlg.locator('#ppx-drops')).toBeVisible();
-        await expect(dlg.locator('#ppx-drops')).toContainText('for living people only');
+        // Sources and excerpts stay on: only the living lose them; the block's sentence says the deceased keep them
+        // (K2.7, spec 151 §6) and no note under the groups repeats it.
+        await expect(dlg.locator('.ppx-pv .pv-desc')).toContainText('deceased');
+        await expect(dlg.locator('#ppx-drops')).toHaveCount(0);
         await expect(dlg.locator('[data-ppx-group="sources"]')).toBeEnabled();
         await expect(dlg.locator('[data-ppx-media="images"]')).toBeChecked();
-        await dlg.locator('[data-ppx-privacy="full"]').click();
-        await expect(dlg.locator('#ppx-drops')).toBeHidden();
-        await dlg.locator('[data-ppx-privacy="initials"]').click();
+        // Remembered nothing: the Settings' default, said so.
+        await expect(dlg.locator('.ppx-pv .pv-origin')).toBeVisible();
+        const desc = await dlg.locator('.ppx-pv .pv-desc').textContent();
+        await dlg.locator('input[name="ppx-privacy"][value="full"]').check();
+        await expect(dlg.locator('.ppx-pv .pv-desc')).not.toHaveText(desc ?? '');
+        await expect(dlg.locator('.ppx-pv .pv-origin')).toHaveCount(0);
+        await dlg.locator('input[name="ppx-privacy"][value="initials"]').check();
         const [download] = await Promise.all([page.waitForEvent('download'), dlg.locator('[data-ppx="save"]').click()]);
         const html = readFileSync(await download.path(), 'utf-8');
         expect(html).toContain('Rosa');
@@ -343,14 +384,49 @@ test.describe('desktop', () => {
 
         // A remembered choice wins over the default, full data too.
         await w.locator('.pp-save').click();
-        await expect(dlg.locator('[data-ppx-privacy="initials"]')).toHaveAttribute('aria-checked', 'true');
-        await dlg.locator('[data-ppx-privacy="full"]').click();
+        await expect(dlg.locator('input[name="ppx-privacy"][value="initials"]')).toBeChecked();
+        await dlg.locator('input[name="ppx-privacy"][value="full"]').check();
         await Promise.all([page.waitForEvent('download'), dlg.locator('[data-ppx="save"]').click()]);
         await w.locator('.pp-save').click();
-        await expect(dlg.locator('[data-ppx-privacy="full"]')).toHaveAttribute('aria-checked', 'true');
+        await expect(dlg.locator('input[name="ppx-privacy"][value="full"]')).toBeChecked();
     });
 
-    test('a story in draft is on the page and in the file, marked as a draft', async ({ page }) => {
+    test('privacy memory: a page without living people remembers no mode; a stricter Settings wins over an old unchosen Initials (spec 151 N11)', async ({ page }) => {
+        await openApp(page);
+        await seedFisek(page);
+        await page.evaluate(() => window.Strom.SettingsManager.setOutputPrivacy('anonymous'));
+        const memory = () => page.evaluate(() => window.Strom.TreeManager.getPersonPageExport(window.Strom.DataManager.getCurrentTreeId()!));
+        const dlg = page.locator('#person-page-export-modal');
+        // Vaclav's page has no living person: no choice offered, none remembered by saving it.
+        await page.evaluate(() => window.Strom.UI.showPersonPage('otec' as never));
+        await win(page).locator('.pp-save').click();
+        await expect(dlg).toBeVisible();
+        await expect(dlg.locator('input[name="ppx-privacy"]')).toHaveCount(0);
+        await Promise.all([page.waitForEvent('download'), dlg.locator('[data-ppx="save"]').click()]);
+        await expect.poll(memory).toBeTruthy();
+        expect((await memory())?.privacy).toBeUndefined();
+        // Rosa's page (Evelina living): the stricter Settings, not an Initials nobody chose.
+        await page.evaluate(() => window.Strom.UI.showPersonPage('rosa' as never));
+        await win(page).locator('.pp-save').click();
+        await expect(dlg.locator('input[name="ppx-privacy"][value="anonymous"]')).toBeChecked();
+        await page.keyboard.press('Escape');
+        await expect(dlg).toHaveCount(0);
+        // An entry of 3.35 (Initials written by a page without living people, not marked as chosen): Settings still win.
+        await page.evaluate(() => window.Strom.TreeManager.setPersonPageExport(window.Strom.DataManager.getCurrentTreeId()!, {
+            groups: { history: true, childEvents: true, excerpts: true, materials: true, pdf: true, sources: true, research: true }, privacy: 'initials',
+        }));
+        await win(page).locator('.pp-save').click();
+        await expect(dlg.locator('input[name="ppx-privacy"][value="anonymous"]')).toBeChecked();
+        await expect(dlg.locator('.ppx-pv .pv-origin')).toBeVisible();
+        // Initials chosen by hand with a living person on the page: remembered, and they win next time.
+        await dlg.locator('input[name="ppx-privacy"][value="initials"]').check();
+        await Promise.all([page.waitForEvent('download'), dlg.locator('[data-ppx="save"]').click()]);
+        expect(await memory()).toMatchObject({ privacy: 'initials', privacyChosen: true });
+        await win(page).locator('.pp-save').click();
+        await expect(dlg.locator('input[name="ppx-privacy"][value="initials"]')).toBeChecked();
+    });
+
+    test('a story in draft is on the page, marked as a draft, and in the file as the story', async ({ page }) => {
         await openApp(page);
         await seedFisek(page);
         await page.evaluate(() => window.Strom.UI.showPersonPage('karel' as never));
@@ -362,10 +438,11 @@ test.describe('desktop', () => {
         const [download] = await Promise.all([page.waitForEvent('download'), dlg.locator('[data-ppx="save"]').click()]);
         const html = readFileSync(await download.path(), 'utf-8');
         expect(html).toContain('Karel kept the farm in Capkov.');
-        expect(html).toContain('<span class="pp-draft-tag">Draft</span>');
+        // The file prints a draft as the story, untagged (spec 145 T8, Milan 28. 11.).
+        expect(html).not.toContain('<span class="pp-draft-tag">');
     });
 
-    test('a couple’s story is told on the person page and in the file, with its own heading', async ({ page }) => {
+    test('a couple’s story is told on the person page and in the file, with its own heading (a draft marked in the app only)', async ({ page }) => {
         await openApp(page);
         await seedFisek(page);
         await page.evaluate(() => {
@@ -383,7 +460,8 @@ test.describe('desktop', () => {
         const [download] = await Promise.all([page.waitForEvent('download'), dlg.locator('[data-ppx="save"]').click()]);
         const html = readFileSync(await download.path(), 'utf-8');
         expect(html).toContain('Jan and Marie ran the farm at number 12.');
-        expect(html).toContain('<h3 class="pp-ch-title">Jan Fisek and Marie Dvorakova <span class="pp-draft-tag">Draft</span></h3>');
+        expect(html).toContain('<h3 class="pp-ch-title">Jan Fisek and Marie Dvorakova</h3>');
+        expect(html).not.toContain('<span class="pp-draft-tag">');
     });
 
     test('the contents list the story and mark the last section at the end; years end at one edge; folded sources keep their header', async ({ page, browser }) => {
@@ -448,12 +526,13 @@ test.describe('desktop', () => {
         await page.evaluate(() => window.Strom.UI.showPersonPage('karel' as never));
         await expect(win(page).locator('h1')).toContainText('Karel Fisek');
         await win(page).locator('.pp-save').click();
-        await expect(dlg.locator('[data-ppx-privacy]')).toHaveCount(0);
+        await expect(dlg.locator('input[name="ppx-privacy"]')).toHaveCount(0);
+        await expect(dlg.locator('.ppx-pv .pv-none')).toBeVisible();
         await Promise.all([page.waitForEvent('download'), dlg.locator('[data-ppx="save"]').click()]);
         await page.evaluate(() => window.Strom.UI.showPersonPage('rosa' as never));
         await expect(win(page).locator('h1')).toContainText('Rosa Fiskova');
         await win(page).locator('.pp-save').click();
-        await expect(dlg.locator('[data-ppx-privacy="initials"]')).toHaveAttribute('aria-checked', 'true');
+        await expect(dlg.locator('input[name="ppx-privacy"][value="initials"]')).toBeChecked();
     });
 
     test('person page 2: the summary, the open question, the people around, the gallery zooming in place', async ({ page }) => {
@@ -497,7 +576,9 @@ test.describe('desktop', () => {
         await seedFisek(page);
         const pdf = `data:application/pdf;base64,${Buffer.from('%PDF-1.4\n1 0 obj<</Type /Page>>endobj\n%%EOF').toString('base64')}`;
         await page.evaluate((pdf) => {
-            window.Strom.DataManager.getPerson('jan' as never)!.attachments = [{ id: 'a1', name: 'contract-1902.pdf', mimeType: 'application/pdf', dataUrl: pdf, sizeBytes: 60 }];
+            // Jan's only file (data v24: a record of the tree's media with his place).
+            const media = (window.Strom.DataManager.getData().media ??= {});
+            media.a1 = { id: 'a1', name: 'contract-1902.pdf', mimeType: 'application/pdf', dataUrl: pdf, sizeBytes: 60, places: [{ personId: 'jan' as never }] };
         }, pdf);
         await page.evaluate(() => window.Strom.UI.showPersonPage('jan' as never));
         const w = win(page);
@@ -546,11 +627,15 @@ test.describe('desktop', () => {
         await seedFisek(page);
         await page.evaluate(() => window.Strom.UI.showPersonPage('rosa' as never));
         const w = win(page);
-        // In the window the living child is named and opens her page.
+        // The window follows the protection too (spec 151 §6): nothing remembered, the Settings' default (initials).
+        const evaName = w.locator('.pp-ft [data-pp-person="eva"] .pp-ft-name, .pp-ft .pp-ft-card--living .pp-ft-name');
+        await expect(evaName.first()).toHaveText('E. M.');
+        // Full data in the bar: the living child is named in the window – for the window only.
+        await windowPrivacy(page, 'full');
         await expect(w.locator('.pp-ft [data-pp-person="eva"] .pp-ft-name')).toHaveText('Evelina Mala');
         await w.locator('.pp-save').click();
         const dlg = page.locator('#person-page-export-modal');
-        await expect(dlg.locator('[data-ppx-privacy="initials"]')).toHaveAttribute('aria-checked', 'true');
+        await expect(dlg.locator('input[name="ppx-privacy"][value="initials"]')).toBeChecked();
         const [download] = await Promise.all([page.waitForEvent('download'), dlg.locator('[data-ppx="save"]').click()]);
         const html = readFileSync(await download.path(), 'utf-8');
         for (const word of ['Evelina', 'Mala', 'Lhota', '1955-04-04']) expect(html).not.toContain(word);
@@ -582,6 +667,143 @@ test.describe('desktop', () => {
         await expect(page.locator('#tree-container')).toBeHidden();
         await expect(page.locator('.toolbar').first()).toBeHidden();
         await page.emulateMedia({ media: 'screen' });
+    });
+
+    test('the window\'s protection (spec 151 §6): the bar\'s choice before Print, print shows what the window does', async ({ page }) => {
+        await page.clock.setFixedTime(new Date('2026-06-15T12:00:00Z'));
+        await openApp(page);
+        await seedFisek(page);
+        const w = win(page);
+        // Karel's page has nobody living: no choice in the bar.
+        await page.evaluate(() => window.Strom.UI.showPersonPage('karel' as never));
+        await expect(w.locator('h1')).toContainText('Karel Fisek');
+        await expect(w.locator('.pp-head .pv-compact')).toBeHidden();
+        // Jan's has his living granddaughter: the choice stands before Print, the Settings' default (nothing remembered).
+        await page.evaluate(() => window.Strom.UI.showPersonPage('jan' as never));
+        await expect(w.locator('h1')).toContainText('Jan Fisek');
+        const btn = w.locator('.pp-head .pv-compact');
+        await expect(btn).toBeVisible();
+        await expect(btn).toContainText('Initials');
+        expect(await btn.evaluate((el) => el.nextElementSibling?.classList.contains('pp-print'))).toBe(true);
+        await btn.click();
+        const pop = page.locator('.pv-pop');
+        await expect(pop.locator('input[name="pv-pop"][value="initials"]')).toBeChecked();
+        await expect(pop.locator('.pv-origin')).toBeVisible();
+        await expect(pop.locator('.pv-pop-line')).toContainText('The window and its print follow this choice');
+        await page.keyboard.press('Escape');
+        await expect(pop).toHaveCount(0);
+        await expect(btn).toBeFocused();
+
+        // Print under the protection: the living granddaughter's name nowhere on the sheet.
+        await page.evaluate(() => { window.print = () => {}; });
+        await w.locator('.pp-print').click();
+        await page.emulateMedia({ media: 'print' });
+        let printed = await w.evaluate((el) => (el as HTMLElement).innerText);
+        expect(printed).toContain('Jan Fisek');
+        expect(printed).not.toContain('Evelina');
+        await expect(btn).toBeHidden();
+        // The sheet's footer says it is protected (the window's title and line, the mode, the page), for the print only.
+        const footer = (): Promise<string | null> => page.evaluate(() => document.getElementById('pp-print-footer')?.textContent ?? null);
+        expect(await footer()).toMatch(/@bottom-center \{ content: "Person page · Jan Fisek[^"]* · protected: Initials \+ birth year · page " counter\(page\);/);
+        await page.emulateMedia({ media: 'screen' });
+        await page.evaluate(() => window.dispatchEvent(new Event('afterprint')));
+        expect(await footer()).toBeNull();
+
+        // Full data for the window: shown and printed, never remembered for the saved page.
+        await windowPrivacy(page, 'full');
+        await expect(btn).toContainText('Full');
+        await w.locator('.pp-print').click();
+        await page.emulateMedia({ media: 'print' });
+        printed = await w.evaluate((el) => (el as HTMLElement).innerText);
+        expect(printed).toContain('Evelina Mala');
+        // Full details: nothing protected, no footer.
+        expect(await footer()).toBeNull();
+        await page.emulateMedia({ media: 'screen' });
+        await w.locator('.pp-save').click();
+        const dlg = page.locator('#person-page-export-modal');
+        await expect(dlg.locator('input[name="ppx-privacy"][value="initials"]')).toBeChecked();
+        // A choice remembered by saving is the next window's preset.
+        await dlg.locator('input[name="ppx-privacy"][value="minimal"]').check();
+        await Promise.all([page.waitForEvent('download'), dlg.locator('[data-ppx="save"]').click()]);
+        await expect(dlg).toBeHidden();
+        await page.evaluate(() => window.Strom.UI.closePersonPage());
+        await expect(w).toBeHidden();
+        await page.evaluate(() => window.Strom.UI.showPersonPage('jan' as never));
+        await expect(w.locator('.pp-head .pv-compact')).toContainText('Surname');
+        await w.locator('.pp-head .pv-compact').click();
+        await expect(page.locator('.pv-pop .pv-origin')).toContainText(/tree/i);
+    });
+
+    test('phone: the window\'s protection is the first item of ⋯, a sheet with the block', async ({ page }) => {
+        await page.setViewportSize({ width: 390, height: 844 });
+        await page.clock.setFixedTime(new Date('2026-06-15T12:00:00Z'));
+        await openApp(page);
+        await seedFisek(page);
+        const w = win(page);
+        await page.evaluate(() => window.Strom.UI.showPersonPage('jan' as never));
+        await expect(w.locator('h1')).toContainText('Jan Fisek');
+        await expect(w.locator('.pp-head .pv-compact')).toBeHidden();
+        await w.locator('.pp-more').click();
+        const first = w.locator('.pp-menu [role="menuitem"]:visible').first();
+        await expect(first).toHaveAttribute('data-pp-menu', 'privacy');
+        await expect(first).toContainText('Protecting living people');
+        await expect(first).toContainText('Initials');
+        await first.click();
+        const sheet = page.locator('.pv-sheet');
+        await expect(sheet).toBeVisible();
+        await expect(w.locator('.pp-body')).not.toContainText('Evelina');
+        await sheet.locator('input[name="pv-pop"][value="full"]').check();
+        await expect(w.locator('.pp-body')).toContainText('Evelina Mala');
+        const sw = await page.evaluate(() => document.documentElement.scrollWidth);
+        expect(sw).toBeLessThanOrEqual(390);
+        await page.keyboard.press('Escape');
+        await expect(sheet).toHaveCount(0);
+        // Nobody living on Karel's page: no such item.
+        await page.evaluate(() => window.Strom.UI.showPersonPage('karel' as never));
+        await expect(w.locator('h1')).toContainText('Karel Fisek');
+        await w.locator('.pp-more').click();
+        await expect(w.locator('.pp-menu [data-pp-menu="privacy"]')).toHaveCount(0);
+    });
+
+    test('Print waits for the images below the fold: none is printed as an empty frame', async ({ page }) => {
+        // Regression: the gallery's images load lazily; print() came before they did, the sheet had empty frames.
+        await page.route('**/pp-lazy-print.jpg', (route) => route.fulfill({
+            status: 200, contentType: 'image/jpeg', body: Buffer.from(IMG.slice(IMG.indexOf(',') + 1), 'base64'),
+        }));
+        await page.setViewportSize({ width: 1280, height: 420 });
+        await openApp(page);
+        await seedFisek(page);
+        await openPageFromMenu(page);
+        const w = win(page);
+        const gal = w.locator('#pp-sec-materials .pp-gal-img');
+        await expect(gal).toHaveCount(1);
+        // The gallery's image as one still to load: an address, far below the fold of a long page (the
+        // browser loads a lazy image only within a screenful or two of the view).
+        await gal.evaluate((el) => {
+            const far = document.createElement('div');
+            far.style.height = '9000px';
+            el.closest('#pp-sec-materials')!.before(far);
+            const img = document.createElement('img');
+            img.className = 'pp-gal-img';
+            img.loading = 'lazy';
+            img.alt = '';
+            img.src = '/pp-lazy-print.jpg';
+            el.replaceWith(img);
+        });
+        expect(await gal.evaluate((el) => (el as HTMLImageElement).loading)).toBe('lazy');
+        expect(await gal.evaluate((el) => (el as HTMLImageElement).complete)).toBe(false);
+        await page.evaluate(() => {
+            const g = window as unknown as { __printed?: { imgs: number; drawn: number } };
+            window.print = () => {
+                const imgs = [...document.querySelectorAll<HTMLImageElement>('#person-page-modal img')];
+                g.__printed = { imgs: imgs.length, drawn: imgs.filter((i) => i.complete && i.naturalWidth > 0).length };
+            };
+        });
+        await w.locator('.pp-print').click();
+        await expect.poll(() => page.evaluate(() => (window as unknown as { __printed?: unknown }).__printed ?? null)).not.toBeNull();
+        const printed = await page.evaluate(() => (window as unknown as { __printed: { imgs: number; drawn: number } }).__printed);
+        expect(printed.imgs).toBeGreaterThan(0);
+        expect(printed.drawn).toBe(printed.imgs);
     });
 
     test('paragraphs with their own spacing keep it in the window and the file (the notes, the sources\' intro, a couple chapter\'s foot)', async ({ page, browser }) => {
@@ -622,6 +844,9 @@ test.describe('desktop', () => {
         const w = win(page);
         const sec = w.locator('#pp-sec-ancestors');
         await expect(sec).toBeVisible();
+        // Jan has children: the two-way fan by default (157 P1); "Ancestors" brings the half circle of 1031.
+        await expect(sec.locator('.pp-anc-meta')).toHaveText(/^4 generations of ancestors · 2 generations of descendants · /);
+        await sec.locator('[data-pp-fan-shape="half"]').click();
         await expect(sec.locator('.pp-anc-meta')).toHaveText('4 generations · 2 people');
         await expect(w.locator('.pp-toc .pp-toc-link', { hasText: 'Ancestors' })).toHaveCount(1);
         const fan = sec.locator('.pp-anc-fan');
@@ -678,7 +903,21 @@ test.describe('desktop', () => {
             return b !== null;
         }).toBe(true);
         const fb = boxes[boxes.length - 1];
+        // The click opens the sector's menu (spec 158): who it is, their page first (Enter runs it).
         await page.mouse.click(fb.x + fb.width / 2, fb.y + fb.height / 2);
+        const menu = page.locator('.fan-menu');
+        await expect(menu.locator('.fan-menu-name')).toHaveText('Vaclav Fisek');
+        await expect(menu.locator('.fan-menu-sub')).toContainText('father');
+        await expect(menu.locator('[role="menuitem"]')).toHaveText(['Person page']);
+        await expect(menu.locator('[data-fan-menu="page"]')).toBeFocused();
+        // Esc closes it, the page stays.
+        await page.keyboard.press('Escape');
+        await expect(menu).toHaveCount(0);
+        await expect(w.locator('h1')).toContainText('Jan Fisek');
+        await page.mouse.click(fb.x + fb.width / 2, fb.y + fb.height / 2);
+        await expect(menu).toBeVisible();
+        await page.keyboard.press('Enter');
+        await expect(menu).toHaveCount(0);
         await expect(w.locator('h1')).toContainText('Vaclav Fisek');
         // The father has no known parent: no Ancestors section.
         await expect(w.locator('#pp-sec-ancestors')).toHaveCount(0);
@@ -689,6 +928,7 @@ test.describe('desktop', () => {
         const cb = (await focus.boundingBox())!;
         await page.mouse.click(cb.x + cb.width / 2, cb.y + cb.height * 0.75);
         await page.waitForTimeout(400);
+        await expect(page.locator('.fan-menu')).toHaveCount(0);
         await expect(w.locator('h1')).toContainText('Jan Fisek');
         await expect(w.locator('.pp-back')).toBeHidden();
 
@@ -715,6 +955,88 @@ test.describe('desktop', () => {
         await expect(psec.locator('[data-fan-zoom-hint]')).toBeHidden();
         expect(await psec.evaluate((el) => getComputedStyle(el).breakInside)).toBe('avoid');
         await page.emulateMedia({ media: 'screen' });
+    });
+
+    test('the fan (157 P1): two-way by family lines for a person with children; the switch is remembered; the saved page and print draw the choice', async ({ page, browser }) => {
+        await openApp(page);
+        await seedFisek(page);
+        await fullDataWindows(page);
+        await openPageFromMenu(page);
+        const w = win(page);
+        const sec = w.locator('#pp-sec-ancestors');
+        const shape = (v: string) => sec.locator(`[data-pp-fan-shape="${v}"]`);
+        const color = (v: string) => sec.locator(`[data-pp-fan-color="${v}"]`);
+        await expect(shape('two')).toHaveAttribute('aria-pressed', 'true');
+        await expect(color('rod')).toHaveAttribute('aria-pressed', 'true');
+        await expect(sec.locator('svg.fan-svg')).toHaveAttribute('data-fan-shape', 'two');
+        // Children, the granddaughter and the partners below the centre.
+        for (const id of ['petr', 'rosa', 'eva', 'marie']) await expect(sec.locator(`.fan-sector[data-fan-person="${id}"]`)).toHaveCount(1);
+        // The legend of the family lines: the father's side under its heading.
+        const legend = sec.locator('.pp-anc-legend');
+        await expect(legend.locator('.pp-anc-lg-h').first()).toHaveText("Father's side");
+        await expect(legend.locator('.pp-anc-lg-i').first()).toContainText('Fisek · ');
+        // The whole two-way fan keeps clear of ＋ − ⛶.
+        const fan = sec.locator('.pp-anc-fan');
+        await fan.locator('[data-fan-zoom-act="fit"]').click();
+        await page.waitForTimeout(400);
+        expect(await underButtons(fan)).toEqual([]);
+        // A tap on a descendant opens her page; Back returns.
+        const rosa = fan.locator('.fan-sector[data-fan-person="rosa"] text').first();
+        const rb = (await rosa.boundingBox())!;
+        await page.mouse.click(rb.x + rb.width / 2, rb.y + rb.height / 2);
+        // The click's menu (spec 158): her page.
+        await page.locator('.fan-menu [data-fan-menu="page"]').click();
+        await expect(w.locator('h1')).toContainText('Rosa Fiskova');
+        await w.locator('.pp-back').click();
+        await expect(w.locator('h1')).toContainText('Jan Fisek');
+
+        // Sex: no legend; Ancestors: the half circle. Kept for person pages on this device.
+        await color('gender').click();
+        await expect(color('gender')).toHaveAttribute('aria-pressed', 'true');
+        await expect(legend).toHaveCount(0);
+        await shape('half').click();
+        await expect(sec.locator('svg.fan-svg')).toHaveAttribute('data-fan-shape', 'half');
+        expect(JSON.parse((await page.evaluate(() => localStorage.getItem('strom.personPage.fan')))!)).toEqual({ shape: 'half', color: 'gender' });
+        // Karel has no child: no shape to choose, the colours as chosen.
+        await page.evaluate(() => window.Strom.UI.showPersonPage('karel' as never));
+        await expect(w.locator('h1')).toContainText('Karel Fisek');
+        await expect(sec.locator('[data-pp-fan-shape]')).toHaveCount(0);
+        await expect(color('gender')).toHaveAttribute('aria-pressed', 'true');
+        await page.evaluate(() => window.Strom.UI.showPersonPage('jan' as never));
+        await expect(w.locator('h1')).toContainText('Jan Fisek');
+        await expect(shape('half')).toHaveAttribute('aria-pressed', 'true');
+
+        // Lines: the four grandparents' lines; the file and print draw that, without the switch.
+        await color('line').click();
+        await expect(legend.locator('.pp-anc-lg-i')).toHaveCount(4);
+        await page.evaluate(() => { window.print = () => {}; });
+        await w.locator('.pp-print').click();
+        await page.emulateMedia({ media: 'print' });
+        await expect(sec.locator('.pp-anc-switch')).toBeHidden();
+        await expect(legend).toBeVisible();
+        await page.emulateMedia({ media: 'screen' });
+        await w.locator('.pp-save').click();
+        const dlg = page.locator('#person-page-export-modal');
+        const [download] = await Promise.all([page.waitForEvent('download'), dlg.locator('[data-ppx="save"]').click()]);
+        const html = readFileSync(await download.path(), 'utf-8');
+        const anc = html.match(/<section class="pp-sec pp-sec--ancestors"[\s\S]*?<\/section>/)![0];
+        expect(anc).toContain('data-fan-shape="half"');
+        expect(anc).not.toContain('pp-anc-switch');
+        expect(anc.match(/class="pp-anc-lg-i"/g)).toHaveLength(4);
+        await shape('two').click();
+        await color('rod').click();
+        const [download2] = await Promise.all([page.waitForEvent('download'), (async () => {
+            await w.locator('.pp-save').click();
+            await dlg.locator('[data-ppx="save"]').click();
+        })()]);
+        const two = readFileSync(await download2.path(), 'utf-8');
+        expect(two).toContain('data-fan-shape="two"');
+        const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+        const file = await ctx.newPage();
+        await file.setContent(two, { waitUntil: 'load' });
+        await expect(file.locator('#pp-sec-ancestors .pp-anc-legend')).toBeVisible();
+        await expect(file.locator('#pp-sec-ancestors .pp-anc-switch')).toHaveCount(0);
+        await ctx.close();
     });
 
     test('Ancestors (1031): the saved file carries the fan with its zoom; the wheel needs Ctrl there too; print hides the buttons', async ({ page, browser }) => {
@@ -836,9 +1158,47 @@ test.describe('person page 2: places of life and the life chart', () => {
         expect(fits).toBe(true);
     });
 
+    test('the life chart: the line of a former partner ends at the dated divorce, faded out, not at today (1106)', async ({ page }) => {
+        await openApp(page);
+        await fullDataWindows(page);
+        await page.evaluate(async () => {
+            const P = (id: string, firstName: string, lastName: string, gender: string, extra: Record<string, unknown> = {}) =>
+                ({ id, firstName, lastName, gender, isPlaceholder: false, parentIds: [], childIds: [], partnerships: [], ...extra });
+            const persons = {
+                leo: P('leo', 'Leopoldine', 'Tvrdonova', 'female', { birthDate: '1980-04-04', partnerships: ['u1'] }),
+                rad: P('rad', 'Radomil', 'Quastek', 'male', { birthDate: '1978-02-02', partnerships: ['u1'] }),
+            };
+            const partnerships = {
+                u1: { id: 'u1', person1Id: 'rad', person2Id: 'leo', childIds: [], status: 'divorced', startDate: '2009-06-06', endDate: '2015-03-03' },
+            };
+            await window.Strom.DataManager.importAsNewTree({ persons, partnerships } as never, 'Tvrdonova');
+            await window.Strom.TreeRenderer.setFocus('leo' as never);
+            window.Strom.UI.showPersonPage('leo' as never);
+        });
+        const chart = win(page).locator('.pp-chart-set:visible');
+        const line = chart.locator('.pp-ch-ln--partner');
+        await expect(line).toHaveCount(1);
+        await line.scrollIntoViewIfNeeded();
+        await expect(line).toHaveClass(/pp-ch-ln--fe/);
+        await expect(line).not.toHaveClass(/pp-ch-ln--on/);
+        await expect(line.locator('.pp-ch-lb')).toHaveText('Radomil');
+        const geo = await chart.evaluate((c) => {
+            const r = (s: string) => c.querySelector(s)!.getBoundingClientRect();
+            const ln = c.querySelector('.pp-ch-ln--partner')!;
+            const mid = (s: string) => (r(s).left + r(s).right) / 2;
+            return { end: r('.pp-ch-ln--partner').right, today: mid('.pp-ch-end--today .pp-ch-tick'), divorce: mid('.pp-ch-mk--divorce .pp-ch-tick'),
+                bg: getComputedStyle(ln).backgroundImage };
+        });
+        // The line stops at the divorce mark, well short of "today", and fades out there.
+        expect(Math.abs(geo.end - geo.divorce)).toBeLessThan(4);
+        expect(geo.today - geo.end).toBeGreaterThan(100);
+        expect(geo.bg).toContain('linear-gradient');
+    });
+
     test('the map with its list, Children’s places and selection; a place in the header scrolls to it; the chart leads to the timeline', async ({ page }) => {
         await openApp(page);
         await seedTraveller(page);
+        await fullDataWindows(page);
         await page.evaluate(() => window.Strom.UI.showPersonPage('karl' as never));
         const w = win(page);
         const sec = w.locator('#pp-sec-places');
@@ -912,11 +1272,12 @@ test.describe('person page 2: places of life and the life chart', () => {
         await seedTraveller(page);
         await page.evaluate(() => window.Strom.UI.showPersonPage('karl' as never));
         const w = win(page);
+        await windowPrivacy(page, 'full');
         await expect(w.locator('#pp-sec-places .pp-map-row', { hasText: 'Toronto' })).toBeVisible();
         await expect(w.locator('.pp-chart')).toContainText('Magdalena');
         await w.locator('.pp-save').click();
         const dlg = page.locator('#person-page-export-modal');
-        await expect(dlg.locator('[data-ppx-privacy="initials"]')).toHaveAttribute('aria-checked', 'true');
+        await expect(dlg.locator('input[name="ppx-privacy"][value="initials"]')).toBeChecked();
         const [download] = await Promise.all([page.waitForEvent('download'), dlg.locator('[data-ppx="save"]').click()]);
         const html = readFileSync(await download.path(), 'utf-8');
         expect(html).toContain('id="pp-sec-places"');
@@ -1034,7 +1395,7 @@ test.describe('person page 2: the saved file follows the window\'s switches', ()
         await expect(w.locator('[data-pp-switch="kidPlaces"]')).toHaveAttribute('aria-checked', 'false');
         await w.locator('.pp-save').click();
         const dlg = page.locator('#person-page-export-modal');
-        await dlg.locator('[data-ppx-privacy="full"]').click();
+        await dlg.locator('input[name="ppx-privacy"][value="full"]').check();
         const [download] = await Promise.all([page.waitForEvent('download'), dlg.locator('[data-ppx="save"]').click()]);
         const html = readFileSync(await download.path(), 'utf-8');
         expect(html).toMatch(/<article class="pp pp-no-kids"/);
@@ -1303,6 +1664,95 @@ test.describe('a research tree with history', () => {
     });
 });
 
+test.describe('the life chart\'s labels never overlap (157 P1)', () => {
+    /** Periods at the same time (several from 1866) and point events close together, all in Jan's Čapkov. */
+    function denseHistory() {
+        const ev = (id: string, from: number, to: number | undefined, kind: string, en: string) => ({
+            id, from, ...(to !== undefined ? { to } : {}), kind, scope: 'region',
+            text: { cs: en, en }, source: { title: 'Invented encyclopedia', url: `https://example.org/${id}`, checked: '2026-10-01' },
+        });
+        const events = [
+            ev('P1', 1866, 1880, 'war', 'A long invented war'),
+            ev('P2', 1866, 1905, 'state', 'An invented kingdom'),
+            ev('P3', 1866, 1890, 'emigration', 'An invented emigration wave'),
+            ev('P4', 1866, 1872, 'law', 'An invented land law'),
+            ev('P5', 1866, 1869, 'epidemic', 'An invented fever'),
+            ev('P6', 1880, 1895, 'economy', 'An invented slump'),
+            ev('P7', 1881, 1900, 'census', 'Invented counts'),
+            ...[1866, 1867, 1868, 1873, 1874, 1880, 1881, 1890, 1900, 1901, 1902].map((y, i) => ev(`E${i}`, y, undefined, ['war', 'disaster', 'economy', 'law', 'other'][i % 5], `Invented event of ${y}`)),
+        ];
+        return fakeHistory({ payload: { ...fakeHistory().payload, events, places: { 'Čapkov': { events: events.map(e => e.id) } }, hidden: [] } });
+    }
+
+    /** Pairs of label boxes of the shown chart that intersect (more than half a pixel). */
+    const overlaps = (root: Locator) => root.evaluate((el) => {
+        const sel = '.pp-ch-hbl, .pp-ch-hl, .pp-ch-pl, .pp-ch-ml, .pp-ch-lb, .pp-ch-tick, .pp-ch-hn';
+        const boxes: { t: string; r: DOMRect }[] = [];
+        for (const set of el.querySelectorAll<HTMLElement>('.pp-chart-set')) {
+            if (!set.offsetParent && getComputedStyle(set).position !== 'fixed') continue;
+            for (const n of set.querySelectorAll<HTMLElement>(sel)) {
+                const r = n.getBoundingClientRect();
+                if (r.width < 0.5 || r.height < 0.5 || !n.textContent?.trim() || getComputedStyle(n).visibility === 'hidden') continue;
+                boxes.push({ t: `${n.className}:${n.textContent.trim()}`, r });
+            }
+        }
+        const out: string[] = [];
+        for (let i = 0; i < boxes.length; i++) {
+            for (let j = i + 1; j < boxes.length; j++) {
+                const a = boxes[i].r, b = boxes[j].r;
+                const w = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+                const h = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+                if (w > 0.5 && h > 0.5) out.push(`${boxes[i].t} × ${boxes[j].t}`);
+            }
+        }
+        return { count: boxes.length, out };
+    });
+
+    test('a dense history at 1440, 1024 and 390, in print and in the saved page', async ({ page, browser }) => {
+        test.slow();
+        const ged = historyGed();
+        await fakeBridge(page, { features: HISTORY_FEATURES, history: denseHistory(), treeGed: ged, links: ['send', 'open', 'live', 'app', 'setup', 'experiment'] });
+        await openResearch(page, { ged });
+        await poll(page);
+        const jan = await page.evaluate(() =>
+            (Object.values(window.Strom.DataManager.getData().persons) as { id: string; firstName: string }[]).find(p => p.firstName === 'Jan')!.id);
+        await page.evaluate((id) => window.Strom.UI.showPersonPage(id as never), jan);
+        const w = win(page);
+        await expect(w.locator('h1')).toContainText('Jan');
+        const chart = w.locator('#pp-sec-timeline .pp-chart-host');
+        await expect(chart.locator('.pp-ch-hbar')).toHaveCount(7);
+        for (const width of [1440, 1024, 390]) {
+            await page.setViewportSize({ width, height: 900 });
+            // The chart follows the column's width (drawn again by its observer).
+            await expect.poll(async () => (await overlaps(chart)).out, { message: `${width}` }).toEqual([]);
+            // Labels found (the narrow chart shows fewer: no bar labels, glyph labels only on wide sets).
+            expect((await overlaps(chart)).count, `${width}`).toBeGreaterThan(width > 640 ? 10 : 3);
+        }
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await page.evaluate(() => { window.print = () => {}; });
+        await w.locator('.pp-print').click();
+        await page.emulateMedia({ media: 'print' });
+        await expect.poll(async () => (await overlaps(chart)).count, { message: 'print' }).toBeGreaterThan(10);
+        await expect.poll(async () => (await overlaps(chart)).out, { message: 'print' }).toEqual([]);
+        await page.emulateMedia({ media: 'screen' });
+
+        await w.locator('.pp-save').click();
+        const dlg = page.locator('#person-page-export-modal');
+        const [download] = await Promise.all([page.waitForEvent('download'), dlg.locator('[data-ppx="save"]').click()]);
+        const html = readFileSync(await download.path(), 'utf-8');
+        for (const width of [1440, 1024, 390]) {
+            const ctx = await browser.newContext({ viewport: { width, height: 900 } });
+            const file = await ctx.newPage();
+            await file.setContent(html, { waitUntil: 'load' });
+            const host = file.locator('#pp-sec-timeline .pp-chart-host');
+            expect((await overlaps(host)).out, `file ${width}`).toEqual([]);
+            await file.emulateMedia({ media: 'print' });
+            expect((await overlaps(host)).out, `file ${width} print`).toEqual([]);
+            await ctx.close();
+        }
+    });
+});
+
 test.describe('a phone', () => {
     test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
 
@@ -1331,7 +1781,8 @@ test.describe('a phone', () => {
         expect(fits).toBe(true);
         // Save and Print in ⋯ on a phone.
         await w.locator('.pp-more').click();
-        await expect(w.locator('.pp-menu-item:visible')).toHaveText(['Save as HTML', 'Print', 'Edit person', 'Focus in tree']);
+        // The window's protection first (Jan's granddaughter is living, spec 151 §5).
+        await expect(w.locator('.pp-menu-item:visible')).toHaveText(['Protecting living people · Initials ›', /^Family/, 'Save as HTML', 'Print', 'Edit person', 'Focus in tree', 'Give a family tree…']);
     });
 
     test('Ancestors (1031): the fan across the screen, 236 px (+ the band for ⛶), only ⛶, the tap line; a tap opens the ancestor', async ({ page }) => {
@@ -1340,6 +1791,9 @@ test.describe('a phone', () => {
         await card(page, 'Jan').click();
         await page.locator('.bottom-sheet-person .bs-page-btn').click();
         const w = win(page);
+        // The half circle of 1031 (Jan has children: two-way by default, 157 P1).
+        await w.locator('#pp-sec-ancestors [data-pp-fan-shape="half"]').tap();
+        await expect(w.locator('#pp-sec-ancestors svg.fan-svg')).toHaveAttribute('data-fan-shape', 'half');
         const fan = w.locator('#pp-sec-ancestors .pp-anc-fan');
         await fan.scrollIntoViewIfNeeded();
         const box = (await fan.boundingBox())!;
@@ -1352,14 +1806,51 @@ test.describe('a phone', () => {
         await expect(fan.locator('[data-fan-zoom-act="fit"]')).toBeVisible();
         await expect(fan.locator('[data-fan-zoom-act="in"]')).toBeHidden();
         await expect(fan.locator('[data-fan-zoom-act="out"]')).toBeHidden();
-        await expect(w.locator('#pp-sec-ancestors .pp-anc-tap')).toHaveText('Tapping an ancestor opens their page.');
+        await expect(w.locator('#pp-sec-ancestors .pp-anc-tap')).toHaveText('Tapping an ancestor shows a menu with their page.');
         expect(await w.locator('.pp-body').evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
         const mother = fan.locator('.fan-sector[data-fan-ahnentafel="3"] text').first();
         const mb = (await mother.boundingBox())!;
         await page.touchscreen.tap(mb.x + mb.width / 2, mb.y + mb.height / 2);
+        // The tap's sheet (spec 158): who it is and their page.
+        const sheet = page.locator('.fan-menu-sheet .bottom-sheet');
+        await expect(sheet.locator('.bottom-sheet-menu-title')).toContainText('Anna Nova');
+        await expect(sheet.locator('.bottom-sheet-item')).toHaveText(['Person page', 'Cancel']);
+        await page.locator('#fan-menu-page').click();
         await expect(w.locator('h1')).toContainText('Anna Nova');
         await w.locator('.pp-back').click();
         await expect(w.locator('h1')).toContainText('Jan Fisek');
+    });
+
+    test('the fan (157 P1): two-way on a phone, the switch and the legend within the screen, ⛶ over no sector', async ({ page }) => {
+        await openApp(page);
+        await seedFisek(page);
+        await card(page, 'Jan').click();
+        await page.locator('.bottom-sheet-person .bs-page-btn').click();
+        const w = win(page);
+        const sec = w.locator('#pp-sec-ancestors');
+        await expect(sec.locator('svg.fan-svg')).toHaveAttribute('data-fan-shape', 'two');
+        await expect(sec.locator('.pp-anc-tap')).toHaveText('Tapping a person in the fan shows a menu with their page.');
+        const fan = sec.locator('.pp-anc-fan');
+        await fan.scrollIntoViewIfNeeded();
+        await fan.locator('[data-fan-zoom-act="fit"]').tap();
+        await page.waitForTimeout(400);
+        expect(await underButtons(fan)).toEqual([]);
+        expect(Math.round((await fan.boundingBox())!.width)).toBe(390);
+        // Each segment of the switch is a touch target; nothing overflows the screen.
+        for (const b of await sec.locator('.pp-fsw-b').all()) {
+            const bb = (await b.boundingBox())!;
+            expect(bb.height).toBeGreaterThanOrEqual(44);
+            expect(bb.x).toBeGreaterThanOrEqual(0);
+            expect(bb.x + bb.width).toBeLessThanOrEqual(390);
+            expect(await b.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+        }
+        expect(await w.locator('.pp-body').evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+        // A tap on a sector below: that person's page.
+        const petr = fan.locator('.fan-sector[data-fan-person="petr"] text').first();
+        const pb = (await petr.boundingBox())!;
+        await page.touchscreen.tap(pb.x + pb.width / 2, pb.y + pb.height / 2);
+        await page.locator('#fan-menu-page').click();
+        await expect(w.locator('h1')).toContainText('Petr Fisek');
     });
 
     test('the header follows the window\'s size: Save on a phone, Save as HTML once wider, Save again when narrow', async ({ page }) => {
@@ -1386,7 +1877,7 @@ test.describe('a phone', () => {
         const rail = w.locator('.pp-rail');
         await expect(rail).toBeVisible();
         await expect(w.locator('.pp-ft')).toBeHidden();
-        await expect(rail.locator('.pp-rail-lab').first()).toHaveText('⚭ 2 February 1888, Capkov');
+        await expect(rail.locator('.pp-rail-lab').first()).toHaveText('⚭ 2 Feb 1888, Capkov');
         await expect(rail.locator('[data-pp-person="marie"]')).toBeVisible();
         await expect(rail.locator('[data-pp-person="petr"]')).toBeVisible();
         // A card is a 44 px target that opens the relative's page.
@@ -1544,6 +2035,8 @@ test.describe('Ancestors: every ancestor carries a label (1101)', () => {
             await window.Strom.DataManager.importAsNewTree({ persons, partnerships: {} } as never, 'Pedigree');
             await window.Strom.TreeRenderer.setFocus('a1' as never);
         }, PEDIGREE);
+        // Julvi is living: her page under Full details (the window follows the protection, spec 151 §6).
+        await fullDataWindows(page);
         await page.evaluate(() => window.Strom.UI.showPersonPage('a1' as never));
         const fan = win(page).locator('#pp-sec-ancestors .pp-anc-fan');
         await fan.scrollIntoViewIfNeeded();

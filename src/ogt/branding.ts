@@ -16,7 +16,7 @@
  */
 
 import { getStringsForLang, Language, SUPPORTED_LANGUAGES } from '../strings.js';
-import { APP_VERSION } from '../types.js';
+import { APP_VERSION } from '../version.js';
 import { OGT_VERSION } from './version.js';
 
 export const BRAND_NAME = 'OpenGenTree';

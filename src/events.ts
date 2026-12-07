@@ -4,7 +4,7 @@
  * read-only in the UI, synthesized from those fields.
  */
 
-import { CoupleEvent, CoupleEventType, LifeEvent, LifeEventType } from './types.js';
+import { CoupleEvent, CoupleEventType, LifeEvent, LifeEventType, StromData } from './types.js';
 import { dateSortKey, parseFlexDate, yearFraction, yearOf } from './dates.js';
 import { strings } from './strings.js';
 
@@ -14,9 +14,11 @@ import { strings } from './strings.js';
  */
 export const SELECTABLE_EVENT_TYPES: LifeEventType[] = [
     'baptism', 'confirmation', 'firstCommunion', 'barMitzvah', 'batMitzvah',
-    'education', 'occupation', 'ordination', 'residence', 'military',
+    'education', 'occupation', 'ordination', 'residence', 'census', 'military',
     'emigration', 'immigration', 'naturalization',
     'religion', 'nationality', 'title', 'adoption',
+    // A part at another's event recorded as the person's own (spec 085 §6).
+    'godparent', 'weddingWitness',
     'will', 'probate', 'burial', 'cremation', 'custom',
 ];
 
@@ -30,6 +32,21 @@ export const SELECTABLE_EVENT_TYPES: LifeEventType[] = [
 const VALUE_ON_TAG_EVENT_TYPES = new Set<LifeEventType>([
     'occupation', 'religion', 'title', 'nationality',
 ]);
+
+/**
+ * Event types that can happen to several persons at once and so can be one
+ * event shared by them (spec 085 §1, LifeEvent.shareId): a census, a
+ * residence, a move, military service, a naturalization, a custom event.
+ * A birth, a baptism, a death and the other rites are each person's own.
+ */
+const SHAREABLE_EVENT_TYPES = new Set<string>([
+    'census', 'residence', 'emigration', 'immigration', 'military', 'naturalization', 'custom',
+]);
+
+/** Whether an event of this type can be shared by several persons (see SHAREABLE_EVENT_TYPES). */
+export function eventIsShareable(type: unknown): boolean {
+    return typeof type === 'string' && SHAREABLE_EVENT_TYPES.has(type);
+}
 
 /** Whether this event's note carries the fact itself (see the set above). */
 export function eventValueIsOnTag(type: LifeEventType): boolean {
@@ -107,6 +124,36 @@ export function isPosthumousEvent(type: LifeEventType | undefined): boolean {
     return type === 'burial' || type === 'cremation' || type === 'probate';
 }
 
+/**
+ * Own events whose place says nothing of where the person lived (K043): the
+ * place of a rite (a baptism or another sacrament is held in the parish
+ * church, often not in the village of birth; an ordination in a cathedral),
+ * of the body and the estate after a death (the cemetery, the crematorium,
+ * the court), of a will, and of the person's part at someone else's rite (a
+ * godparent, a wedding witness — like the derived participations, which are
+ * no places lived either). Every place-of-living view takes it: the band of
+ * places lived on the person's chart, the history of the places lived in, the
+ * count of places on the person page and the moves of a line's timeline.
+ *
+ * Kept as places lived: a residence and a census (the home itself), an
+ * occupation, military service and education (where the person spent that
+ * time), an emigration (the place left) and an immigration (the place
+ * reached), a naturalization (done where the person settled), an adoption,
+ * a title, a nationality and a religion (rarely placed, and then mostly at
+ * home), and a custom event. A couple's events (banns, a licence, a contract…)
+ * are kept too: they are read or signed where the couple lives.
+ */
+export const NOT_RESIDENCE_EVENT_TYPES: ReadonlySet<LifeEventType> = new Set<LifeEventType>([
+    'baptism', 'confirmation', 'firstCommunion', 'barMitzvah', 'batMitzvah', 'ordination',
+    'burial', 'cremation', 'probate', 'will',
+    'godparent', 'weddingWitness',
+]);
+
+/** Whether an own event's place counts as a place the person lived in (see NOT_RESIDENCE_EVENT_TYPES). */
+export function isResidenceEventType(type: LifeEventType | undefined): boolean {
+    return !type || !NOT_RESIDENCE_EVENT_TYPES.has(type);
+}
+
 /** One row of a person's life list: the birth, an own event, or the death. */
 export type LifeListEntry =
     | { kind: 'birth' }
@@ -115,8 +162,8 @@ export type LifeListEntry =
 
 /**
  * A person's birth, own events and death in the order of a life, by the rule
- * of the life timeline (computePersonLifeline): by date, the birth opening its
- * year and a death known only by the year closing it; a baptism never ahead
+ * of the life timeline (computePersonLifeline): by date, a birth known only by
+ * the year opening it and a death known only by the year closing it; a baptism never ahead
  * of the birth, a burial, cremation or probate never ahead of the death, with
  * an equal or missing day as much as with a slip in the record. A birth
  * without a date stays first; undated events come after the dated ones, an
@@ -135,7 +182,8 @@ export function orderLifeList(
     let deathKey: number | undefined;
     if (birth) {
         const y = yearOf(birth.date);
-        birthKey = y === null ? -Infinity : y + 0.001;
+        birthKey = y === null ? -Infinity
+            : parseFlexDate(birth.date)?.month !== undefined ? y + yearFraction(birth.date) : y + 0.001;
         rows.push({ entry: { kind: 'birth' }, key: birthKey, rank: 0, id: '' });
     }
     if (death) {
@@ -180,6 +228,20 @@ export function coupleEventLabel(event: Pick<CoupleEvent, 'type' | 'customLabel'
     if (event.type === 'custom' && event.customLabel?.trim()) return event.customLabel.trim();
     return strings.partnerEvents.types[event.type];
 }
+
+/**
+ * LifeEvent type -> GEDCOM tag. Types with no GEDCOM equivalent ('military',
+ * 'custom') ride on the generic EVEN tag with a TYPE label; birth and death
+ * are the person's own BIRT / DEAT (not events of the list).
+ */
+export const LIFE_EVENT_TAG: Readonly<Partial<Record<LifeEventType, string>>> = {
+    baptism: 'BAPM', burial: 'BURI', occupation: 'OCCU', residence: 'RESI',
+    emigration: 'EMIG', immigration: 'IMMI', education: 'EDUC', religion: 'RELI',
+    confirmation: 'CONF', firstCommunion: 'FCOM', barMitzvah: 'BARM',
+    batMitzvah: 'BASM', ordination: 'ORDN', adoption: 'ADOP',
+    naturalization: 'NATU', will: 'WILL', probate: 'PROB', cremation: 'CREM',
+    title: 'TITL', nationality: 'NATI', census: 'CENS',
+};
 
 /** The GEDCOM tag under FAM each type is written as ('custom' rides on EVEN + TYPE). */
 export const COUPLE_EVENT_TAG: Readonly<Record<CoupleEventType, string>> = {
@@ -230,4 +292,57 @@ export function sortCoupleEvents(events: readonly CoupleEvent[]): CoupleEvent[] 
             return order(a.event) - order(b.event) || a.index - b.index;
         })
         .map(x => x.event);
+}
+
+// ==================== CENSUS ====================
+
+/**
+ * The names a person's `1 CENS` got up to Strom 3.27, when the census had no
+ * type of a person's own and the import made it a custom event named in the
+ * language of the app (strings.gedcomNotes.census of en, cs, de, pl then;
+ * the same words as the census type's name now). A `2 TYPE` under it gave
+ * the custom event its text instead, which a custom event of another file's
+ * `1 EVEN` / `2 TYPE` gets too, so those are left as they are.
+ */
+const LEGACY_CENSUS_LABELS: ReadonlySet<string> = new Set(['census', 'sčítání lidu', 'volkszählung', 'spis ludności']);
+
+/** Whether a custom event is a census an older import read (see LEGACY_CENSUS_LABELS). */
+export function isLegacyCensus(ev: Pick<LifeEvent, 'type' | 'customLabel'>): boolean {
+    return ev.type === 'custom' && typeof ev.customLabel === 'string'
+        && LEGACY_CENSUS_LABELS.has(ev.customLabel.normalize('NFC').trim().toLowerCase());
+}
+
+/**
+ * Data version 20: a person's custom event named only "Census" (in one of
+ * the app's languages: an older import's `1 CENS`, or one written by hand
+ * when the census was no type of a person's own) becomes a census. Its date,
+ * place, age, house, note, citations and participants stay as they are; only
+ * the type and the label (the census type's name) change, so the same file
+ * loaded again pairs with it. Returns how many events changed.
+ */
+export function convertLegacyCensusEvents(data: StromData): number {
+    let changed = 0;
+    for (const person of Object.values(data.persons ?? {})) {
+        if (!person || !Array.isArray(person.events)) continue;
+        for (const ev of person.events) {
+            if (!ev || typeof ev !== 'object' || !isLegacyCensus(ev) || ev.roleAt) continue;
+            ev.type = 'census';
+            delete ev.customLabel;
+            changed++;
+        }
+    }
+    return changed;
+}
+
+/**
+ * A census's `2 TYPE` while its note still begins with it
+ * (LifeEvent.gedcomType, CoupleEvent.gedcomType): the text, and the rest of
+ * the note; null when the event has none or its note no longer starts with it.
+ */
+export function censusTypeText(ev: { type: string; note?: string; gedcomType?: string }): { text: string; note?: string } | null {
+    const text = ev.gedcomType;
+    if (ev.type !== 'census' || typeof text !== 'string' || !text.trim() || typeof ev.note !== 'string') return null;
+    if (ev.note !== text && !ev.note.startsWith(`${text}\n`)) return null;
+    const rest = ev.note.slice(text.length).replace(/^\n/, '');
+    return { text, ...(rest.trim() ? { note: rest } : {}) };
 }

@@ -1,5 +1,5 @@
 import { test, expect, Page } from '@playwright/test';
-import { openApp, card } from './helpers.js';
+import { openApp, card, mergeCreateNewTree } from './helpers.js';
 import { NEW_HEAD, links, dropFile } from './research-bridge.js';
 import {
     ARCHIVE_ACCEPTS, KEEP_200, TAKE_200, Reply, conflictOf, setupConflict, openKnows, openEdit, editJosef, janBirth, cardOf, side, tag, panel, choice,
@@ -332,7 +332,8 @@ test.describe('the bridge\'s answers from the panel', () => {
         await choice(page, 'user').click();
         await expect(panel(page)).toHaveCount(0);
         await expect(tag(page)).toHaveCount(0);
-        await expect(page.locator('.toast')).toHaveText('Already decided in the research: 3 FEB 1865 (S0001)');
+        // The message (the load of its version runs beside it in its progress toast).
+        await expect(page.locator('.toast:not(.toast--progress)')).toHaveText('Already decided in the research: 3 FEB 1865 (S0001)');
         await expect.poll(() => janBirth(page)).toBe('1865-02-03');
         await expect(page.locator('#input-birthdate')).not.toHaveValue('1865');
         expect(await activeId(page)).toBe('input-birthdate');
@@ -448,7 +449,9 @@ test.describe('nothing new where nothing is decidable', () => {
         await expect(dialog.locator('[data-conflict-card], .prc-choice, .prc-side')).toHaveCount(0);
         await expect(dialog.locator('.person-research-conflict')).toHaveCount(2);
         await expect(dialog.locator('.person-research-sources-only')).toHaveText([
-            'The sources disagree here; this is decided in the research.', 'The sources disagree here; this is decided in the research.',
+            // Made by an edit in the app (its sides not said), and two sources that disagree: each says which.
+            'An edit made in the app differs from the research here; this is decided in the research.',
+            'The sources disagree here; this is decided in the research.',
         ]);
         await expect(dialog.locator('.person-research-conflict').first().locator('tbody td:first-child')).toHaveText([/1865/, '1865']);
         await page.locator('#person-research-close').click();
@@ -457,6 +460,8 @@ test.describe('nothing new where nothing is decidable', () => {
             await expect(tag(page, field)).toBeVisible();
             await expect(tag(page, field)).not.toHaveAttribute('aria-haspopup', 'dialog');
         }
+        await expect(tag(page, 'input-birthdate')).toHaveAttribute('aria-label', /: an edit in the app differs from the research\. What the research knows$/);
+        await expect(tag(page, 'input-deathdate')).toHaveAttribute('aria-label', /: the sources disagree\. What the research knows$/);
         await tag(page, 'input-birthdate').click();
         await expect(page.locator('#person-research-modal')).toBeVisible();
         await expect(panel(page)).toHaveCount(0);
@@ -483,7 +488,6 @@ async function setupPlain(page: Page): Promise<void> {
         '0 @I3@ INDI', '1 NAME Jan /Fíšek/', '1 SEX M', '1 BIRT', '2 DATE 1865', '1 FAMC @F1@',
         '0 @F1@ FAM', '1 HUSB @I1@', '1 WIFE @I2@', '1 CHIL @I3@', '0 TRLR',
     ].join('\n'));
-    await page.locator('.modal-overlay.active').getByText('Import as a new tree', { exact: true }).first().click();
-    await page.locator('.modal-overlay.active button.primary', { hasText: 'Import' }).click();
+    await mergeCreateNewTree(page, page.locator('#merge-modal'));
     await expect(card(page, 'Jan')).toBeVisible();
 }

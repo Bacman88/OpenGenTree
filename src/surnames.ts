@@ -21,7 +21,8 @@ import { getCurrentLanguage } from './strings.js';
  * The feminine-surname rules below are Czech. On Bulgarian or Russian data they
  * would be wrong — there "-ova" belongs to "-ov" (Ivanova ↔ Ivanov), not to the
  * bare name — so the rules only apply when the tree is plausibly Czech: the UI
- * runs in Czech, or the surnames themselves carry Czech letters. Groups the
+ * runs in Czech, or the surnames themselves carry Czech letters; and never on
+ * a Polish tree, whatever the UI language (czechRulesApply). Groups the
  * user entered (surnameVariants) are facts, not rules, and always apply.
  * Same gating idea as isCzechRelevant in archives.ts.
  * No "ó": Polish writes it too (Wróblewska, Mróz), and a Polish tree is no Czech one.
@@ -32,9 +33,10 @@ const CZECH_LETTERS = /[áéíýčďěňřšťůžúľĺŕäô]/i;
  * A Polish adjectival surname: -ski/-cki/-dzki for men, -ska/-cka/-dzka for
  * women (Jaworski ↔ Jaworska). The men's form is Polish wherever it stands
  * (no Czech surname ends so), so the Czech rules never make it Jaworskiová.
- * The women's form is Polish outside a Czech tree; inside one an ASCII export
- * of a Czech name (Liska of Liška) ends the same way and keeps the Czech
- * rules. With i/a only: the Czech -ský/-ská carry their accent and stay Czech.
+ * The women's form is Polish outside a Czech tree, and on a Czech one where
+ * the tree has its men's form (Jaworska beside Jaworski); otherwise there an
+ * ASCII export of a Czech name (Liska of Liška) ends the same way and keeps
+ * the Czech rules. With i/a only: the Czech -ský/-ská carry their accent and stay Czech.
  */
 const POLISH_ADJECTIVAL = /^(.*\p{L}.*(?:sk|ck|dzk))([ia])$/iu;
 
@@ -69,6 +71,8 @@ export function genderRulesApply(surname: string, data: StromData): boolean {
 function ruleForms(surname: string, data: StromData): { masculine: string[]; feminine: string | null } {
     const pl = polishPair(surname);
     if (pl && !pl.isFeminine) return { masculine: [], feminine: pl.feminine };
+    // A woman's -ska/-cka whose men's -ski/-cki the tree has is Polish on any tree (Jaworska of Jaworski, never Jaworsková).
+    if (pl && treeSignals(data).surnames.has(surnameKey(pl.masculine))) return { masculine: [pl.masculine], feminine: null };
     if (czechRulesApply(data)) return { masculine: masculineCandidates(surname), feminine: feminineForm(surname) };
     if (pl) return { masculine: [pl.masculine], feminine: null };
     return { masculine: [], feminine: null };
@@ -84,31 +88,95 @@ export function masculineFormIn(surname: string, data: StromData): string | null
     return ruleForms(surname, data).masculine[0] ?? null;
 }
 
-const czechRelevanceCache = new WeakMap<StromData, { personCount: number; relevant: boolean }>();
+/** Polish letters; "ó" counts only in a name without a Czech letter (Czech writes it in loanwords). */
+const POLISH_LETTERS = /[ąćęłńóśźż]/i;
 
-export function czechRulesApply(data: StromData): boolean {
-    if (getCurrentLanguage() === 'cs') return true;
-    // Inside one pass over the tree (a search): asked once for it, not per person.
-    if (rulesPass && rulesPass.data === data) return rulesPass.relevant;
-    const personCount = Object.keys(data.persons).length;
-    const cached = czechRelevanceCache.get(data);
-    if (cached && cached.personCount === personCount) return cached.relevant;
-    const relevant = Object.values(data.persons).some(p => CZECH_LETTERS.test(p.lastName ?? ''))
-        || (data.surnameVariants ?? []).some(g => g.some(n => CZECH_LETTERS.test(n)));
-    czechRelevanceCache.set(data, { personCount, relevant });
-    return relevant;
+interface TreeSignals {
+    personCount: number;
+    /** Surnames carrying a Czech letter (people and the tree's groups). */
+    czechLetters: number;
+    /** ASCII Czech feminine surnames (Novakova): an old export of a Czech tree, Czech in the Czech UI. */
+    czechOva: number;
+    /** Surnames that are Polish: a Polish letter, or a men's -ski/-cki/-dzki. */
+    polish: number;
+    /** Keys of the people's surnames (surnameKey). */
+    surnames: Set<string>;
 }
 
-let rulesPass: { data: StromData; relevant: boolean } | null = null;
+const signalsCache = new WeakMap<StromData, TreeSignals>();
+
+/** What the tree's surnames say about its language, worked out once per tree size. */
+function treeSignals(data: StromData): TreeSignals {
+    // Inside one pass over the tree the tree does not change: no recount.
+    const pass = passOf(data);
+    if (pass) return pass.signals;
+    const personCount = Object.keys(data.persons).length;
+    const cached = signalsCache.get(data);
+    if (cached && cached.personCount === personCount) return cached;
+    const out: TreeSignals = { personCount, czechLetters: 0, czechOva: 0, polish: 0, surnames: new Set() };
+    const count = (name: string): void => {
+        if (CZECH_LETTERS.test(name)) out.czechLetters++;
+        else if (POLISH_LETTERS.test(name) || polishPair(name)?.isFeminine === false) out.polish++;
+        else if (/ova$/i.test(name.trim())) out.czechOva++;
+    };
+    for (const p of Object.values(data.persons)) {
+        const name = p.lastName ?? '';
+        if (!name.trim()) continue;
+        count(name);
+        out.surnames.add(surnameKey(name));
+    }
+    for (const g of data.surnameVariants ?? []) {
+        if (g.some(n => CZECH_LETTERS.test(n))) out.czechLetters++;
+    }
+    signalsCache.set(data, out);
+    return out;
+}
 
 /**
- * Run `fn` as one pass over the tree: czechRulesApply is worked out once for
- * it. Counting the people on every call made a search grow with the square of
- * the tree (90 ms a keystroke at 2 500 people outside the Czech UI).
+ * Do the Czech rules apply to this tree? Not on a Polish tree — more Polish
+ * surnames than Czech ones — in any UI language, the Czech one included
+ * (Jaworska never Jaworsková, Nowak never Nowaková). Otherwise in the Czech UI
+ * always, and in another one where the surnames carry Czech letters.
+ */
+export function czechRulesApply(data: StromData): boolean {
+    // Inside one pass over the tree (a search): asked once for it, not per person.
+    const pass = passOf(data);
+    if (pass) return pass.relevant;
+    const s = treeSignals(data);
+    if (s.polish > s.czechLetters + s.czechOva) return false;
+    return getCurrentLanguage() === 'cs' || s.czechLetters > 0;
+}
+
+/** A pass over one tree (withSurnameRules); passes nest, one per tree (a merge reads two). */
+interface RulesPass {
+    data: StromData;
+    relevant: boolean;
+    signals: TreeSignals;
+    /** The keys of a surname's forms by the rules (sameSurname), worked out once per surname. */
+    forms: Map<string, string[]>;
+    outer: RulesPass | null;
+}
+
+let rulesPass: RulesPass | null = null;
+
+/** The pass running over this tree, if any. */
+function passOf(data: StromData): RulesPass | null {
+    for (let pass = rulesPass; pass; pass = pass.outer) {
+        if (pass.data === data) return pass;
+    }
+    return null;
+}
+
+/**
+ * Run `fn` as one pass over the tree: czechRulesApply and the tree's surname
+ * signals are worked out once for it (the tree must not change inside).
+ * Counting the people on every call made a search grow with the square of
+ * the tree (90 ms a keystroke at 2 500 people outside the Czech UI), and a
+ * merge of two trees of 2 400 people took minutes. Passes over two trees nest.
  */
 export function withSurnameRules<T>(data: StromData, fn: () => T): T {
     const prev = rulesPass;
-    rulesPass = { data, relevant: czechRulesApply(data) };
+    rulesPass = { data, relevant: czechRulesApply(data), signals: treeSignals(data), forms: new Map(), outer: prev };
     try {
         return fn();
     } finally {
@@ -268,9 +336,14 @@ export function sameSurname(a: string, b: string, data: StromData): boolean {
 
     // Fíšek and Fíšková are one family; nobody should have to say so — but only
     // where the rules apply at all (see genderRulesApply above).
+    const pass = passOf(data);
     const formsOf = (s: string): string[] => {
+        const known = pass?.forms.get(s);
+        if (known) return known;
         const rule = ruleForms(s, data);
-        return [s, ...rule.masculine, rule.feminine ?? ''].map(surnameKey).filter(Boolean);
+        const forms = [s, ...rule.masculine, rule.feminine ?? ''].map(surnameKey).filter(Boolean);
+        pass?.forms.set(s, forms);
+        return forms;
     };
     const formsA = formsOf(a);
     const formsB = formsOf(b);

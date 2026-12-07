@@ -61,9 +61,13 @@ async function pngBuffer(page: Page, width: number, height: number): Promise<Buf
     return Buffer.from(b64, 'base64');
 }
 
-const getData = (page: Page) => page.evaluate(() => window.Strom.DataManager.getData() as unknown as {
-    persons: Record<string, any>; partnerships: Record<string, any>; sources?: Record<string, any>;
+/** The tree's data with the pooled images whole (the tree in memory holds references). */
+const getData = (page: Page) => page.evaluate(() => window.Strom.Images.expandedData(window.Strom.DataManager.getData()) as unknown as {
+    persons: Record<string, any>; partnerships: Record<string, any>; sources?: Record<string, any>; media?: Record<string, any>;
 });
+/** A person's files (data v24): the records of `media` with a place of theirs, in their order. */
+const filesOf = (data: { media?: Record<string, any> }, personId: string): any[] =>
+    Object.values(data.media ?? {}).filter((a: any) => a.places?.some((pl: any) => pl.personId === personId));
 
 /** The toasts sit over the bottom of the dialogs: clear them before clicking there. */
 async function clearToasts(page: Page): Promise<void> {
@@ -284,7 +288,7 @@ test.describe('excerpts', () => {
         await page.evaluate((scan) => {
             window.Strom.DataManager.addAttachment('j' as never, { name: 'matrika-57.jpg', mimeType: 'image/jpeg', dataUrl: scan, sizeBytes: 1000 });
         }, scan);
-        const attId = (await getData(page)).persons.j.attachments[0].id;
+        const attId = filesOf(await getData(page), 'j')[0].id;
 
         await cardAction(page, 'Jan', 'edit');
         await personModal(page).locator('#btn-cite-person').click();
@@ -316,7 +320,7 @@ test.describe('excerpts', () => {
         expect(exc.width).toBe(800);
         expect(exc.height).toBe(120);
         // No second copy of the page was stored.
-        expect(data.persons.j.attachments).toHaveLength(1);
+        expect(filesOf(data, 'j')).toHaveLength(1);
 
         // Crop again: the frame starts where it was; one step right keeps the link.
         await page.evaluate((sid) => window.Strom.UI.showEditSourceModal(sid), sid);
@@ -506,6 +510,30 @@ test.describe('another entry from the same register, from the editor', () => {
         expect(created.note).toBeUndefined();
         expect(data.persons.j.sourceIds).toEqual(['s1', created.id]);
     });
+
+    test('the new entry takes the book, not the entry\'s number and date; a shape not recognized is selected to check', async ({ page }) => {
+        await tree(page, {
+            persons: { j: { ...jan, partnerships: [] } },
+            sources: {
+                s1: { title: 'Křest Jana', repository: 'SOA Zámrsk', reference: 'kn. 704, sn. 88, str. 169, 6. zápis (21./22. 2. 1755)' },
+                s2: { title: 'Křest Anny', repository: 'SOA Zámrsk', reference: 'Týnec 17' },
+            },
+        });
+        const ref = editor(page).locator('#input-source-reference');
+        await page.evaluate(() => window.Strom.UI.showSourceViewer('s1', null));
+        await viewer(page).locator('#source-viewer-same-book').click();
+        await expect(editor(page)).toBeVisible();
+        await expect(ref).toHaveValue('kn. 704, sn. 88, str. 169');
+        await expect(editor(page).locator('#input-source-title')).toBeFocused();
+        await editor(page).locator('[data-dismiss], .modal-close').first().click();
+        await expect(editor(page)).toBeHidden();
+
+        await page.evaluate(() => window.Strom.UI.showSourceViewer('s2', null));
+        await viewer(page).locator('#source-viewer-same-book').click();
+        await expect(ref).toHaveValue('Týnec 17');
+        await expect(ref).toBeFocused();
+        expect(await ref.evaluate((el: HTMLInputElement) => [el.selectionStart, el.selectionEnd])).toEqual([0, 'Týnec 17'.length]);
+    });
 });
 
 test.describe('crop editor tools', () => {
@@ -642,7 +670,8 @@ test.describe('the source viewer', () => {
         await catalog(page).locator('.source-row-open').click();
         const v = viewer(page);
         await expect(v).toBeVisible();
-        await expect(v.locator('#source-viewer-meta')).toHaveText('SOA Zámrsk · recorded 20 Mar 1865 · Uncertain');
+        await expect(v.locator('#source-viewer-meta')).toHaveText('recorded 20 Mar 1865 · Uncertain');
+        await expect(v.locator('.viewer-place')).toHaveText('BookSOA Zámrsk');
         await expect(v.locator('.viewer-cites li')).toHaveText([
             'Jan Novák — Baptism (1865)',
             'Marriage: Jan Novák and Marie Nováková',
@@ -671,16 +700,21 @@ test.describe('attachments beyond one image', () => {
         await expect(list.locator('.attachment-row')).toHaveCount(1);
         await expect(list.locator('.attachment-name')).toHaveText('oddaci-list.pdf');
         await expect(list.locator('.attachment-thumb')).toHaveAttribute('title', 'PDF');
-        const att = (await getData(page)).persons.j.attachments[0];
+        const att = filesOf(await getData(page), 'j')[0];
         expect(att.mimeType).toBe('application/pdf');
         expect(att.dataUrl.startsWith('data:application/pdf;base64,')).toBe(true);
 
-        // The new tab gets a blob URL typed as a PDF (no real tab is opened here).
+        // The new tab gets a blob URL typed as a PDF (no real tab is opened here). A pooled PDF's tab opens
+        // on the click, empty, and is sent to the PDF once it is read.
         await page.evaluate(() => {
-            (window as any).__opened = [];
-            window.open = ((url: string) => { (window as any).__opened.push(url); return null; }) as typeof window.open;
+            const opened: string[] = (window as any).__opened = [];
+            window.open = ((url: string) => {
+                if (url) { opened.push(url); return null; }
+                return { closed: false, close() { /* not closed here */ }, location: { set href(u: string) { opened.push(u); } } };
+            }) as unknown as typeof window.open;
         });
         await list.locator('.attachment-thumb').click();
+        await expect.poll(() => page.evaluate(() => ((window as any).__opened as string[]).length)).toBeGreaterThan(0);
         const opened = await page.evaluate(async () => {
             const urls = (window as any).__opened as string[];
             const blob = urls.length ? await (await fetch(urls[0])).blob() : null;
@@ -703,7 +737,7 @@ test.describe('attachments beyond one image', () => {
         await expect(confirmDlg(page).locator('#confirm-message')).toHaveText('Unsupported file type. Use JPG, PNG or PDF.');
         await confirmDlg(page).locator('#confirm-ok-btn').click();
         await expect(list.locator('.attachment-row')).toHaveCount(2);
-        expect((await getData(page)).persons.j.attachments).toHaveLength(2);
+        expect(filesOf(await getData(page), 'j')).toHaveLength(2);
     });
 
     test('an attachment from a foreign file that claims to be a PDF but is not one never opens', async ({ page }) => {

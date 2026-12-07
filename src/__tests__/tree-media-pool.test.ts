@@ -26,6 +26,10 @@ vi.mock('../storage.js', () => ({
             st(store).set(key, structuredClone(value));
             return Promise.resolve();
         },
+        setTogether(writes: { store: string; key: string; value: unknown }[]): Promise<void> {
+            for (const w of writes) st(w.store).set(w.key, structuredClone(w.value));
+            return Promise.resolve();
+        },
         async delete(store: string, key: string): Promise<void> {
             st(store).delete(key);
         },
@@ -46,10 +50,26 @@ import { TreeManager } from '../tree-manager.js';
 import { SettingsManager } from '../settings.js';
 import { CryptoSession } from '../crypto.js';
 import { createSnapshot, deleteSnapshotsForTree, getSnapshotJson, totalSnapshotBytes } from '../snapshots.js';
-import { collectPoolGarbage } from '../media-pool.js';
-import { StromData, TreeId, TreeMetadata, STROM_DATA_VERSION } from '../types.js';
+import { collectPoolGarbage, collectPoolGarbageLocked, withPoolLock, POOL_UNUSED_GRACE_MS, POOL_UNUSED_KEY, poolArrivedImages, arrivedPoolIds, storePreview, loadPreviewRecords, PREVIEW_KEY_PREFIX } from '../media-pool.js';
+import { poolIdOf } from '../image-ref.js';
+import { imageMetaOf } from '../image-meta.js';
+import { createHash } from 'node:crypto';
+import '../pool-memory.js';
+import { expandedData } from '../image-expand.js';
+import { StromData, TreeId, TreeMetadata } from '../types.js';
+import { STROM_DATA_VERSION } from '../version.js';
 
 let encryptionOn = false;
+
+/** A cleanup a week after the marks (an unused image is first only marked, spec 135 D7). */
+function cleanupWeekLater(): Promise<number> {
+    return withPoolLock(() => collectPoolGarbageLocked(Date.now() + POOL_UNUSED_GRACE_MS));
+}
+
+/** The pooled images (the cleanup's marks are no image). */
+function images(): string[] {
+    return [...st('media').keys()].filter(k => k !== POOL_UNUSED_KEY && !k.startsWith(PREVIEW_KEY_PREFIX));
+}
 
 /** A JPEG-looking data URL of pseudo-random bytes (seeded, repeatable). */
 function image(seed: number, n = 3000): string {
@@ -99,6 +119,19 @@ async function read(id: string): Promise<StromData> {
     return r.data;
 }
 
+/** No long data URL anywhere in the data (the pooled images are references). */
+function longDataUrls(data: unknown): string[] {
+    return (JSON.stringify(data).match(/"data:[^"]{1000,}"/g) ?? []);
+}
+
+/** Read a pooled tree: its images are references (spec 135 D6); put back whole, the data stored. */
+async function expectReadsAs(id: string, d: StromData): Promise<void> {
+    const got = await read(id);
+    expect(longDataUrls(got)).toEqual([]);
+    expect(JSON.stringify(got)).toContain('\\u0000sm:');
+    expect(await expandedData(got)).toEqual(d);
+}
+
 beforeEach(() => {
     stores.clear();
     encryptionOn = false;
@@ -129,15 +162,22 @@ describe('stored trees and the image pool', () => {
         // The record holds references, not the pictures.
         expect(JSON.stringify(rec).length).toBeLessThan(3000);
         expect(st('media').size).toBe(3);
-        expect(await read('t1')).toEqual(d);
+        await expectReadsAs('t1', d);
     });
 
     it('another save writes only the images the pool does not have yet', async () => {
         await save('t1', tree('Anna', [image(1), image(2)]));
-        const setSpy = vi.spyOn((await import('../storage.js')).StorageManager, 'set');
+        const { StorageManager } = await import('../storage.js');
+        const setSpy = vi.spyOn(StorageManager, 'set');
+        const togetherSpy = vi.spyOn(StorageManager, 'setTogether');
         await save('t1', tree('Anna B.', [image(1), image(2), image(3)]));
-        expect(setSpy.mock.calls.filter(c => c[0] === 'media')).toHaveLength(1);
+        const mediaWrites = [
+            ...setSpy.mock.calls.filter(c => c[0] === 'media').map(c => c[1]),
+            ...togetherSpy.mock.calls.flatMap(c => c[0].filter(w => w.store === 'media').map(w => w.key)),
+        ];
+        expect(mediaWrites).toHaveLength(1);
         setSpy.mockRestore();
+        togetherSpy.mockRestore();
     });
 
     it('trees and backups share images; the cleanup keeps what anything names', async () => {
@@ -153,15 +193,18 @@ describe('stored trees and the image pool', () => {
         expect(st('media').size).toBe(2);
         expect(JSON.parse((await getSnapshotJson(snap.id))!)).toEqual(tree('Anna', imgs));
 
-        // Backup gone: image 2 is unused; image 1 stays (both trees name it).
+        // Backup gone: image 2 is unused (marked, gone a week later); image 1 stays (both trees name it).
         await deleteSnapshotsForTree('t1');
-        expect(st('media').size).toBe(1);
-        expect(await read('t2')).toEqual(tree('Bea', [image(1)]));
+        expect(images()).toHaveLength(2);
+        await cleanupWeekLater();
+        expect(images()).toHaveLength(1);
+        await expectReadsAs('t2', tree('Bea', [image(1)]));
 
         // Deleting the trees frees the pool completely.
         await TreeManager.deleteTree('t1' as TreeId);
         await TreeManager.deleteTree('t2' as TreeId);
         await collectPoolGarbage();
+        await cleanupWeekLater();
         expect(st('media').size).toBe(0);
     });
 
@@ -186,7 +229,7 @@ describe('stored trees and the image pool', () => {
         expect(everything).not.toContain(image(1).slice(40, 120));
         expect(await TreeManager.isTreeDataEncrypted('t1' as TreeId)).toBe(true);
         expect(await TreeManager.getEncryptedData('t1' as TreeId)).not.toBeNull();
-        expect(await read('t1')).toEqual(d);
+        await expectReadsAs('t1', d);
 
         CryptoSession.lock();
         expect((await TreeManager.readTreeData('t1' as TreeId)).status).toBe('locked');
@@ -200,9 +243,10 @@ describe('stored trees and the image pool', () => {
         encryptionOn = false;
         await save('t1', d);
         await collectPoolGarbage();
-        expect([...st('media').keys()].every(id => id.startsWith('p:'))).toBe(true);
-        expect(st('media').size).toBe(1);
-        expect(await read('t1')).toEqual(d);
+        await cleanupWeekLater();
+        expect(images().every(id => id.startsWith('p:'))).toBe(true);
+        expect(images()).toHaveLength(1);
+        await expectReadsAs('t1', d);
     });
 
     it('a pooled tree under another key is rescued with its password', async () => {
@@ -215,7 +259,7 @@ describe('stored trees and the image pool', () => {
         expect((await TreeManager.readTreeData('t1' as TreeId)).status).toBe('undecryptable');
         expect(await TreeManager.recoverTreeWithPassword('t1' as TreeId, 'wrong')).toBe('wrong-password');
         expect(await TreeManager.recoverTreeWithPassword('t1' as TreeId, 'old-password')).toBe('ok');
-        expect(await read('t1')).toEqual(d);
+        await expectReadsAs('t1', d);
     });
 
     it('an old record with the images inline still reads', async () => {
@@ -250,5 +294,93 @@ describe('base64 without the native typed-array methods', () => {
             if (saved[1]) ctor.fromBase64 = saved[1];
         }
         expect(bytesToBase64(bytes)).toBe(expected);
+    });
+});
+
+describe('images that came from the bridge go into the pool at once (spec 159)', () => {
+    const arrived = (url: string) => {
+        const b64 = url.slice(url.indexOf(',') + 1);
+        const bytes = new Uint8Array(Buffer.from(b64, 'base64'));
+        return { sha: createHash('sha256').update(bytes).digest('hex'), mime: 'image/jpeg', bytes, b64 };
+    };
+
+    for (const on of [false, true]) {
+        it(`${on ? 'encrypted' : 'plain'}: the records and ids a save of their data URLs makes; the tree stored with their references reads back whole`, async () => {
+            encryptionOn = on;
+            if (on) await CryptoSession.unlock('pool-password');
+            const urls = [image(1), image(2)];
+            const refs = await poolArrivedImages(urls.map(arrived), on);
+            const ids = urls.map(u => poolIdOf(refs.get(arrived(u).sha))!);
+            expect(ids.every(id => id.startsWith(on ? 'e:' : 'p:'))).toBe(true);
+            expect(images().sort()).toEqual([...ids].sort());
+            // The catalog knows them with their checked hash (the tree shows sizes without the bytes).
+            expect(imageMetaOf(ids[0])).toMatchObject({ len: urls[0].length, head: 'data:image/jpeg;base64,', sha: arrived(urls[0]).sha });
+            // Held by memory until a stored record names them (the cleanup keeps them meanwhile).
+            expect([...arrivedPoolIds()]).toEqual(expect.arrayContaining(ids));
+            // Another tree with the same pictures as data URLs: the same images, none written again.
+            await save('t2', tree('Bert', urls));
+            expect(images().sort()).toEqual([...ids].sort());
+            await save('t1', tree('Anna', urls.map(u => refs.get(arrived(u).sha)!)));
+            await expectReadsAs('t1', tree('Anna', urls));
+            expect([...arrivedPoolIds()].filter(id => ids.includes(id))).toEqual([]);
+        });
+    }
+
+    it('locked encryption: they cannot go in now (the caller keeps their data URLs)', async () => {
+        encryptionOn = true;
+        await expect(poolArrivedImages([arrived(image(5))], true)).rejects.toThrow();
+        expect(images()).toEqual([]);
+    });
+});
+
+describe('previews next to the pooled images (spec 159 U4)', () => {
+    const jpeg = (seed: number) => new Blob([new Uint8Array(64).fill(seed)], { type: 'image/jpeg' });
+
+    it('stored and read back by the image id; "same" for an image that is its own; none for one never made', async () => {
+        await save('t1', tree('Anna', [image(1), image(2)]));
+        const [a, b] = images();
+        await storePreview(a, jpeg(7));
+        await storePreview(b, 'same');
+        const got = await loadPreviewRecords([a, b, 'p:' + '0'.repeat(40)]);
+        const blob = got.get(a) as Blob;
+        expect(blob.type).toBe('image/jpeg');
+        expect([...new Uint8Array(await blob.arrayBuffer())]).toEqual(new Array(64).fill(7));
+        expect(got.get(b)).toBe('same');
+        expect(got.get('p:' + '0'.repeat(40))).toBeNull();
+        // The images themselves are as they were.
+        await expectReadsAs('t1', tree('Anna', [image(1), image(2)]));
+    });
+
+    it('encrypted: the preview is ciphertext, read only unlocked; locked nothing is stored', async () => {
+        encryptionOn = true;
+        await CryptoSession.unlock('pool-password');
+        await save('t1', tree('Anna', [image(1), image(2)]));
+        const [a, b] = images();
+        expect(a.startsWith('e:')).toBe(true);
+        await storePreview(a, jpeg(9));
+        const record = st('media').get(PREVIEW_KEY_PREFIX + a) as Record<string, unknown>;
+        expect(record.bytes).toBeUndefined();
+        expect(record.encrypted).toBeDefined();
+        expect(((await loadPreviewRecords([a])).get(a) as Blob).size).toBe(64);
+
+        CryptoSession.lock();
+        expect((await loadPreviewRecords([a])).get(a)).toBeNull();
+        await storePreview(b, jpeg(3));
+        expect(st('media').has(PREVIEW_KEY_PREFIX + b)).toBe(false);
+    });
+
+    it('the cleanup takes the preview of an image it removes and keeps the previews of the images kept', async () => {
+        await save('t1', tree('Anna', [image(1), image(2)]));
+        const [a, b] = images();
+        await storePreview(a, jpeg(1));
+        await storePreview(b, jpeg(2));
+        await save('t1', tree('Anna', [image(1)]));
+        await collectPoolGarbage();
+        await cleanupWeekLater();
+        const kept = images();
+        expect(kept).toHaveLength(1);
+        const gone = kept[0] === a ? b : a;
+        expect(st('media').has(PREVIEW_KEY_PREFIX + kept[0])).toBe(true);
+        expect(st('media').has(PREVIEW_KEY_PREFIX + gone)).toBe(false);
     });
 });

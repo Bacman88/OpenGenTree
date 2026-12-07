@@ -14,12 +14,13 @@
 import { Story, StoryDraft } from './types.js';
 import { getStringsForLang } from './strings.js';
 import { diffStoryText, diffStoryLines, StoryPara, StorySeg, StoryParaDiff } from './story-diff.js';
+import { storyBasisDetailsHtml, StoryBasisShown, StoryBasisWords } from './story-sources.js';
 
 type StoryStrings = ReturnType<typeof getStringsForLang>['story'];
 
 export interface StoryCompareInput {
     /** The approved story as it is now (in the person dialog: the text in the field). */
-    approved: Pick<Story, 'title' | 'text' | 'facts' | 'note'>;
+    approved: Pick<Story, 'title' | 'text' | 'facts' | 'note' | 'sources'>;
     draft: StoryDraft;
 }
 
@@ -28,6 +29,14 @@ export interface StoryCompareOptions {
     idPrefix: string;
     /** The prose of a whole version, as the reader / the book set it. */
     prose: (text: string, title?: string) => string;
+    /**
+     * What a version's text is based on (storyBasisShown over the tree: the
+     * sources once, the facts readable, the caveat) and the section's words;
+     * none: not shown (the facts are never shown raw).
+     */
+    basis?: { shown: (v: Pick<Story, 'sources' | 'facts' | 'note'>) => StoryBasisShown; words: StoryBasisWords };
+    /** Applied to both versions' text first: the research's bare source codes named (sourceCodeNamer). */
+    name?: (text: string) => string;
 }
 
 export type StoryCompareView = 'changes' | 'new' | 'old';
@@ -47,7 +56,9 @@ function segHtml(seg: StorySeg): string {
 const paraBody = (p: StoryPara): string => p.segs.map(segHtml).join('');
 
 export function storyCompareHtml(input: StoryCompareInput, L: StoryStrings, opts: StoryCompareOptions): string {
-    const { approved, draft } = input;
+    const nm = opts.name ?? ((t: string): string => t);
+    const approved = { ...input.approved, text: nm(input.approved.text) };
+    const draft = { ...input.draft, text: nm(input.draft.text) };
     const id = opts.idPrefix;
     const ins = (html: string): string => `<ins data-sr="${esc(L.srAdded)}">${html}</ins>`;
     const del = (html: string): string => `<del data-sr="${esc(L.srRemoved)}">${html}</del>`;
@@ -92,13 +103,18 @@ export function storyCompareHtml(input: StoryCompareInput, L: StoryStrings, opts
         row(L.fieldTitle, `${before}<span class="sc-arrow" aria-hidden="true">→</span>${ins(esc(newTitle))}`, ' sc-value--title');
     }
     row(L.fieldText, text.join(''), ' sc-value--text');
-    const facts = diffStoryLines(approved.facts ?? [], draft.facts ?? []);
     const extra: string[] = [];
     const lines = (added: string[], removed: string[], cls = ''): string =>
         [...added.map(f => `<div class="sc-line sc-line--add${cls}"><span class="sc-mark" aria-hidden="true">+</span>${ins(esc(f))}</div>`),
             ...removed.map(f => `<div class="sc-line sc-line--del${cls}"><span class="sc-mark" aria-hidden="true">−</span>${del(esc(f))}</div>`)].join('');
-    if (facts.added.length + facts.removed.length > 0) {
-        extra.push(`<div class="sc-label">${esc(L.fieldFacts)}</div><div class="sc-value">${lines(facts.added, facts.removed)}</div>`);
+    // What the versions are based on: the sources and the facts the new version adds or leaves out, readable.
+    const newBasis = opts.basis?.shown({ sources: draft.sources, facts: draft.facts, note: draft.note ?? approved.note });
+    const oldBasis = opts.basis?.shown(approved);
+    if (opts.basis && newBasis && oldBasis) {
+        const src = diffStoryLines(oldBasis.sources.map(x => x.title), newBasis.sources.map(x => x.title));
+        const facts = diffStoryLines(oldBasis.facts, newBasis.facts);
+        const body = lines(src.added, src.removed) + lines(facts.added, facts.removed);
+        if (body) extra.push(`<div class="sc-label">${esc(opts.basis.words.head)}</div><div class="sc-value">${body}</div>`);
     }
     // A draft without a caveat leaves the caveat as it is.
     const newNote = draft.note?.trim();
@@ -109,18 +125,17 @@ export function storyCompareHtml(input: StoryCompareInput, L: StoryStrings, opts
     const changes = `<div class="sc-grid">${rows.join('')}</div>${extra.length > 0 ? `<div class="sc-rule"></div><div class="sc-grid sc-grid--small">${extra.join('')}</div>` : ''}`;
 
     // ---- New version / Approved: clean prose, as the reader sets it
-    const version = (title: string | undefined, body: string, f: string[] | undefined, note: string | undefined): string => {
-        const list = (f ?? []).filter(x => x.trim());
-        return `${title ? `<h3 class="sc-title">${esc(title)}</h3>` : ''}<div class="sc-prose">${opts.prose(body, title)}</div>${list.length > 0 || note
-            ? `<div class="sc-extra">${list.length > 0 ? `<div class="sc-label">${esc(L.fieldFacts)}</div><ul>${list.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}${note ? `<p class="sc-note">${esc(note)}</p>` : ''}</div>`
-            : ''}`;
-    };
-    const newPanel = version(newTitle || approved.title, draft.text, draft.facts, draft.note ?? approved.note);
-    const oldPanel = `<div class="sc-approved"><span class="sc-tag sc-tag--ok">${esc(L.approvedTag)}</span><span>${esc(L.approvedNote)}</span></div>${version(approved.title, approved.text, approved.facts, approved.note)}`;
+    const version = (title: string | undefined, body: string, basis: StoryBasisShown | undefined, note: string | undefined): string =>
+        `${title ? `<h3 class="sc-title">${esc(title)}</h3>` : ''}<div class="sc-prose">${opts.prose(body, title)}</div>`
+        // One folded section, as under the story in the reader; without it the caveat alone.
+        + (basis && opts.basis ? storyBasisDetailsHtml(basis, opts.basis.words, { cls: 'sc-basis' })
+            : note ? `<div class="sc-extra"><p class="sc-note">${esc(note)}</p></div>` : '');
+    const newPanel = version(newTitle || approved.title, draft.text, newBasis, draft.note ?? approved.note);
+    const oldPanel = `<div class="sc-approved"><span class="sc-tag sc-tag--ok">${esc(L.approvedTag)}</span><span>${esc(L.approvedNote)}</span></div>${version(approved.title, approved.text, oldBasis, approved.note)}`;
 
     // ---- The switch: the legend in Changes, or how much changed in a long text
     const tab = (view: StoryCompareView, label: string): string =>
-        `<button type="button" role="tab" class="sc-tab" id="${id}-tab-${view}" data-view="${view}" aria-controls="${id}-${view}" aria-selected="${view === 'changes'}" tabindex="${view === 'changes' ? 0 : -1}">${esc(label)}</button>`;
+        `<button type="button" role="tab" class="sc-tab sel-tab" data-sel-dir="down" id="${id}-tab-${view}" data-view="${view}" aria-controls="${id}-${view}" aria-selected="${view === 'changes'}" tabindex="${view === 'changes' ? 0 : -1}"><span class="sel-l" data-label="${esc(label)}">${esc(label)}</span></button>`;
     const legend = diff.collapse && diff.total >= 3
         ? `<span class="sc-count">${esc(L.changedParas(diff.changed, diff.total))}</span>`
         : `<span class="sc-legend"><span class="sc-key sc-key--add">${esc(L.legendAdded)}</span><span class="sc-key sc-key--del">${esc(L.legendRemoved)}</span></span>`;
@@ -165,7 +180,10 @@ export function wireStoryCompare(root: Element): void {
 
 /**
  * The comparison's look. The app's tokens when it has them (light and dark),
- * the book's paper colours otherwise.
+ * the book's paper colours otherwise. The selection indicator's rules
+ * (src/ui/sel-css.ts) are the host's: index.html in the app, BOOK_CSS in the
+ * book; never repeated here, where a copy injected after index.html would win
+ * over the app's own component rules.
  */
 export const STORY_COMPARE_CSS = `
 .sc { --sc-add-bg: var(--diff-add-bg, #e3eee5); --sc-add-text: var(--diff-add-text, #24452f); --sc-add-line: var(--diff-add-line, #3f6b4f);
@@ -179,11 +197,9 @@ export const STORY_COMPARE_CSS = `
 .sc del { background: var(--sc-del-bg); color: var(--sc-del-text); text-decoration: line-through; }
 .sc ins::before, .sc del::before { content: attr(data-sr) " "; position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .sc-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 0 0 14px; margin-bottom: 18px; border-bottom: 1px solid var(--sc-rule); }
-.sc-tabs { display: flex; gap: 2px; padding: 3px; background: var(--sc-surface-2); border: 1px solid var(--sc-border); border-radius: 9px; }
-/* .sc .sc-tab: over a host's own button rules (the app's .modal button). */
-.sc .sc-tab { padding: 6px 12px; border: 0; border-radius: 7px; background: transparent; font: inherit; font-size: 13px; line-height: 1.4; color: inherit; cursor: pointer; }
-.sc .sc-tab[aria-selected="true"] { font-weight: 600; background: var(--sc-surface); box-shadow: 0 1px 2px rgba(20,16,8,0.12); }
-.sc-tab:focus-visible { outline: 2px solid var(--primary, #3f6b4f); outline-offset: 1px; }
+.sc-tabs { display: flex; gap: 2px; }
+/* .sc .sc-tab: over a host's own button rules (the app's .modal button); the tab is a .sel-tab, its look the host's. */
+.sc .sc-tab { padding: 6px 12px; border: 0; background: transparent; font-family: inherit; font-size: 13px; line-height: 1.4; cursor: pointer; }
 .sc-bar-note { font-size: 12px; color: var(--sc-muted); }
 .sc:not([data-view="changes"]) .sc-bar-note { display: none; }
 .sc-legend { display: inline-flex; gap: 14px; }
@@ -205,7 +221,7 @@ export const STORY_COMPARE_CSS = `
 .sc-para { display: flex; gap: 10px; align-items: flex-start; margin: 0 0 0.9em; }
 .sc-para p { margin: 0; }
 .sc-para ins, .sc-para del { padding: 1px 3px; }
-.sc-tag { flex-shrink: 0; margin-top: 5px; padding: 1px 7px; border-radius: 999px; font-family: var(--sc-sans); font-size: 11px; font-weight: 600; line-height: 1.5; }
+.sc-tag { flex-shrink: 0; margin-top: 5px; padding: 1px 6px; border-radius: var(--r-tag, 3px); font-family: var(--sc-sans); font-size: 11.5px; font-weight: 600; line-height: 1.5; }
 .sc-tag--add { background: var(--sc-add-bg); color: var(--sc-add-text); }
 .sc-tag--del { background: var(--sc-del-bg); color: var(--sc-del-text); }
 .sc-tag--ok { margin-top: 0; background: var(--primary-soft, #e6efe8); color: var(--primary-dark, #2d5340); }
@@ -232,6 +248,19 @@ export const STORY_COMPARE_CSS = `
 .sc-extra { margin-top: 20px; padding-top: 12px; border-top: 1px solid var(--sc-rule); font-size: 13px; line-height: 1.5; color: var(--sc-muted); }
 .sc-extra ul { margin: 6px 0 8px; padding-left: 18px; }
 .sc-note { margin: 0; font-style: italic; }
+.sc-basis { margin-top: 14px; font-size: 13px; line-height: 1.5; color: var(--sc-muted); }
+.sc-basis-sum { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; max-width: 100%; list-style: none; cursor: pointer; color: var(--primary, #8a5a2b); font-weight: 600; border-radius: 6px; }
+.sc-basis-sum::-webkit-details-marker { display: none; }
+.sc-basis-sum:focus-visible { outline: 2px solid var(--primary, #8a5a2b); outline-offset: 2px; }
+.sc-basis-chev { display: inline-flex; align-items: center; justify-content: center; width: 1em; height: 1em; line-height: 1; }
+.sc-basis[open] .sc-basis-chev { transform: rotate(90deg); }
+.sc-basis-body { margin-top: 6px; padding: 10px 14px; border-radius: 8px; background: var(--sc-surface-2); overflow-wrap: anywhere; }
+.sc-basis-h { margin: 0 0 4px; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--sc-faint); }
+.sc-basis-list { margin: 0 0 10px; padding-left: 18px; }
+.sc-basis-list li { margin: 2px 0; }
+.sc-basis-list a { color: var(--primary, #8a5a2b); }
+.sc-basis-note { margin: 0; font-style: italic; }
+@media (pointer: coarse) { .sc-basis-sum { min-height: 44px; } .sc-basis-src a { display: inline-flex; align-items: center; min-height: 44px; } }
 .sc-approved { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; font-size: 12px; color: var(--sc-muted); }
 @media (max-width: 640px) {
     .sc-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); width: 100%; }

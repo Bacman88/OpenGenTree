@@ -27,7 +27,6 @@ import {
 } from '../events.js';
 import { uiModule } from './module.js';
 import { DetailKey, refreshDetailGroup, renderAgeCheck, resetDetailGroup, ageBirthDate } from './event-details-ui.js';
-import { factStatusHtml } from './fact-status.js';
 import { shownName } from '../person-name.js';
 
 function esc(text: string): string {
@@ -38,12 +37,9 @@ function esc(text: string): string {
 
 const fullName = (p: Person | null): string => p ? shownName(p) : '?';
 
-/** Change a label's words, keeping the "?" a long field hint hangs on it (installFieldHints). */
+/** Change a label's words (a field's help mark stands beside the label, installFieldHelpMarks). */
 function setLabelText(label: HTMLElement | null, text: string): void {
-    if (!label) return;
-    const words = [...label.childNodes].find(n => n.nodeType === Node.TEXT_NODE);
-    if (words) words.nodeValue = text;
-    else label.prepend(document.createTextNode(text));
+    if (label) label.textContent = text;
 }
 
 /** The detail keys of the shared detail group a couple event type offers ('ages' rides on the age field). */
@@ -100,7 +96,7 @@ export const coupleEventsMethods = uiModule({
             const meta = dateAndPlace(ev);
             const second = this.coupleEventSecondLine(ev);
             const inner = `
-                <span class="couple-event-main"><span class="couple-event-type">${esc(label)}</span><span class="couple-event-dash"> — </span><span class="couple-event-meta">${esc(meta)}</span>${factStatusHtml(ev.status)}</span>
+                <span class="couple-event-main"><span class="couple-event-type">${esc(label)}</span><span class="couple-event-dash"> — </span><span class="couple-event-meta">${esc(meta)}</span>${this.partnershipFactMarkHtml(partnership, `event:${ev.id}`, { inert: !readOnly })}</span>
                 ${second ? `<span class="couple-event-sub">${esc(second)}</span>` : ''}`;
             return readOnly
                 ? `<div class="couple-event-row readonly">${inner}</div>`
@@ -161,7 +157,7 @@ export const coupleEventsMethods = uiModule({
     /** Open the event editor to add an event to a couple (Banns first: the common case). */
     showAddCoupleEventModal(partnershipId: PartnershipId): void {
         const partnership = DataManager.getPartnership(partnershipId);
-        if (!partnership || DataManager.isTreeLocked()) return;
+        if (!partnership || DataManager.isTreeLocked() || DataManager.isReadOnly()) return;
         this.coupleEventPartnershipId = partnershipId;
         this.editingEventId = null;
         this.eventParticipants = [];
@@ -174,11 +170,11 @@ export const coupleEventsMethods = uiModule({
         this.openEventEditor(strings.partnerEvents.addTitle);
     },
 
-    /** Open the event editor on one of a couple's events. */
+    /** Open the event editor on one of a couple's events (never in view mode: it reads only). */
     showEditCoupleEventModal(partnershipId: PartnershipId, eventId: string): void {
         const partnership = DataManager.getPartnership(partnershipId);
         const ev = DataManager.getCoupleEvent(partnershipId, eventId);
-        if (!partnership || !ev) return;
+        if (!partnership || !ev || DataManager.isReadOnly()) return;
         this.coupleEventPartnershipId = partnershipId;
         this.editingEventId = eventId;
         this.eventParticipants = (ev.participants ?? []).map(p => ({ ...p }));
@@ -212,8 +208,6 @@ export const coupleEventsMethods = uiModule({
         }
         document.getElementById('event-editor-modal')?.classList.toggle('is-couple-event', couple);
         setLabelText(document.getElementById('event-participants-label'), couple ? pe.participants : strings.events.participants);
-        const hint = document.getElementById('event-participants-hint');
-        if (hint) hint.textContent = couple ? pe.participantsHint : strings.events.participantsHint;
         const personAge = document.querySelector<HTMLElement>('#event-details .event-person-age');
         const coupleAges = document.querySelector<HTMLElement>('#event-details .event-couple-ages');
         if (personAge) personAge.hidden = couple;
@@ -227,6 +221,8 @@ export const coupleEventsMethods = uiModule({
         if (del) del.hidden = true;
         const status = document.getElementById('event-status-note');
         if (status) status.hidden = true;
+        // "Shared with" belongs to a person's own event (spec 085); a couple's hides it.
+        this.sharedEventInit(null, couple);
         if (!couple) return;
 
         const select = document.getElementById('input-event-type') as HTMLSelectElement | null;

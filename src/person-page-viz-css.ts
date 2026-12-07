@@ -31,7 +31,7 @@ export const HIST_TOUCH_MIN_H = 24;
 
 /** The places map (§1). */
 export const PERSON_PAGE_MAP_CSS = `
-.pp-map { position: relative; aspect-ratio: 2 / 1; margin: 0 0 12px; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; background: var(--map-land); }
+.pp-map { position: relative; aspect-ratio: 2 / 1; margin: 0 0 12px; border: 1px solid var(--border); border-radius: var(--r-lg, 8px); overflow: hidden; background: var(--map-land); }
 .pp-map-in { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
 .pp-map-svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; overflow: hidden; }
 .pp-map-grid { fill: none; stroke: var(--divider); stroke-width: 0.8; vector-effect: non-scaling-stroke; }
@@ -80,7 +80,17 @@ export const PERSON_PAGE_MAP_CSS = `
 .pp-map-ilb--dn { --ty: 1px; }
 .pp-map-tools { align-items: center; }
 .pp-map-tools .pp-act { margin-top: 0; min-height: 34px; }
+.pp-map-path { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.pp-map-path-mark { font-size: 14px; }
+.pp-map-path[aria-disabled="true"] { color: var(--text-faint); cursor: not-allowed; text-decoration: none; }
+.pp-map-path-note { margin: -8px 0 12px; font-size: 12.5px; color: var(--text-light); text-align: right; }
 .pp-places { scroll-margin-top: 12px; }
+/* The person's houses (spec 030 §12): a quiet row under the places, each house with the years there. */
+.pp-houses { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin: 12px 0 0; font-size: 14px; color: var(--text); }
+.pp-houses-k { font-size: 12.5px; font-weight: 600; color: var(--text-light); }
+.pp-houses-list { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0; padding: 0; list-style: none; }
+.pp-house-y { white-space: nowrap; }
+.pp-house-y { font-size: 12.5px; color: var(--text-light); font-variant-numeric: tabular-nums; }
 /* The kinds of places (spec 031 P2): the main map's chips, in the page's flow above the map. */
 .pp-map-kinds { display: flex; flex-wrap: wrap; gap: 2px; width: fit-content; max-width: 100%; margin: 0 0 10px; padding: 3px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
 .pp-map-kind { display: flex; align-items: center; gap: 7px; padding: 5px 10px 5px 8px; border: none; border-radius: 6px; background: none; color: var(--text-faint); font: 400 13px/1.3 var(--font-sans); white-space: nowrap; cursor: pointer; }
@@ -98,7 +108,7 @@ export const PERSON_PAGE_MAP_CSS = `
 .pp-map-row.is-sel { background: var(--hover-bg); }
 .pp-map-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .pp-map-rt { min-width: 0; overflow-wrap: anywhere; }
-.pp-map-badge { flex: 0 0 auto; width: 20px; height: 20px; margin-top: 1px; border-radius: 50%; background: var(--primary); color: #fff; font-size: 11px; font-weight: 600; line-height: 20px; text-align: center; }
+.pp-map-badge { flex: 0 0 auto; width: 20px; height: 20px; margin-top: 1px; border-radius: 50%; background: var(--primary); color: var(--on-primary, #fff); font-size: 11px; font-weight: 600; line-height: 20px; text-align: center; }
 .pp-map-row.is-sel .pp-map-badge:not(.pp-map-badge--rel):not(.pp-map-badge--none) { background: var(--accent); }
 .pp-map-badge--rel { width: 14px; height: 14px; margin: 4px 3px 0; border: 2px solid var(--primary); background: var(--surface); }
 .pp-map-row.is-sel .pp-map-badge--rel { border-color: var(--accent); }
@@ -106,6 +116,9 @@ export const PERSON_PAGE_MAP_CSS = `
 .pp-map-badge--dot { width: 10px; height: 10px; margin: 6px 5px 0; }
 .pp-map-name { font-weight: 600; }
 .pp-map-ev { color: var(--text-light); }
+/* A shared event's "with …" line under the place's row (spec 085 §2g). */
+.pp-map-with { display: block; }
+.pp-map-with .shared-line { margin-top: 2px; font-size: 13px; }
 .pp-map-amb { color: var(--text-faint); font-size: 13px; }
 .pp-map-row--nopos { color: var(--text-light); }
 .pp-map-note { margin-top: 8px !important; color: var(--text-faint); font-size: 13px; }
@@ -136,7 +149,7 @@ export const PERSON_PAGE_MAP_CSS = `
 .pp-map-brief-main { flex: 1 1 auto; min-width: 0; }
 .pp-map-sub { margin: -4px 0 8px !important; color: var(--text-light); font-size: 13px; }
 .pp-map-from { color: var(--text-light); }
-.pp-mini { display: inline-block; width: 15px; height: 15px; border-radius: 50%; background: var(--primary); color: #fff; font-size: 9.5px; font-weight: 600; line-height: 15px; text-align: center; vertical-align: 1px; }
+.pp-mini { display: inline-block; width: 15px; height: 15px; border-radius: 50%; background: var(--primary); color: var(--on-primary, #fff); font-size: 9.5px; font-weight: 600; line-height: 15px; text-align: center; vertical-align: 1px; }
 @media (min-width: 641px) {
   .lb-d-l { transform: translate(calc(-100% - var(--hw) - 5px), -50%); }
   .lb-d-a { transform: translate(calc(-1 * var(--hw)), calc(-100% - var(--hh) - 2px)); }
@@ -149,6 +162,7 @@ export const PERSON_PAGE_MAP_CSS = `
   .pp-map-region.rg-d-r { left: auto; right: 16px; transform: none; }
 }
 @media (max-width: 640px) {
+  .pp-map-path-note { text-align: left; }
   .pp-map { aspect-ratio: 4 / 3; }
   .pp-map-in { left: -25%; width: 150%; }
   .lb-p-l { transform: translate(calc(-100% - var(--hw) - 5px), -50%); }
@@ -191,6 +205,7 @@ export const PERSON_PAGE_MAP_CSS = `
   .pp-map-kind[aria-pressed="false"]:hover { background: var(--surface-2); }
 }
 @media (pointer: coarse) {
+  .pp-houses .pp-house-link { display: inline-block; padding: 12px 0; margin: -12px 0; }
   .pp-map-tools .pp-act { min-height: 44px; }
   .pp-map-pt::before { content: ''; position: absolute; inset: -11px; border-radius: 50%; }
   .pp-map-pt--rel::before { inset: -15px; }
@@ -222,10 +237,10 @@ export const PERSON_PAGE_CHART_CSS = `
    A glyph (round 3 §10, G3): the kind's symbol (13 px, 12 on a phone) in the origin's colour, the
    origin (◇ ▲ ■, 6 px) under it; the labels 4 px lower than before, under that mark. */
 .pp-ch-hist { height: 58px; }
-.pp-ch-hist--bl { margin-top: 14px; }
 .pp-ch-hist--n { height: 32px; }
+/* Periods at the same time in lines one above the other (historyBarLanes; the row's margin-top makes the room). */
 .pp-ch-hbar { position: absolute; top: 0; height: 6px; border-radius: 3px; background: var(--hist-mark); opacity: .55; }
-.pp-ch-hbl { position: absolute; left: 0; bottom: 8px; font-size: 10px; line-height: 12px; white-space: nowrap; color: var(--text-faint); }
+.pp-ch-hbl { position: absolute; left: 0; right: 0; bottom: 8px; overflow: hidden; font-size: 10px; line-height: 12px; white-space: nowrap; text-overflow: ellipsis; color: var(--text-faint); }
 .pp-ch-hm { position: absolute; top: 12px; width: 0; height: 20px; }
 .pp-ch-hg { position: absolute; left: 0; top: 0; transform: translateX(-50%); line-height: 0; color: var(--hist-text); }
 .pp-ch-hg svg { display: block; }
@@ -238,7 +253,7 @@ export const PERSON_PAGE_CHART_CSS = `
 .pp-ch-ho.is-place::before { width: 0; height: 0; border-left: 3.5px solid transparent; border-right: 3.5px solid transparent; border-bottom: 6px solid var(--hist-place); }
 .pp-ch-ho.is-local::before { width: 5px; height: 5px; background: var(--hist-local); }
 .pp-ch-hn { position: absolute; left: 6px; top: 0; box-sizing: border-box; min-width: 13px; height: 13px; padding: 0 3px; border-radius: 7px; background: var(--hist-mark); color: var(--pp-bg, #fff); font-size: 9.5px; font-weight: 600; line-height: 13px; text-align: center; }
-.pp-ch-hl { position: absolute; font-size: 10.5px; line-height: 12px; white-space: nowrap; color: var(--text-faint); }
+.pp-ch-hl { position: absolute; overflow: hidden; font-size: 10.5px; line-height: 12px; white-space: nowrap; text-overflow: ellipsis; color: var(--text-faint); }
 .pp-ch-hl--c { font-weight: 600; color: var(--text-light); }
 .pp-ch-plabels { height: 18px; }
 .pp-ch-pl { position: absolute; bottom: 3px; overflow: hidden; padding-left: 2px; color: var(--text-light); font-size: 11.5px; font-weight: 600; white-space: nowrap; text-overflow: ellipsis; }
@@ -249,7 +264,8 @@ export const PERSON_PAGE_CHART_CSS = `
 .pp-ch-p--youth { background: var(--chart-young); }
 .pp-ch-p--life { background: var(--chart-life); }
 .pp-ch-p--marriage { background: var(--chart-married); }
-.pp-ch-p--widowed, .pp-ch-p--divorced { background: repeating-linear-gradient(135deg, var(--text-faint) 0 1.5px, transparent 1.5px 4px); }
+.pp-ch-p--widowed { background: repeating-linear-gradient(135deg, var(--text-faint) 0 1.5px, transparent 1.5px 4px); }
+.pp-ch-p--divorced, .pp-ch-p--separated { background: var(--chart-life); }
 .pp-ch-fade-s { -webkit-mask-image: linear-gradient(90deg, rgba(0,0,0,.12), #000 18%); mask-image: linear-gradient(90deg, rgba(0,0,0,.12), #000 18%); }
 .pp-ch-fade-e { -webkit-mask-image: linear-gradient(90deg, #000 82%, rgba(0,0,0,.12)); mask-image: linear-gradient(90deg, #000 82%, rgba(0,0,0,.12)); }
 .pp-ch-fade-s.pp-ch-fade-e { -webkit-mask-image: linear-gradient(90deg, rgba(0,0,0,.12), #000 18%, #000 82%, rgba(0,0,0,.12)); mask-image: linear-gradient(90deg, rgba(0,0,0,.12), #000 18%, #000 82%, rgba(0,0,0,.12)); }
@@ -282,6 +298,9 @@ export const PERSON_PAGE_CHART_CSS = `
 /* An undated union: the partner's line starts at the first known point (the first common child), faded in. */
 .pp-ch-ln--fs.pp-ch-ln--partner { background: linear-gradient(90deg, transparent, var(--accent) 30%); }
 .pp-ch-ln--fs.pp-ch-ln--on.pp-ch-ln--partner { background: linear-gradient(90deg, transparent, var(--accent) 30%, var(--accent) 80%, transparent); }
+/* A former partner: the line stops at the dated divorce or separation, faded out there. */
+.pp-ch-ln--fe.pp-ch-ln--partner { background: linear-gradient(90deg, var(--accent) 80%, transparent); }
+.pp-ch-ln--fs.pp-ch-ln--fe.pp-ch-ln--partner { background: linear-gradient(90deg, transparent, var(--accent) 30%, var(--accent) 80%, transparent); }
 .pp-ch-lb { position: absolute; left: 0; bottom: 5px; color: var(--text-light); font-size: 10.5px; line-height: 12px; white-space: nowrap; }
 .pp-ch-lb--end { left: auto; right: 0; }
 .pp-ch-axis { height: 18px; border-top: 1px solid var(--divider); }

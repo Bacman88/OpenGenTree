@@ -6,8 +6,10 @@
  */
 
 import { ResearchLink, ResearchSend, ResearchSendMode, Source, StromData, Person, PersonId, ResearchConflict, ResearchWriteHeld } from './types.js';
-import { ResearchInbox, LiveIntake, ResearchSendRecord } from './research-link.js';
+import { ResearchInbox, LiveIntake, ResearchSendRecord, SyncReply, SyncNotWritten } from './research-link.js';
+import type { NotWrittenItem } from './research-changes.js';
 import { ResearchHeldConflicts, trimHeldConflicts } from './research-device.js';
+import { hasEntryFields } from './source-location.js';
 
 /**
  * A send the research wrote vouches for its version (that version holds
@@ -322,6 +324,95 @@ export function pendingSendFate(
     return fate('discarded');
 }
 
+// ==================== WHAT A SEND DID NOT WRITE ====================
+
+/** What of a send's answer is kept as not written (`ResearchAutoState.notWritten`) and how it is told. */
+export interface ReplyNotWritten {
+    /** The items kept (at most 50): the listed ones (taken back left out), then the skipped ones with a code. */
+    items: NotWrittenItem[];
+    /** How many were not written in all (0: nothing to keep; a send not written at once: 0). */
+    count: number;
+    /** Changes it counted but neither wrote nor named. */
+    unexplained: number;
+    /**
+     * Nothing written and changes named (`sync.notWritten.codes`): "The research did not take N changes"
+     * in place of "nothing new" and of "Written 0, not written N".
+     */
+    notTaken: boolean;
+    /** Skipped changes told apart, as before ("skipped N"): all of them, or with codes those without one. */
+    skippedApart: number;
+}
+
+const keptItem = (n: SyncNotWritten, why: string, sourceId: string, sourceIdOf?: (xref: string) => string): NotWrittenItem => {
+    const citeIds = sourceIdOf && n.cites?.some(c => c.startsWith('@')) ? n.cites.map(c => c.startsWith('@') ? sourceIdOf(c) : '') : [];
+    return {
+        person: n.person, fact: n.fact, why, ...(why === 'removed' && n.removedBy ? { removedBy: n.removedBy } : {}),
+        ...(n.name ? { name: n.name } : {}), ...(n.family ? { family: n.family } : {}),
+        ...(n.source ? { source: n.source } : {}), ...(sourceId ? { sourceId } : {}), ...(n.place ? { place: n.place } : {}),
+        ...(n.code ? { code: n.code } : {}), ...(Object.keys(n.params).length ? { params: n.params } : {}),
+        ...(n.cites?.length ? { cites: n.cites } : {}), ...(citeIds.some(Boolean) ? { citeIds } : {}),
+    };
+};
+
+/** A skipped change with a code, kept as a not-written item (what it is about from its params). */
+const skippedItem = (x: SyncReply['skipped'][number]): NotWrittenItem => {
+    const p = x.params;
+    return {
+        person: p.person ?? '', fact: p.fact ?? '', why: '',
+        ...(p.family ? { family: p.family } : {}), ...(p.source ? { source: p.source } : {}), ...(p.place ? { place: p.place } : {}),
+        code: x.code, ...(Object.keys(p).length ? { params: p } : {}), skipped: true,
+    };
+};
+
+/**
+ * What a send's answer did not write: the items it names (`notWritten`, taken
+ * back left out: it has its own word), with codes also what it skipped
+ * (`skipped` with a `code`, the same list), and what it counted but did not
+ * name. `written`: the send was written (or took nothing); `codes`: a research
+ * with `sync.notWritten.codes`; `removedOn`: one with `sync.removed` (a
+ * `removed` from any other is no reason); `sourceIdOf`: the app's source of a
+ * sent file's xref.
+ */
+export function replyNotWritten(reply: SyncReply, o: { written: boolean; codes: boolean; removedOn: boolean; sourceIdOf?: (xref: string) => string }): ReplyNotWritten {
+    const explained = reply.skipped.length + (reply.conflicts ?? 0)
+        + (reply.notWritten.length ? reply.notWritten.length : reply.takenBack ?? 0);
+    const unexplained = o.written && reply.applied !== null && reply.changes !== null ? reply.changes - reply.applied - explained : 0;
+    const listed = reply.notWritten.filter(n => n.why !== 'takenBack');
+    const skippedCoded = o.codes ? reply.skipped.filter(x => x.code) : [];
+    const count = o.written ? listed.length + skippedCoded.length + Math.max(0, unexplained) : 0;
+    const items = [
+        ...listed.map(n => {
+            const sourceId = n.source.startsWith('@') && o.sourceIdOf ? o.sourceIdOf(n.source) : '';
+            return keptItem(n, n.why === 'removed' && !o.removedOn ? '' : n.why, sourceId, o.sourceIdOf);
+        }),
+        ...skippedCoded.map(skippedItem),
+    ].slice(0, 50);
+    const wrote = reply.applied ?? reply.changes;
+    return {
+        items, count, unexplained: Math.max(0, unexplained),
+        notTaken: o.codes && count > 0 && (wrote ?? 0) === 0,
+        skippedApart: o.codes ? reply.skipped.filter(x => !x.code).length : reply.skipped.length,
+    };
+}
+
+/**
+ * What a send's record in `/status.sends` says it did not write (V5, read
+ * only from a research with `sync.notWritten.codes`): its items (at most 50,
+ * taken back left out), its skipped changes with a code, and those it
+ * counted beyond the list (`notWrittenCount`) as not named. Null: it says none.
+ */
+export function sendRecordNotWritten(rec: ResearchSendRecord, removedOn: boolean): { items: NotWrittenItem[]; unexplained: number } | null {
+    const all = rec.notWritten ?? [];
+    const listed = all.filter(n => n.why !== 'takenBack');
+    const skipped = (rec.skipped ?? []).filter(x => x.code);
+    const beyond = Math.max(0, (rec.notWrittenCount ?? all.length) - all.length);
+    if (!listed.length && !skipped.length && !beyond) return null;
+    return {
+        items: [...listed.map(n => keptItem(n, n.why === 'removed' && !removedOn ? '' : n.why, '')), ...skipped.map(skippedItem)].slice(0, 50),
+        unexplained: beyond,
+    };
+}
+
 // ==================== TRANSCRIPTS: LEAD OR EVIDENCE ====================
 
 /** FNV-1a 32-bit. */
@@ -334,9 +425,12 @@ function fnv(text: string): string {
     return (h >>> 0).toString(36);
 }
 
-/** What a reading of the entry consists of: its wording and its page. */
+/** What a reading of the entry consists of: its wording and its page (with its folio and image when it has them, spec 075). */
 export function sourceReadingHash(src: Source): string {
-    return fnv(`${(src.transcript ?? '').trim()}\u0000${(src.reference ?? '').trim()}`);
+    const page = hasEntryFields(src)
+        ? [src.folio, src.image, src.reference].map(v => (v ?? '').trim()).join('\u0000')
+        : (src.reference ?? '').trim();
+    return fnv(`${(src.transcript ?? '').trim()}\u0000${page}`);
 }
 
 /** Every source with a transcript, by id → reading hash (what a send carries). */
@@ -390,7 +484,7 @@ export function unverifiedOlderSources(data: StromData, link: ResearchLink | und
 }
 
 /** The user's values a conflict can be about: the name (the surname after marriage and the one the person goes by too), sex, birth and death. */
-const CONFLICT_FIELDS: (keyof Person)[] = ['firstName', 'lastName', 'marriedSurname', 'primaryName', 'gender', 'birthDate', 'birthPlace', 'deathDate', 'deathPlace'];
+const CONFLICT_FIELDS: (keyof Person)[] = ['firstName', 'lastName', 'marriedSurname', 'marriedFirstName', 'primaryName', 'gender', 'birthDate', 'birthPlace', 'deathDate', 'deathPlace'];
 
 /**
  * People whose value in the app the research's version would replace while a

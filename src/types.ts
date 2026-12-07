@@ -3,6 +3,18 @@
  * Branded types for type-safe IDs and comprehensive interfaces
  */
 
+// Only types live here: a change to this file needs the typecheck, not the
+// tests that run the code. Runtime values and helpers of the model are in
+// src/ids.ts, src/model-values.ts, src/layout-config.ts and src/version.ts
+// (STROM_DATA_VERSION with its history, APP_VERSION).
+import type { HealthReport } from './tree-health.js';
+import type { LAST_FOCUSED, PARTNERSHIP_CITATION_FIELDS, PERSON_CITATION_FIELDS } from './model-values.js';
+
+// Kept for readers outside the app that take the data version of a checkout
+// from this file (the research's tests of the app's GEDCOM path). App code
+// imports it from src/version.ts, so no module of the app loads this file.
+export { STROM_DATA_VERSION } from './version.js';
+
 // ==================== BRANDED TYPES ====================
 
 /** Branded type for Person IDs - prevents mixing with other string IDs */
@@ -10,64 +22,6 @@ export type PersonId = string & { readonly __brand: 'PersonId' };
 
 /** Branded type for Partnership IDs */
 export type PartnershipId = string & { readonly __brand: 'PartnershipId' };
-
-/** Helper to create a PersonId from string */
-export function toPersonId(id: string): PersonId {
-    return id as PersonId;
-}
-
-/** Helper to create a PartnershipId from string */
-export function toPartnershipId(id: string): PartnershipId {
-    return id as PartnershipId;
-}
-
-let idSeq = 0;
-
-/**
- * The end of a generated id: a counter of this page, then randomness. The
- * counter makes ids made within one millisecond unique (a GEDCOM import makes
- * thousands at once, and 5 random characters alone collided: a person lost);
- * the randomness keeps two windows apart.
- */
-export function uniqueIdSuffix(): string {
-    idSeq = (idSeq + 1) % 1679616;
-    return `${idSeq.toString(36).padStart(4, '0')}${Math.random().toString(36).slice(2, 7)}`;
-}
-
-/** Generate unique PersonId */
-export function generatePersonId(): PersonId {
-    return `p_${Date.now()}_${uniqueIdSuffix()}` as PersonId;
-}
-
-/** Generate unique PartnershipId */
-export function generatePartnershipId(): PartnershipId {
-    return `u_${Date.now()}_${uniqueIdSuffix()}` as PartnershipId;
-}
-
-/** Generate unique LifeEvent id */
-export function generateLifeEventId(): string {
-    return `ev_${Date.now()}_${uniqueIdSuffix()}`;
-}
-
-/** Generate unique EventParticipant id */
-export function generateParticipantId(): string {
-    return `pt_${Date.now()}_${uniqueIdSuffix()}`;
-}
-
-/** Generate unique Source id */
-export function generateSourceId(): string {
-    return `src_${Date.now()}_${uniqueIdSuffix()}`;
-}
-
-/** Generate unique SourceExcerpt id */
-export function generateExcerptId(): string {
-    return `exc_${Date.now()}_${uniqueIdSuffix()}`;
-}
-
-/** Generate unique Attachment id */
-export function generateAttachmentId(): string {
-    return `att_${Date.now()}_${uniqueIdSuffix()}`;
-}
 
 // ==================== CORE ENTITIES ====================
 
@@ -77,51 +31,8 @@ export function generateAttachmentId(): string {
  */
 export type Gender = 'male' | 'female' | 'unknown';
 
-/** Every value of Gender, in the order the person dialog offers them. */
-export const GENDERS: readonly Gender[] = ['male', 'female', 'unknown'];
-
-/** True for a value of Gender (data from a file, a form, an older app). */
-export function isGender(value: unknown): value is Gender {
-    return value === 'male' || value === 'female' || value === 'unknown';
-}
-
-/** The other sex of a couple: male ↔ female; unknown stays unknown. */
-export function oppositeGender(gender: Gender | undefined): Gender {
-    return gender === 'male' ? 'female' : gender === 'female' ? 'male' : 'unknown';
-}
-
-/**
- * Two persons who may be the same one as far as their sex goes: the same
- * sex, or either of them unknown (merge, duplicate matching).
- */
-export function gendersCompatible(a: Gender | undefined, b: Gender | undefined): boolean {
-    return a === b || a === 'unknown' || b === 'unknown' || a === undefined || b === undefined;
-}
-
-/**
- * The two sides of a couple, left (the father's / husband's side) and right:
- * a man on the left, a woman on the right, a person of unknown sex on the
- * side the other one leaves free; two of one sex, or two unknown, keep the
- * order they are given in.
- */
-export function coupleSides<T extends { gender?: Gender }>(a: T, b: T): [T, T] {
-    if (a.gender === 'male' && b.gender !== 'male') return [a, b];
-    if (b.gender === 'male' && a.gender !== 'male') return [b, a];
-    if (b.gender === 'female' && a.gender !== 'female') return [a, b];
-    if (a.gender === 'female' && b.gender !== 'female') return [b, a];
-    return [a, b];
-}
-
-/**
- * A person's (first two) parents in the father's and the mother's slot, by
- * the rule of coupleSides; one parent alone stands in the father's slot
- * unless she is a woman.
- */
-export function parentSlots<T extends { gender?: Gender }>(parents: readonly T[]): [T | null, T | null] {
-    if (parents.length === 0) return [null, null];
-    if (parents.length === 1) return parents[0].gender === 'female' ? [null, parents[0]] : [parents[0], null];
-    return coupleSides(parents[0], parents[1]);
-}
+/** Shape of the lineage marker on cards (spec 112, R1); 'none' draws none. */
+export type BranchMarker = 'arc' | 'tag' | 'stripe' | 'corner' | 'none';
 
 export type PartnershipStatus = 'married' | 'partners' | 'divorced' | 'separated';
 
@@ -139,7 +50,13 @@ export type LifeEventType =
     | 'adoption' | 'naturalization' | 'will' | 'probate'
     // What was written about the person rather than done by them.
     | 'title' | 'nationality'
-    | 'cremation';
+    | 'cremation'
+    // A census: the person as a household listed them (spec 053).
+    | 'census'
+    // The person's own part at another's event (spec 085 §6): godparent at a
+    // baptism, witness at a wedding. GEDCOM EVEN + TYPE; LifeEvent.roleAt says
+    // whose event it was.
+    | 'godparent' | 'weddingWitness';
 
 /**
  * A single life event. birth/death are represented by the first-class
@@ -173,6 +90,12 @@ export interface EventParticipant {
     name?: string;
     /** What the record says about them ("soused, kovář"). */
     note?: string;
+    /**
+     * Persons of the tree the user said this participant recorded by name is
+     * not ("Not this person", spec 085 §6, data v20): the offer to link them
+     * is not made again.
+     */
+    linkRejected?: PersonId[];
 }
 
 /**
@@ -183,12 +106,13 @@ export interface EventParticipant {
  */
 export type FactStatus = 'lead' | 'possible' | 'probable' | 'proven';
 
-export const FACT_STATUSES: readonly FactStatus[] = ['lead', 'possible', 'probable', 'proven'];
-
-/** The status a `_STROM_STATUS` value names, or undefined for one the app does not know. */
-export function parseFactStatus(value: string | undefined): FactStatus | undefined {
-    const v = value?.trim().toLowerCase();
-    return (FACT_STATUSES as readonly string[]).includes(v ?? '') ? v as FactStatus : undefined;
+/** One more family a GEDCOM file recorded a person in as a child (Person.alsoChildOf). */
+export interface AlsoChildOf {
+    partnershipId: PartnershipId;
+    /** FAMC > PEDI as the file gave it (lower case), when it gave one. */
+    pedi?: string;
+    /** The line of the person's note the import wrote for it. */
+    note: string;
 }
 
 export interface LifeEvent {
@@ -208,10 +132,117 @@ export interface LifeEvent {
     note?: string;
     /** Ids of Source entries (StromData.sources) citing this event. */
     sourceIds?: string[];
+    /** A citation's own QUAY where it differs from its source's (see CitationQuay). */
+    citationQuay?: CitationQuay<'sourceIds'>;
+    /** The citation the user chose as the fact's main one (see CitationMain, data v21). */
+    citationMain?: CitationMain<'sourceIds'>;
     /** Godparents, witnesses, the officiating priest… (see EventParticipant). */
     participants?: EventParticipant[];
     /** The research's status of the event (see FactStatus). */
     status?: FactStatus;
+    /**
+     * The e-mail addresses the GEDCOM file gave under the event (`2 EMAIL`,
+     * MyHeritage's contact under RESI), as written. They are the person's
+     * contact (Person.emails, data v26); "Back to {prog}" writes each back as
+     * `2 EMAIL` under this event while the contact still has it. A tree of an
+     * older app had each as a line of the note ("E-mail: …") too, written
+     * back while that line was still there.
+     */
+    gedcomEmails?: string[];
+    /**
+     * What another program's file wrote on the event's own line where
+     * GEDCOM gives it no value (`1 EDUC Gymnázium`, `1 BURI By the church`,
+     * `1 EVEN …` beside its TYPE), as written. It is the first line of the
+     * note, which is what the app shows; "Back to {prog}" writes it on the
+     * line again while the note still begins with it.
+     */
+    gedcomValue?: string;
+    /**
+     * What kind of census another program's file wrote (`1 CENS` /
+     * `2 TYPE Census of Bohemia`), as written. It is the first line of the
+     * note, which is what the app shows; the GEDCOM export writes it as
+     * `2 TYPE` again while the note still begins with it.
+     */
+    gedcomType?: string;
+    /**
+     * The event's ADDR as the file wrote it, from `2 ADDR` with the lines
+     * under it (`3 ADR1 Ulice 5`), and the address the import read from it.
+     * "Back to {prog}" writes those lines while the address is still that one.
+     */
+    gedcomAddress?: { value: string; lines: string[] };
+    /**
+     * One event that happened to several persons at once (a census household,
+     * a residence, a move; spec 085, data v20): each person keeps a copy of the
+     * event and the copies share this id (`[A-Za-z0-9]{4,16}` from the app,
+     * unique in the tree, opaque; GEDCOM `2 _STROM_SHARE`). The common fields
+     * (SHARED_EVENT_COMMON_FIELDS) are written to every copy at once by the
+     * DataManager's shared-event methods; age, the research's status, the
+     * confirmation, the origin marks and `shareRole` are the copy's own. Only
+     * shareable types (eventIsShareable) carry it; a group of one copy is an
+     * ordinary event and loses the id when the tree is read.
+     */
+    shareId?: string;
+    /**
+     * The person's role in a shared event as the user wrote it ("maid",
+     * "lodger"; GEDCOM `3 _ROLE` under `_STROM_SHARE`); absent = a member of
+     * the household. The copy's own field.
+     */
+    shareRole?: string;
+    /**
+     * The person's own record of a part at another's event (types 'godparent'
+     * and 'weddingWitness', spec 085 §6, data v20): the role, whose event it
+     * was (a person's or a couple's, either may be missing when the record
+     * left the tree) and its type; `eventId` points at the event itself in
+     * the app (a person's event id, or 'marriage' / a couple event id).
+     * GEDCOM `2 _STROM_ROLE` + `3 _STROM_AT` + `4 TYPE`.
+     */
+    roleAt?: EventRoleAt;
+}
+
+/**
+ * The edits of a portrait over its original (spec 107), applied in this
+ * order: mirror, quarter turns, straighten, crop. The math lives in
+ * src/photo.ts (portraitRect, clampPortraitCrop…).
+ */
+export interface PortraitCrop {
+    /**
+     * The frame (a square in pixels) in fractions of the image after the
+     * mirror and the quarter turns, from the top left: w × width = h × height.
+     * The frame's side is at most the image's longer side (min(w, h) ≤ 1; the
+     * whole photo in the frame below 100 %); it may reach past the image's edge (x < 0, x + w > 1…)
+     * as long as its centre lies on the image — the part off the image is
+     * PORTRAIT_EMPTY_FILL in the portrait.
+     */
+    region: { x: number; y: number; w: number; h: number };
+    /** Clockwise turn in quarter turns (none = upright). */
+    quarterTurns?: 1 | 2 | 3;
+    /** Straightening in degrees, −45…45 in steps of 0.5; positive = clockwise, about the frame's centre. */
+    angle?: number;
+    /** Mirrored horizontally (before the turns). */
+    mirror?: true;
+}
+
+/**
+ * Where a portrait was cut from (Person.photoSource): exactly one of an image
+ * attachment of the same person or a union's photo (Partnership.photo), with
+ * the crop. JSON and backups only, never GEDCOM; patterned on
+ * SourceExcerpt.fromAttachmentId + region.
+ */
+export interface PortraitSource extends PortraitCrop {
+    /** An image file of the same person (StromData.media, a place of the person)… */
+    attachmentId?: string;
+    /** …or the photo of one of the person's unions (Partnership.photo). */
+    partnershipId?: PartnershipId;
+}
+
+/** Whose event a person's own godparent / witness event belongs to (LifeEvent.roleAt). */
+export interface EventRoleAt {
+    role: ParticipantRole;
+    personId?: PersonId;
+    partnershipId?: PartnershipId;
+    /** The app's type of that event ('baptism', 'marriage', a couple event type…). */
+    eventType: string;
+    eventId?: string;
 }
 
 /**
@@ -253,9 +284,6 @@ export interface SourceExcerpt {
     orient?: number;
 }
 
-/** The UI offers at most this many excerpts per source (an entry across a page break). */
-export const MAX_EXCERPTS_UI = 2;
-
 /**
  * A source/citation entry. Sources are a per-tree catalog (StromData.sources);
  * persons, events and partnerships reference them by id via sourceIds, so one
@@ -270,13 +298,45 @@ export interface Source {
     title: string;
     /** Archive / institution holding the source. */
     repository?: string;
-    /** Signature / inventory number / page. */
+    /**
+     * The call number of the book the entry is in ("N 7", "inv. no. 1702";
+     * spec 075, data v18). GEDCOM `2 CALN` under the record's `1 REPO`.
+     */
+    callNumber?: string;
+    /**
+     * The folio or page as the book numbers it, with its word ("fol. 12v",
+     * "pag. 112", a bare "12v" too; spec 075, data v18). GEDCOM `1 _STROM_FOLIO`.
+     */
+    folio?: string;
+    /**
+     * The image number as the archive's portal counts it ("34", "57–58",
+     * "34a"; text, spec 075, data v18). GEDCOM `1 _STROM_IMAGE`.
+     */
+    image?: string;
+    /**
+     * The image number is the research's, found from the scans it keeps of the
+     * entry, not written by anyone (GEDCOM `2 _STROM_DERIVED Y` under
+     * `_STROM_IMAGE`). The location may then name another image (an index's
+     * page) on purpose: composing the PAGE cuts nothing of it, it only adds
+     * the image when the location does not say it (src/source-location.ts).
+     * Dropped when the image is changed by hand.
+     */
+    imageDerived?: boolean;
+    /**
+     * "Further location" — the rest of where the entry stands (its number, a
+     * column) when the source has any of callNumber / folio / image; without
+     * them (an older source) the whole location as written ("fol. 12v, č. 5,
+     * snímek 34"), kept as it is (see src/source-location.ts). GEDCOM: the
+     * PAGE composed of folio, this and the image; `1 _STROM_LOCATOR` this alone.
+     */
     reference?: string;
     url?: string;
     note?: string;
     /**
-     * GEDCOM QUAY 0–3 (unreliable … primary evidence). Preserved on import
-     * (first citation wins, like `reference`) and re-exported on citations.
+     * GEDCOM QUAY 0–3 (unreliable … primary evidence): the source's default
+     * reliability. Preserved on import (the record's own first citation wins,
+     * like `reference`) and re-exported on citations; a citation with another
+     * QUAY keeps its own (CitationQuay, data v19).
      */
     quality?: number;
     /** Verbatim transcript of the entry (GEDCOM SOUR.TEXT). */
@@ -287,6 +347,14 @@ export interface Source {
      * GEDCOM: citation DATA.DATE (entry recording date).
      */
     recordDate?: string;
+    /**
+     * The events the record records, as GEDCOM tags in upper case (GEDCOM
+     * 5.5.1 EVENTS_RECORDED, `1 DATA / 2 EVEN CHR, BURI` on the source
+     * record), e.g. `["CHR"]` for a baptism entry (data v21). A citation of
+     * such a record at a fact of that event is its primary record in the
+     * order of a fact's citations (src/citation-order.ts).
+     */
+    events?: string[];
     /** Crops of the entry from its scan (see SourceExcerpt). */
     excerpts?: SourceExcerpt[];
     /**
@@ -307,6 +375,19 @@ export interface Source {
      */
     readBy?: SourceReadBy;
     /**
+     * The day the user confirmed the research's transcript in the app (ISO
+     * `YYYY-MM-DD`, GEDCOM `2 _CONF` under `_STROM_READ`): the user's part of
+     * `readBy: both` comes from that confirmation and can be taken back. Only
+     * while it holds for the wording the research has; from the research only.
+     */
+    readConfirmed?: string;
+    /**
+     * The research's mark of the transcript's wording (GEDCOM `2 _TXT` under
+     * `_STROM_READ`): opaque, never computed here — only given back with a
+     * confirmation (POST /sources/confirm), so it applies to that wording.
+     */
+    readMark?: string;
+    /**
      * The research's reading this entry was written from ("Read a document":
      * its id, `D…`). With it the research takes the source as that reading's
      * entry. GEDCOM `1 _STROM_READING` on the record (only to a research that
@@ -315,6 +396,14 @@ export interface Source {
     reading?: string;
     /** That reading's entry (`entries[].id`, e.g. "e1"). GEDCOM `2 _STROM_ENTRY` under `_STROM_READING`. */
     readingEntry?: string;
+    /**
+     * The research has this source's original on its computer (an excerpt, an
+     * image or the input scan) and a transcript to compare a new reading with:
+     * it can read the source again from the original (spec 059, `POST
+     * sources/read`). GEDCOM `1 _STROM_ORIG Y` on the record; from the
+     * research only, written back as it came.
+     */
+    originalInResearch?: boolean;
     /**
      * The SHA-256 of the page the entry is on, when no excerpt carries it
      * (`excerpts[].originalSha`). GEDCOM `1 _STROM_SHA` on the record.
@@ -336,6 +425,37 @@ export interface Source {
      * mark as an excerpt's `clip`; `input` = the whole input of a document).
      */
     heldClips?: string[];
+    /** The import (StromData.imports id) the source record came from. */
+    importId?: string;
+    /**
+     * Another program's own level-1 tags of the source record (`1 _TYPE`,
+     * `1 _MEDI` of MyHeritage…), kept as the file wrote them for "Back to
+     * {prog}" (spec 066 G8), as Person.gedcomExtra. A `1 _STROM_CITE` block
+     * holds the lines of the citation this entry came from that Strom does
+     * not read (DATA > TEXT, EVEN > ROLE), written under the citation.
+     */
+    gedcomExtra?: GedcomExtra[];
+    /**
+     * The source record's xref in the loaded GEDCOM files (only `from` and
+     * `xref` of OriginalIds). The sources a record became — one per page
+     * cited, see the import — share it, and "Back to {prog}" writes them
+     * as that one record again, the pages on the citations (spec 066 K3.1).
+     */
+    originalIds?: OriginalIds[];
+    /**
+     * The record's AUTH as the file wrote it. It is also a line of the note
+     * ("Author: …", in the language of the import), which is what the app
+     * shows; "Back to {prog}" writes it as `1 AUTH` while that line is still
+     * in the note (like LifeEvent.gedcomEmails).
+     */
+    gedcomAuthor?: string;
+    /**
+     * The record's TEXT as the file wrote it when it had HTML in it (a link
+     * of MyHeritage); the transcript is its plain text, the link's address
+     * kept. "Back to {prog}" writes it as written while the transcript is
+     * still that text.
+     */
+    gedcomText?: string;
 }
 
 /** Why the research left a source's image out of its file (see Source.imageHeld). */
@@ -376,8 +496,6 @@ export interface Attachment {
     dataUrl: string;
     sizeBytes: number;
     note?: string;
-    /** Optional link to a Source (StromData.sources). */
-    sourceId?: string;
     /** The original file behind the preview (a tree linked to Strom Research). */
     original?: MediaOriginal;
     /**
@@ -386,7 +504,50 @@ export interface Attachment {
      * file by its hash. The research may bring a preview in a later version.
      */
     originalOnly?: true;
+    /**
+     * The picture's date as the file it came from wrote it (GEDCOM `_DATE`
+     * under its OBJE, e.g. MyHeritage's photo date; spec 066 G8). Not shown;
+     * written back by "Back to {prog}" only.
+     */
+    date?: string;
+    /** The file's title (spec 102 K1.1); missing or empty = none, the file's name stands for it. */
+    title?: string;
+    /** What the file is (spec 102), as the research's materials say it. */
+    kind?: MaterialKind;
+    /** Who gave the title, the date and the kind (spec 102 §13: an agent never overwrites a person's); missing = 'user'. */
+    titleBy?: MediaBy;
+    dateBy?: MediaBy;
+    kindBy?: MediaBy;
+    /**
+     * Where the file is in the tree, in the order it was put there (data v24):
+     * a person, a person's fact or event, a couple, a couple's event or a
+     * source. Empty only on a record taken out of the tree (`removed`).
+     */
+    places: MediaPlace[];
+    /** Taken out of a tree linked to an archive (spec 102 §9): the places it had, for "Restore". */
+    removed?: { at: string; reason?: 'unrelated' | 'duplicate'; places: MediaPlace[] };
+    /** When the file came into the tree (ISO); missing = earlier. */
+    addedAt?: string;
 }
+
+/** What a file of the tree is (spec 102): the same words as the research's materials. */
+export type MaterialKind = 'photo' | 'document' | 'record' | 'other';
+
+/** Who gave a file's detail: a person or the research's agent (spec 102 §13). */
+export type MediaBy = 'user' | 'agent';
+
+/**
+ * One place of a file in the tree (data v24, StromData.media): shaped as a
+ * citation's context, plus a source. Each may say who put it there (`by`,
+ * spec 102 §13; missing = 'user').
+ */
+export type MediaPlace = (
+    /** The person, their birth or death (`fact`) or one of their events (`eventId`, LifeEvent.id); at most one of the two. */
+    | { personId: PersonId; fact?: 'birth' | 'death'; eventId?: string }
+    /** The couple or one of its events (CoupleEvent.id). */
+    | { partnershipId: PartnershipId; eventId?: string }
+    | { sourceId: string }
+) & { by?: MediaBy };
 
 export interface Person {
     id: PersonId;
@@ -406,6 +567,14 @@ export interface Person {
      * surname. Search and merge matching find the person under both.
      */
     marriedSurname?: string;
+    /**
+     * The given names of the name after marriage when they are not the
+     * person's own (firstName): "Jana Kateřina /Nováková/" beside the birth
+     * name "Jana /…/" (GEDCOM NAME > TYPE married, as the file wrote it).
+     * Shown with the married surname and written back in that NAME. Only with
+     * a married surname — without it the field is dropped (load and save).
+     */
+    marriedFirstName?: string;
     /**
      * Which surname the person goes by (the user's choice, never derived from
      * a divorce or the order of names): 'birth' = the birth surname
@@ -427,7 +596,19 @@ export interface Person {
     dismissedMarriedSuggestion?: string;
     gender: Gender;
     isPlaceholder: boolean;
+    /**
+     * The person's unions. With `marriageOrderManual` their order here is the
+     * order of the marriages set by hand; otherwise only a tie-break of the
+     * order by dates (marriageOrder, src/marriage-order.ts).
+     */
     partnerships: PartnershipId[];
+    /**
+     * The order of the person's marriages was set by hand (spec 152, data
+     * v28): `partnerships` holds it. Absent = by dates. Belongs to the person,
+     * not to a union (the partner has the same union in an order of their
+     * own). True or absent, nothing else.
+     */
+    marriageOrderManual?: true;
     parentIds: PersonId[];
     childIds: PersonId[];
     // Extended info
@@ -435,6 +616,11 @@ export interface Person {
     birthPlace?: string;
     /** House or address of the birth (GEDCOM BIRT > ADDR). */
     birthAddress?: string;
+    /**
+     * An age written at the birth (BIRT > AGE) by a Strom file (the
+     * research's): not shown, kept so it goes back as it came.
+     */
+    birthAge?: string;
     deathDate?: string;
     deathPlace?: string;
     /** Cause of death as recorded (DEAT > CAUS). */
@@ -446,6 +632,14 @@ export interface Person {
     /** The research's status of the birth and of the death fields (see FactStatus). */
     birthStatus?: FactStatus;
     deathStatus?: FactStatus;
+    /**
+     * The research's status of the name (fact `name`, `_STROM_STATUS` under the
+     * primary NAME of the research's or the app's own file); read, shown and
+     * sent back as it came, never worked out here.
+     */
+    nameStatus?: FactStatus;
+    /** …and of the name after marriage (the NAME with TYPE married that gave marriedSurname): shown quietly, no mark of the card. */
+    marriedNameStatus?: FactStatus;
     /**
      * Dates as the GEDCOM file wrote them, by their flex value, where the
      * app's own form would write them differently ('CAL 1885' is '~1885',
@@ -474,6 +668,13 @@ export interface Person {
      */
     question?: string;
     /**
+     * The person's e-mail addresses (data version 26, spec 134 K0.10): the
+     * contact a GEDCOM file gives as `1 RESI` / `2 EMAIL` (MyHeritage) or
+     * `1 EMAIL`, or one typed in the person editor. A contact, not an event:
+     * written out as `1 RESI` / `2 EMAIL` (see src/person-contact.ts).
+     */
+    emails?: string[];
+    /**
      * Other written forms of this person's name: how the registers actually
      * spell it (Fischek / Fíšek / Fissek), an alias, or the Czech "jméno po
      * chalupě" — the farm a family was known by, which on a village identified
@@ -488,15 +689,49 @@ export interface Person {
     nameVariants?: string[];
     isLocked?: boolean;
     /**
+     * When the person came into the tree (ISO; spec 084 §8, data version
+     * 22): written when a person is added, a GEDCOM file imported, another
+     * tree merged in or the research brings a new person. Never edited by
+     * hand, never guessed for older people (absent = "earlier"), never
+     * written to GEDCOM.
+     */
+    addedAt?: string;
+    /**
+     * When the person was last changed (ISO; spec 136 D4): written by the
+     * DataManager on every edit of the person, their events, unions and
+     * citations. Absent for people not changed since it is recorded (and for
+     * people only added: their time is `addedAt`). Never written to GEDCOM.
+     */
+    changedAt?: string;
+    /**
      * Explicit override of the "is this person alive?" heuristic used by the
      * living-privacy export filter. true = deceased, false = definitely alive,
      * undefined = fall back to the age heuristic.
      */
     isDeceased?: boolean;
+    /**
+     * Families the GEDCOM file also recorded the person in as a child, besides
+     * the one the person hangs from here (a person has one pair of parents):
+     * each with the line of the note that says so ("Also recorded as child
+     * of …", in the language of the import). While that line is in the note,
+     * an export writes the link back (`1 FAMC` + PEDI, the family's `1 CHIL`)
+     * instead of the line (spec 066 K3.1).
+     */
+    alsoChildOf?: AlsoChildOf[];
     /** Compressed square JPEG portrait as a data URL (see src/photo.ts). */
     photo?: string;
     /** Original file name of the uploaded photo (UX only). */
     photoOriginalName?: string;
+    /** The portrait's date as the file it came from wrote it (see Attachment.date); goes with the photo. */
+    photoDate?: string;
+    /**
+     * Where the portrait was cut from (spec 107, data v23): an image attachment
+     * of this person or the couple's photo of one of their unions, with the
+     * crop. Only when the portrait was made in the crop editor from that
+     * original; goes with the photo (a new or removed photo drops it). JSON
+     * and backups only, never GEDCOM.
+     */
+    photoSource?: PortraitSource;
     /** Life events other than birth/death (see LifeEvent). */
     events?: LifeEvent[];
     /** This person's chapter in the family book (GEDCOM _STORY on INDI). */
@@ -507,8 +742,14 @@ export interface Person {
     birthSourceIds?: string[];
     /** Sources citing the death fields (deathDate / deathPlace; GEDCOM DEAT.SOUR). */
     deathSourceIds?: string[];
-    /** Attached documents (scans, certificates, letters…). */
-    attachments?: Attachment[];
+    /** A citation's own QUAY where it differs from its source's, per list (see CitationQuay). */
+    citationQuay?: CitationQuay<PersonCitationField>;
+    /**
+     * The main citation the user chose for the birth and the death (see
+     * CitationMain, data v21). Never of `sourceIds`: the person's own
+     * citations are no fact (an entry there is dropped when the tree is read).
+     */
+    citationMain?: CitationMain<PersonCitationField>;
     /**
      * Per-parent relationship type, keyed by parent PersonId. A missing entry
      * (or 'biological') is the default, so existing data needs no migration.
@@ -522,6 +763,222 @@ export interface Person {
      * whole by each new version.
      */
     research?: PersonResearch;
+    /**
+     * Origin from a loaded GEDCOM file (spec 066, data version 15): the
+     * import (StromData.imports id) the person came from. Absent: entered here.
+     */
+    importId?: string;
+    /**
+     * Each fact's value as it came from a loaded GEDCOM file, by fact key
+     * (`firstName`, `lastName`, `gender`, `birthDate`, `birthPlace`,
+     * `deathDate`, `deathPlace`, `event:<id>.date|place|value`, see
+     * src/import-origin.ts). A fact is "from the family tree" only while its
+     * value equals the stored one; an edit ends it, nothing is switched by hand.
+     */
+    importedValues?: Record<string, ImportedValue>;
+    /** Parent links that came from a loaded GEDCOM file: parent id -> import id. */
+    importedParents?: Record<string, string>;
+    /**
+     * The person's ids in the loaded GEDCOM files (spec 066 K3.2): one entry
+     * per import the person came from or was merged with, the record's xref
+     * and its id lines as the file wrote them. Written back by "Back to {prog}".
+     */
+    originalIds?: OriginalIds[];
+    /**
+     * Another program's own level-1 tags on the person (`1 _XXX` and the lines
+     * under it) that the app does not read (spec 066 G8): kept as the file
+     * wrote them, one entry per import, and written back only by "Back to
+     * {prog}" for that program. Never sent to the research, never in Strom's
+     * own file.
+     */
+    gedcomExtra?: GedcomExtra[];
+    /**
+     * The research's origin of each fact (GEDCOM `_STROM_ORIGIN`, `_STROM_WAS`,
+     * `_STROM_SEX_ORIGIN`), by fact (`name`, `sex`, `birth`, `death`,
+     * `event:<id>`). Research trees only; read from the research's file,
+     * never from another file, never sent back.
+     */
+    researchOrigins?: Record<string, ResearchFactOrigin>;
+    /**
+     * Facts a person confirmed by hand ("Verified from the scan", spec 065),
+     * by fact (`name`, `sex`, `birth`, `death`, `event:<id>`). Valid only
+     * while the fact keeps the value it was confirmed with. Kept in JSON and
+     * in Strom's own GEDCOM (`2 _STROM_CONFIRMED <date>` under the fact).
+     */
+    confirmed?: Record<string, FactConfirmation>;
+    /**
+     * What the research says about re-verifying each fact (GEDCOM
+     * `_STROM_CONFIRMED`, `_STROM_VERIFY`, `_STROM_CHECKED`, spec 065), by
+     * fact. Research trees only; read from the research's file, never sent back.
+     */
+    researchVerify?: Record<string, ResearchFactVerify>;
+}
+
+/** One GEDCOM file loaded into the tree (StromData.imports, spec 066). */
+export interface ImportRecord {
+    /** "I1", "I2"… (the app's), "R1"… (an import the research made). */
+    id: string;
+    /** The program that wrote the file (HEAD > SOUR > NAME, else the SOUR value). */
+    program: string;
+    /** HEAD > SOUR > VERS. */
+    version?: string;
+    /** HEAD > DATE as written. */
+    fileDate?: string;
+    /** When it was loaded into Strom (ISO date). */
+    at: string;
+    /** The file's name. */
+    file?: string;
+    /** The encoding the file was read in (e.g. "windows-1250"). */
+    encoding?: string;
+    /** SHA-256 of the file's bytes (lowercase hex). */
+    sha?: string;
+    /** The "what next" card after this import was closed. */
+    nextCardClosed?: boolean;
+}
+
+/** One id line of a record in a loaded GEDCOM file (`1 _UID`, `1 RIN`, `1 EXID` + `2 TYPE`…). */
+export interface OriginalIdLine {
+    /** `_UID`, `UID`, `RIN`, `EXID`, `_FSFTID` or `AFN`. */
+    tag: string;
+    /** The value as written. */
+    value: string;
+    /** EXID > TYPE: the system the id belongs to. */
+    type?: string;
+}
+
+/** A record's ids in one loaded GEDCOM file (Person/Partnership.originalIds). */
+export interface OriginalIds {
+    /** The import (ImportRecord.id). */
+    from: string;
+    /** The record's xref in that file, without the @ signs ("I37"). */
+    xref?: string;
+    /** Its id lines, in file order. */
+    ids?: OriginalIdLine[];
+}
+
+/** Another program's level-1 tags of a record kept as written (Person/Partnership/Source.gedcomExtra). */
+export interface GedcomExtra {
+    /** The import (ImportRecord.id). */
+    from: string;
+    /** The lines as the file wrote them, from the level-1 `_XXX` line down (no line is re-wrapped). */
+    lines: string[];
+}
+
+/** A fact's value as it came from a loaded file (Person/Partnership.importedValues). */
+export interface ImportedValue {
+    /** The import (ImportRecord.id). */
+    from: string;
+    value: string;
+}
+
+/**
+ * Whose a fact is according to the research (GEDCOM `_STROM_ORIGIN`): `tree` a
+ * value taken from the user's own Strom tree and not changed by a person since
+ * (research 1.30.0+), `user` a person's change (an edit, a revert, an accepted
+ * proposal, a value added).
+ */
+export type FactOriginKind = 'import' | 'user' | 'research' | 'tree';
+
+/** A part of a fact (GEDCOM `_PART`, the parts list of `_STROM_IMPORT` / `_STROM_ORIGIN`). */
+export type FactPart = 'DATE' | 'PLAC' | 'VAL' | 'GIVN' | 'SURN' | 'SEX';
+
+/** What the fact was before the research changed it (GEDCOM `_STROM_WAS`). */
+export interface ResearchFactWas {
+    /** The family tree's value, as the research wrote it. */
+    value: string;
+    /** `3 _STROM_IMPORT`: the import the value came from. */
+    importId?: string;
+    /** `3 _PART`: which parts changed (none listed: the whole fact). */
+    parts?: FactPart[];
+    /** `3 _REF`: the research's key of the fact, sent back in /facts/revert. */
+    ref?: string;
+    /**
+     * Each changed part's own value when more than one part changed (the
+     * research writes one `2 _STROM_WAS` per part; a place holds commas, so
+     * the values are never joined). `value` is then the first part's.
+     */
+    partValues?: Partial<Record<FactPart, string>>;
+}
+
+/** The research's origin of one fact (Person/Partnership.researchOrigins). */
+export interface ResearchFactOrigin {
+    /** `_STROM_ORIGIN`; absent when the research sent only `_STROM_WAS`. */
+    kind?: FactOriginKind;
+    /** The import of an `import` origin. */
+    importId?: string;
+    /** The parts from the import (none listed: the whole fact). */
+    parts?: FactPart[];
+    was?: ResearchFactWas;
+    /** Sources cited under the fact (the record a change was made by). */
+    sourceIds?: string[];
+}
+
+/** A fact confirmed by hand from a scan of the record (spec 065). */
+export interface FactConfirmation {
+    /** The day of the confirmation, `YYYY-MM-DD`. */
+    at: string;
+    /**
+     * The fact's value when it was confirmed (its parts joined, see
+     * factValueSignature). A later change of the value ends the confirmation.
+     * Absent: valid whatever the value (an older record).
+     */
+    value?: string;
+    /**
+     * Not a confirmation: the research's confirmation of the day `at` is
+     * taken back here (research trees). The fact then goes to the research
+     * without its `_STROM_CONFIRMED`, which the research reads as taking it
+     * back; a version of the research loaded afterwards replaces it.
+     */
+    withdrawn?: true;
+}
+
+/** Why a fact waits for re-verification in the research (`2 _STROM_VERIFY`). */
+export type FactVerifyPending = 'wait' | 'asked' | 'images' | 'permission';
+
+/** The research's last re-verification of a fact (`2 _STROM_CHECKED`). */
+export interface FactVerifyChecked {
+    /** `proven`: the record confirmed it; `kept`: it stays as it was (see why). */
+    result: 'proven' | 'kept';
+    /** `3 DATE`, `YYYY-MM-DD` (or as written when not a full date). */
+    date?: string;
+    /** `3 _WHY`: why a kept fact stays (kept only). */
+    why?: string;
+    /** `3 _READERS`: how many independent readings agreed. */
+    readers?: number;
+}
+
+/** The research's re-verification state of one fact (Person/Partnership.researchVerify). */
+export interface ResearchFactVerify {
+    /** `2 _STROM_CONFIRMED <date>`: confirmed by a person in the research. */
+    confirmed?: string;
+    /**
+     * The fact's value the research's file gave with its confirmation (see
+     * factValueSignature): the confirmation holds while the fact keeps it, a
+     * change here ends it (as the app's own, FactConfirmation.value). Only
+     * with `confirmed`. Absent in a tree stored before it was kept: filled
+     * once when the tree is read (fillResearchConfirmedValues).
+     */
+    value?: string;
+    pending?: FactVerifyPending;
+    /**
+     * `3 _POS n` under `_STROM_VERIFY wait|asked`: the fact's task is the
+     * n-th the research's next session would take (1 = next), as of the file.
+     */
+    position?: number;
+    checked?: FactVerifyChecked;
+    /**
+     * `2 _STROM_EID E0012`: the fact's id in the research (what /verify and
+     * /facts/confirm name). Never sent back; a fact copied or made here has none.
+     */
+    eid?: string;
+    /**
+     * `3 _TXT 3f9a0c51d2e4b788` under `_STROM_EID`: the research's mark of what
+     * the fact says in its file (research 1.30.0+), sent back with
+     * /facts/confirm so the research confirms only the value shown here.
+     */
+    txt?: string;
+    /** The fact's value (factValueSignature) when the file gave `txt`: the mark holds only for it. */
+    txtValue?: string;
 }
 
 /** What the research knows about one person (see Person.research). */
@@ -533,6 +990,86 @@ export interface PersonResearch {
     edge?: ResearchEdge;
     /** The person belongs to a family nothing links to the tree yet (GEDCOM _STROM_ISLAND). */
     island?: ResearchIsland;
+    /**
+     * Where the person stands in the research's lines (GEDCOM INDI
+     * _STROM_DIRECTION, spec 073 §16.9), the narrowest first.
+     */
+    places?: ResearchPlace[];
+    /** What is being waited for outside the app about the person: a letter, an office (GEDCOM _STROM_WAIT, §16.10). */
+    waits?: ResearchWait[];
+    /** When the research added the person to the tree (GEDCOM _STROM_ADDED, ISO UTC instant). */
+    added?: string;
+}
+
+/** How a person belongs to a line (GEDCOM 2 TYPE under INDI _STROM_DIRECTION). */
+export type ResearchPlaceRole = 'line' | 'partner' | 'branch' | 'island';
+
+/** One place of a person in the research's lines (§16.9). */
+export interface ResearchPlace {
+    role: ResearchPlaceRole;
+    /** The line (G…); absent for a branch or an island outside any line. */
+    line?: string;
+    /** The side branch (B-P…) the person is in. */
+    branch?: string;
+}
+
+/** Who a wait is with (GEDCOM 2 _GROUP under _STROM_WAIT). */
+export type ResearchWaitGroupType = 'archive' | 'office' | 'family' | 'web' | 'other';
+
+/** A wait for an answer from outside (GEDCOM INDI _STROM_WAIT T…, §16.10 items 5 and 6). */
+export interface ResearchWait {
+    /** The research's task (T…). */
+    id: string;
+    type?: 'letter' | 'family' | 'web' | 'images' | 'check' | 'permission' | 'other';
+    title?: string;
+    /** What it is about (2 _ON, as written). */
+    on?: string;
+    group?: { name: string; type?: ResearchWaitGroupType; key?: string; url?: string };
+    stat?: 'todo' | 'sent';
+    /** When it was sent (ISO). */
+    sent?: string;
+    /** Its priority (1 = first). */
+    prio?: number;
+}
+
+/** A line of the research (GEDCOM HEAD _STROM_DIRECTION G…). */
+export interface ResearchLine {
+    id: string;
+    name: string;
+    kind?: 'ancestors' | 'descendants' | 'person' | 'question';
+    /** The person it starts from (REFN P…). */
+    focus?: string;
+    state?: 'active' | 'paused' | 'done';
+}
+
+/** How a side branch hangs on its nearest person (GEDCOM 3 TYPE under _VIA). */
+export type ResearchBranchRel = 'sibling' | 'partner' | 'child' | 'parent' | 'other';
+
+/** A side branch outside the lines (GEDCOM HEAD _STROM_BRANCH B-P…). */
+export interface ResearchBranch {
+    /** B-P…: the branch of person P…. */
+    id: string;
+    /** The person of the branch (REFN P…, from the id). */
+    person: string;
+    /** The person it hangs on and how. */
+    via?: { person: string; rel?: ResearchBranchRel };
+    /** The nearest line (G…). */
+    nearest?: string;
+    /** The line it was added to (G…). */
+    line?: string;
+    /** How work outside the lines is ordered for it. */
+    mode?: 'never' | 'occasional' | 'last' | 'normal';
+}
+
+/**
+ * The research's lines and side branches (GEDCOM HEAD _STROM_DIRECTIONS,
+ * _STROM_DIRECTION, _STROM_BRANCH). Research trees only, never sent back.
+ */
+export interface ResearchDirections {
+    /** HEAD _STROM_DIRECTIONS Y: every person's places are written, so a person without one is off the lines. */
+    complete: boolean;
+    lines: ResearchLine[];
+    branches: ResearchBranch[];
 }
 
 /** A span of years (inclusive). */
@@ -658,6 +1195,12 @@ export interface ResearchConflictValue {
     side?: 'user' | 'research';
     /** The sex as a machine value (GEDCOM 3 _STROM_RAW), SEX conflicts only: the value itself is in the research's words. */
     raw?: 'M' | 'F' | 'U';
+    /**
+     * Sources it stood on that the person deleted in the research (GEDCOM
+     * 3 _STROM_RETRACTED S0042, in place of its 3 SOUR; spec 117 §8): the
+     * value stays shown, its source as retracted.
+     */
+    retracted?: string[];
 }
 
 /** Sources that disagree about one fact. */
@@ -679,6 +1222,15 @@ export interface ResearchConflict {
      * the bridge's JSON). Missing: decided in the research only.
      */
     take?: true;
+    /** Whose value the research proposes to change (GEDCOM 2 _STROM_KIND): from the family tree, or entered by a person. */
+    kind?: 'import' | 'user';
+    /**
+     * To be looked at again, as the research wrote it (GEDCOM 2 _STROM_REVIEW):
+     * `source.retracted` (CONFLICT_REVIEW_SOURCE_RETRACTED) when a source it
+     * stood on was deleted; a word the app does not know reads as a plain
+     * "to review". Open or decided alike; its state stays (spec 117 §8).
+     */
+    review?: string;
 }
 
 /** A question the research works with ("Father: Václav, or Jan?"). */
@@ -694,8 +1246,80 @@ export interface ResearchHypothesis {
     status?: string;
     /** The variant it was decided for (2 _CHOSEN, decided only): its letter. */
     chosen?: string;
+    /**
+     * Who decided it (2 _BY, decided or abandoned only): `agent` when the
+     * research's agent did, `app` when a person did by a link from the app
+     * (spec 074); absent: the person in the research (also every older record).
+     */
+    decidedBy?: 'agent' | 'app';
+    /** Why it was decided so (2 DECI, CONC/CONT joined; decided or abandoned only). */
+    decision?: string;
+    /** The day it was decided (2 _AT, ISO "YYYY-MM-DD"; decided or abandoned only). */
+    decidedAt?: string;
     /** Its variants and what each would connect (2 _VAR), in the file's order. */
     variants?: ResearchHypothesisVariant[];
+    /**
+     * It can be decided by a version from the app (2 _PICK Y, spec 074): every
+     * link of every version is `child` or `partners` and one at least has one.
+     * The research's word; links of people not in the file are missing there.
+     */
+    pickable?: true;
+    /** The decision before the last one (2 _PREV, spec 074): its version (null: no version held), who, why, when. */
+    previous?: ResearchHypothesisPrevious;
+    /** It cannot be reopened (2 _REOPEN no, decided or abandoned only, spec 074): why, how many links, the versions that would not change the tree. */
+    reopen?: ResearchHypothesisReopen;
+    /** The agent's open proposal (2 _PROP, open only, spec 074): its version (null: no version holds), its sentence, its day. */
+    proposal?: ResearchHypothesisProposal;
+    /** Left open on this day (2 _LEFT, open only, spec 074): a proposal not taken, or none waited. ISO "YYYY-MM-DD". */
+    leftOpen?: string;
+}
+
+/** Who decided a hypothesis besides the person in the research: its agent, or a person by a link from the app. */
+export type ResearchHypothesisDecider = 'agent' | 'app';
+
+/** The decision a hypothesis had before (2 _PREV, only the last one). */
+export interface ResearchHypothesisPrevious {
+    /** Its version's letter; null when it was "no version holds" (abandoned). */
+    variant: string | null;
+    /** 3 _BY; absent: the person in the research. */
+    by?: ResearchHypothesisDecider;
+    /** 3 DECI (CONC/CONT joined). */
+    reason?: string;
+    /** 3 _AT, ISO "YYYY-MM-DD". */
+    day?: string;
+}
+
+/**
+ * Why a decided hypothesis cannot be reopened by a link (2 _REOPEN no):
+ * `tree` — the chosen version's links are in the tree, written otherwise than
+ * by this decision (the agent, an older research); `work` — further work
+ * stands on links this decision wrote; another word as written (a sentence
+ * of its own is not known: the general one).
+ */
+export interface ResearchHypothesisReopen {
+    ok: false;
+    /** 3 TYPE, lower case ('' when not said). */
+    type: 'tree' | 'work' | string;
+    /** 3 _COUNT: how many such links. */
+    count?: number;
+    /** 3 _STAYS (repeated): versions whose choice leaves the tree as it is (the old link stays, the new one is not written). */
+    stays?: string[];
+}
+
+/** The agent's open proposal for a hypothesis (2 _PROP). */
+export interface ResearchHypothesisProposal {
+    /** Its version's letter; null for "no version holds". */
+    variant: string | null;
+    /** 3 DECI: its sentence (CONC/CONT joined). */
+    text?: string;
+    /** 3 _AT, ISO "YYYY-MM-DD". */
+    day?: string;
+}
+
+/** A text against a version (3 _AGAINST) and the sources it names (4 SOUR), catalog ids. */
+export interface ResearchHypothesisAgainst {
+    text: string;
+    sourceIds?: string[];
 }
 
 /** One answer to a hypothesis ("B: son of Jakub and Marie"). */
@@ -714,6 +1338,10 @@ export interface ResearchHypothesisVariant {
     inTree?: ResearchVariantLink[];
     /** The sources it names (3 SOUR), catalog ids. */
     sourceIds?: string[];
+    /** What speaks against it (3 _AGAINST, spec 074), each a text with the sources it names. */
+    against?: ResearchHypothesisAgainst[];
+    /** How many people outside the tree it would join to it (3 _PEOPLE, spec 074; only more than 0). */
+    people?: number;
 }
 
 /** What a variant would connect (3 _LINK); people as the research's person numbers (REFN). */
@@ -784,6 +1412,12 @@ export interface Story {
     /** The author's caveat, kept verbatim ("not a source, proves nothing"). */
     note?: string;
     /**
+     * The sources the story rests on (ids into StromData.sources): the
+     * sources of its facts and of its background, as Strom Research names
+     * them (`2 SOUR @S…@` under _STORY). Shown as "Based on sources".
+     */
+    sources?: string[];
+    /**
      * A newer version of an APPROVED story waiting for the user (Strom Research
      * _STORY > _DRAFT). The approved text above stays the story — the book and
      * the person's panel show it — until the user takes the new version or
@@ -800,6 +1434,8 @@ export interface StoryDraft {
     text: string;
     facts?: string[];
     note?: string;
+    /** The sources the new version rests on (`3 SOUR @S…@` under _DRAFT). */
+    sources?: string[];
     /** When it was written (YYYY-MM-DD as the research sends it). */
     at?: string;
 }
@@ -839,6 +1475,17 @@ export interface Partnership {
     /** Ids of Source entries citing this partnership (marriage record etc.). */
     sourceIds?: string[];
     /**
+     * Ids of Source entries citing the divorce (GEDCOM DIV > SOUR), each
+     * citation's page, quality and entry text kept like the wedding's (a
+     * source of its own per page). Optional, no data version bump: an older
+     * app keeps partnerships whole and only does not show them.
+     */
+    divorceSourceIds?: string[];
+    /** A citation's own QUAY where it differs from its source's, per list (see CitationQuay). */
+    citationQuay?: CitationQuay<PartnershipCitationField>;
+    /** The main citation the user chose for the wedding and the divorce (see CitationMain, data v21). */
+    citationMain?: CitationMain<PartnershipCitationField>;
+    /**
      * Witnesses at the wedding (see EventParticipant). A marriage entry names
      * them the way a baptism names godparents, and they are the same kind of
      * lead — the model has no union event to hang them on, so they live here.
@@ -851,6 +1498,59 @@ export interface Partnership {
      * (which stay fields above): banns, a contract, a census of the household…
      */
     events?: CoupleEvent[];
+    /**
+     * The couple's photo (a wedding or joint picture, spec 107, data v23): a
+     * JPEG data URL, longer side ≤ ATTACHMENT_MAX_SIDE, not a square. The
+     * original the partners' portraits can be cut from (Person.photoSource).
+     * GEDCOM: `1 OBJE` under the FAM.
+     */
+    photo?: string;
+    /** Original file name of the couple's photo (UX only). */
+    photoOriginalName?: string;
+    /** The photo's date as the file it came from wrote it (GEDCOM `_DATE`, see Person.photoDate); not shown. */
+    photoDate?: string;
+    /**
+     * The original file behind the couple's photo (spec 108 K2.4): chosen in a
+     * tree whose research takes a couple's original (`accepts.media.family`),
+     * the file goes there (`PUT /media` with `X-Strom-Family`) and the photo
+     * names it (`2 _STROM_SHA` under the FAM's OBJE). Goes with the photo.
+     */
+    photoOriginal?: MediaOriginal;
+    /** The import (StromData.imports id) the partner link came from. */
+    importId?: string;
+    /**
+     * The GEDCOM file the couple was read from wrote no marriage for it (no
+     * MARR; "married", or "divorced" by a DIV alone, is only how a couple is
+     * read). An export then adds no empty MARR the file never had (spec 066
+     * K3.1); a wedding detail (date, place, witnesses…) writes one as before.
+     */
+    marriageUnrecorded?: boolean;
+    /**
+     * The file wrote the family of one parent alone as not a couple
+     * (`1 _STROM_NO_COUPLE Y`, as Strom Research does): while the other
+     * parent is still the "?" and the family says nothing a couple would,
+     * an export writes the mark back, so the family goes out as it came.
+     */
+    noCouple?: boolean;
+    /** Each fact's value as it came from a loaded file (`startDate`, `startPlace`, `endDate`, `endPlace`, `event:<id>.date|place|value`). */
+    importedValues?: Record<string, ImportedValue>;
+    /** The family record's ids in the loaded GEDCOM files (xref, `_UID`…), see Person.originalIds. */
+    originalIds?: OriginalIds[];
+    /** The family record's own tags of another program, see Person.gedcomExtra. */
+    gedcomExtra?: GedcomExtra[];
+    /** The research's origin of each fact (`marriage`, `divorce`, `event:<id>`), research trees only. */
+    researchOrigins?: Record<string, ResearchFactOrigin>;
+    /** Facts confirmed by hand (`marriage`, `divorce`, `event:<id>`), see Person.confirmed. */
+    confirmed?: Record<string, FactConfirmation>;
+    /** The research's re-verification of each fact, see Person.researchVerify. */
+    researchVerify?: Record<string, ResearchFactVerify>;
+    /**
+     * The family's id in the research ("F0003", its record `0 @F0003@ FAM`),
+     * read from the research's own file: what /verify {family} names. Never
+     * sent back (what goes to the research numbers its families afresh) and
+     * no change of the tree; a couple made here has none.
+     */
+    researchId?: string;
     // Primary partnership flag - when person has multiple partnerships,
     // this one is shown by default (unless viewing from child's perspective)
     isPrimary?: boolean;
@@ -888,113 +1588,268 @@ export interface CoupleEvent {
     note?: string;
     /** Ids of Source entries citing this event. */
     sourceIds?: string[];
+    /** A citation's own QUAY where it differs from its source's (see CitationQuay). */
+    citationQuay?: CitationQuay<'sourceIds'>;
+    /** The citation the user chose as the fact's main one (see CitationMain, data v21). */
+    citationMain?: CitationMain<'sourceIds'>;
     /** Witnesses and others the record names. */
     participants?: EventParticipant[];
     /** The research's status of the event (see FactStatus). */
     status?: FactStatus;
-}
-
-/** The partnership fields the relationships panel edits (DataManager.updatePartnership). */
-export type PartnershipUpdates = Partial<Pick<Partnership,
-    'status' | 'startDate' | 'startPlace' | 'endDate' | 'endPlace' | 'address' | 'ages' | 'note' | 'isPrimary'>>;
-
-// ==================== LAST FOCUSED MARKER ====================
-
-/** Special marker value for "last focused" default setting */
-export const LAST_FOCUSED = "__last_focused__" as const;
-export type LastFocusedMarker = typeof LAST_FOCUSED;
-
-/** A person's citation lists: the person as a whole, the birth, the death. */
-export const PERSON_CITATION_FIELDS = ['sourceIds', 'birthSourceIds', 'deathSourceIds'] as const;
-export type PersonCitationField = typeof PERSON_CITATION_FIELDS[number];
-
-/** Every source a person's own citations name (the person, the birth, the death), once each. */
-export function personSourceIds(p: Pick<Person, PersonCitationField>): string[] {
-    return [...new Set(PERSON_CITATION_FIELDS.flatMap(f => p[f] ?? []))];
-}
-
-/** Every source a couple's citations name (the union itself and each of its events), once each. */
-export function partnershipSourceIds(u: Pick<Partnership, 'sourceIds' | 'events'>): string[] {
-    return [...new Set([...(u.sourceIds ?? []), ...(u.events ?? []).flatMap(e => e.sourceIds ?? [])])];
-}
-
-/** Everyone a couple's records name: the wedding witnesses and the people at each of its events. */
-export function partnershipParticipants(u: Pick<Partnership, 'participants' | 'events'>): EventParticipant[] {
-    return [...(u.participants ?? []), ...(u.events ?? []).flatMap(e => e.participants ?? [])];
+    /**
+     * What kind of census another program's file wrote under the couple's
+     * `1 CENS` (`2 TYPE`), as written: the first line of the note, written
+     * back as `2 TYPE` while the note still begins with it (as LifeEvent.gedcomType).
+     */
+    gedcomType?: string;
 }
 
 /**
- * Current StromData format version.
- * v2 (2026-07): added optional Person.events (life events).
- * v3 (2026-07): added the per-tree source catalog (StromData.sources) and
- * citation ids (Person.sourceIds, LifeEvent.sourceIds).
- * v4 (2026-07): added Person.attachments (inline documents).
- * v5 (2026-07): added Person.parentRelTypes (adoptive/step/foster links).
- * v6 (2026-08): added Partnership.participants (wedding witnesses) and
- *   Person.story / Partnership.story (narratives, GEDCOM _STORY).
- * v7 (2026-09): register entries on sources — Source.transcript / recordDate /
- *   excerpts / refn; Attachment.note / sourceId. An older app keeps them when
- *   it only reads, but its source editor would rebuild a source without them.
- * v8 (2026-09): Person.birthSourceIds / deathSourceIds — the birth and death
- *   fields cited on their own (GEDCOM BIRT.SOUR / DEAT.SOUR used to land in
- *   Person.sourceIds, so a name citation looked like a documented birth).
- * v9 (2026-10): register details — Person.birthAddress / deathCause /
- *   deathAge / deathAddress; LifeEvent.cause / age / address;
- *   Partnership.address / ages / endPlace (the divorce place); the waiting
- *   new version of an approved story (Story.draft).
- * v10 (2026-10): the couple's own events — Partnership.events (banns, a
- *   marriage contract, a census of the household…), which used to be folded
- *   into the couple's note as text lines.
- * v11 (2026-10): Source.transcriptVerified (the user read the transcript
- *   from the record — the research's first reading) and Source.readBy (who
- *   read the entry, from the research); the research's certainty of a fact
- *   (FactStatus: Person.birthStatus / deathStatus, LifeEvent.status); the
- *   original behind an image (Attachment.original, Attachment.originalOnly —
- *   kept as an original only, no picture in the tree — SourceExcerpt.originalSha
- *   and .orient).
- * All additive/backward-compatible for reading; the bump makes an older app
- * warn ("newer version") before it silently drops the new fields on re-save.
- * 3.8.x (v10) keeps the v11 fields on a round trip: an attachment kept as an
- * original only carries a page icon as its data (ORIGINAL_ONLY_DATA_URL), which
- * 3.8.x keeps (it drops an attachment without image or PDF data);
- * transcriptVerified stays on a transcript edited in 3.8.x.
- * Person.titleBefore / titleAfter (3.10) came without a bump: an older app
- * carries persons whole (migrateData) and edits them in place (updatePerson),
- * so it keeps the titles on a re-save; it only shows the name without them.
- * Person.marriedSurname (3.13) likewise came without a bump: an older app keeps
- * it on a re-save and reads the married name as another spelling meanwhile.
- * Person.primaryName (3.18) came without a bump too: an older app keeps it on a
- * re-save (persons carried whole) and shows the married surname meanwhile; its
- * GEDCOM import skips `_STROM_PRIMARY` under a NAME silently and its export
- * does not write it (the research takes the missing mark as no change).
- * Person.dismissedMarriedSuggestion (3.13, app-local) the same way.
- * Source.reading / readingEntry / readingSha (3.14) came without a bump too: an
- * older app loads sources whole (migrateData) and edits them in place
- * (updateSource), so it keeps the reading's marks on a re-save. Its merge keeps
- * them on a source it adds but not when it folds a duplicate into the tree's
- * own entry, and its GEDCOM export does not write them: the research then takes
- * that entry as a source of the app's, not as the reading's entry (harmless).
- * v12 (2026-10): Gender 'unknown' (GEDCOM SEX U, or no SEX): a sex the records
- *   do not give, no longer guessed from the family role (or female). Older
- *   data keeps its male/female; a missing or invalid gender reads as unknown
- *   (migrateData). An older app (v11) warns before it shows 'unknown' as male.
- * v13 (2026-10, spec 021): StromData.qualityDismissed (findings of the tree
- *   check marked "not an error" / "two different people") and
- *   StromData.surnameRejections (spelling groups the research suggested and
- *   the user rejected). Both tree-level lists, additive; an older app (v12)
- *   would drop them on a re-save (migrateData builds field by field), so the
- *   bump makes it warn first.
- *   Also v13 (before it reached production): a period date ('1871/1882',
- *   '1871/', '/1882' — GEDCOM FROM/TO, before read as the range '..' or as
- *   '>'/'<') and Person/Partnership.gedcomDates (the file's own form of a
- *   date, see there). A v12 app reads neither: it shows the period as
- *   written and drops it from its GEDCOM export — hence under the same warning.
- * v14 (2026-10, package 1031): StromData.lineageOverrides (a lineage's
- *   founder moved down, a line split off by hand). A tree-level field; an
- *   older app (v13) would drop it on a re-save (migrateData builds field by
- *   field), so the bump makes it warn first.
+ * The partnership fields the relationships panel edits (DataManager.updatePartnership).
+ * The couple's photo (spec 107): an empty `photo` removes it.
  */
-export const STROM_DATA_VERSION = 14;
+export type PartnershipUpdates = Partial<Pick<Partnership,
+    'status' | 'startDate' | 'startPlace' | 'endDate' | 'endPlace' | 'address' | 'ages' | 'note' | 'isPrimary'
+    | 'photo' | 'photoOriginalName' | 'photoDate' | 'photoOriginal'>>;
+
+// ==================== LAST FOCUSED MARKER ====================
+
+export type LastFocusedMarker = typeof LAST_FOCUSED;
+
+/**
+ * The reliability (GEDCOM QUAY 0–3) of single citations, by citation list and
+ * source id (spec 077, data v19): only a citation whose QUAY differs from its
+ * source's default (Source.quality) has an entry; `null` is a citation that
+ * gave no QUAY while its source has one. The same entry cited at two facts
+ * with another QUAY each stays one source. Read through citationQuality()
+ * (src/citation-quality.ts); an entry of a source no longer in its list says
+ * nothing (dropped when the tree is read).
+ */
+export type CitationQuay<F extends string = string> = Partial<Record<F, Record<string, number | null>>>;
+
+/**
+ * The main citation of a fact (spec 095 K2, data v21), by citation list: the
+ * id of the source in that list the user chose to stand first (a source cited
+ * at another place of an entry has a source of its own, so the id names the
+ * citation). Set only by hand: without it the order is automatic
+ * (src/citation-order.ts). An entry of a source no longer in its list says
+ * nothing (dropped when the tree is read and when the citation goes). Only
+ * the facts' lists have one, never a person's own citations (not a fact).
+ */
+export type CitationMain<F extends string = string> = Partial<Record<F, string>>;
+
+export type PersonCitationField = typeof PERSON_CITATION_FIELDS[number];
+
+export type PartnershipCitationField = typeof PARTNERSHIP_CITATION_FIELDS[number];
+
+/** The rows of a saved Table view (spec 073 §2; events and sources come later). */
+export type TableViewRowType = 'persons' | 'unions' | 'events' | 'sources';
+
+/**
+ * A saved view of the Table view (spec 073 §9.1). The filter items are the
+ * table's own (src/ui/table-view/table-filter.ts); a sort key's `dir` is 1
+ * (ascending) or -1. `unions` only for the People rows (§3.2).
+ */
+export interface TableView {
+    id: string;
+    name: string;
+    rowType: TableViewRowType;
+    columns: { id: string; width?: number }[];
+    pinned: number;
+    collapsedGroups: string[];
+    coverageRow: boolean;
+    filter: { op: 'and'; items: Record<string, unknown>[] };
+    sort: { col: string; dir: 1 | -1 }[];
+    unions?: { collapsed: boolean; except: string[] };
+    /** The rows of one list of people only (spec 084 §9; not for sources). */
+    scope?: { listId: string };
+    /** Group headers by one value (spec 084 §10); `collapsed` holds the closed groups' keys. */
+    group?: { by: TableGroupKey; collapsed: string[] };
+    /** ISO time of the last save. */
+    updated: string;
+}
+
+/** What the Table groups its rows by (spec 084 §10, §11). */
+export type TableGroupKey =
+    | 'lines' | 'rod' | 'surname' | 'bPlace' | 'bCentury' | 'bDecade' | 'gen' | 'sex' | 'occ'
+    | 'addedDay' | 'addedMonth' | 'addedYear' | 'done'
+    | 'wDecade' | 'wPlace' | 'uRods' | 'kids'
+    | 'evType' | 'evDecade' | 'evPlace';
+
+/**
+ * The rule of a list of people (spec 084): what an automatic list is worked
+ * out from each time, what a fixed list was made from ("Created from", "Add
+ * from the rule"). `personName` keeps the name of the rule's person for when
+ * that person is gone.
+ */
+export type PersonListRule =
+    | { kind: 'rods'; rodIds: string[] }
+    | { kind: 'ancestors'; personId: PersonId; generations?: number; personName?: string }
+    | { kind: 'descendants'; personId: PersonId; generations?: number; personName?: string }
+    | { kind: 'line'; directionId: string; lineName?: string }
+    | { kind: 'tableFilter'; rowType: 'persons' | 'unions'; filter: TableView['filter']; sort: TableView['sort'] }
+    | { kind: 'added'; days: number };
+
+/** How the people of a list are ordered (spec 084 §5). */
+export type PersonListSort = 'old' | 'gen' | 'name' | 'added' | 'manual';
+
+/** A named list of people (spec 084, data version 22). */
+export interface PersonList {
+    id: string;
+    /** Unique in the tree (compared without diacritics and case). Empty only for the ready-made list: its name follows its period. */
+    name: string;
+    /** true = automatic: the people come from the rule each time. */
+    dynamic: boolean;
+    rule?: PersonListRule;
+    /** A fixed list's people in their manual order (kept under any other sort). */
+    personIds?: PersonId[];
+    /** People taken out of a fixed list by hand: "Add from the rule" does not bring them back. */
+    removed?: PersonId[];
+    sort: PersonListSort;
+    /** A fixed list ticked off person by person (§13). */
+    checklist?: boolean;
+    /** The ticked-off people of this list. */
+    done?: PersonId[];
+    /** The ready-made "Added in the last 30 days" (§8). */
+    builtin?: 'added30';
+    /** ISO time of the last change. */
+    updated: string;
+    /**
+     * A custom rule (spec 136): conditions and groups. When set, `rule` is
+     * absent and the list is stored with `dynamic: false` and `personIds` =
+     * the last worked-out people, so an older app sees a fixed list.
+     * `auto` = kept up to date ("automatic"); false = a fixed list made from it.
+     */
+    custom?: CustomRule & { auto: boolean };
+    /**
+     * A custom rule this app cannot read whole (a newer version, a condition
+     * it does not know), kept exactly as it came (spec 136 K1.8): the list is
+     * fixed with its stored people meanwhile, and an app that reads the rule
+     * takes it back as `custom` when it loads the tree. Never set together
+     * with a readable `custom` (that one wins).
+     */
+    customUnknown?: Record<string, unknown>;
+    /** Where the list came from (spec 136 K1.10); absent = made by hand. */
+    origin?: PersonListOrigin;
+}
+
+/**
+ * Where a list of people came from (spec 136 K1.10). `template` is the
+ * stable id of a built-in template (src/person-list-templates.ts) or
+ * `own:<id>` for a template saved on the device; `name` its name then.
+ */
+export type PersonListOrigin =
+    | { by: 'template'; template: string; name: string; at: string }
+    | { by: 'agent'; at: string; agent?: string };
+
+/**
+ * The stable, language-independent names of the conditions of a custom list
+ * rule (spec 136 K1.10). Never translated, never renamed: they are stored in
+ * the tree and read by the research and by agents.
+ */
+export type RuleCondName =
+    | 'family' | 'ancestors' | 'descendants' | 'rod' | 'line' | 'list'
+    | 'born' | 'died' | 'married' | 'livedIn' | 'deathAge' | 'alive'
+    | 'near' | 'gender' | 'occupation' | 'has' | 'count' | 'text'
+    | 'added' | 'changed' | 'tableFilter' | 'livedInHouse'
+    | 'hasHouse' | 'livedInHistoryHouse' | 'marriedIntoHouse';
+
+/** A year period of a condition; at least one end is set. Both ends are included. */
+export interface RuleYears { from?: number; to?: number }
+
+/** A period back from now (`hours` / `days`) or from a day on (`since`, YYYY-MM-DD). */
+export type RulePeriod = { hours: 24 } | { days: number } | { since: string };
+
+/** A generation count or 'all'. */
+export type RuleDepth = number | 'all';
+
+/** A circle of kinship of "Family of a person" (spec 164 §1): 1 … 4 or every blood relative. */
+export type RuleRing = 1 | 2 | 3 | 4 | 'all';
+
+/** What `has` asks about (spec 136 §3.2). `conflict` and `openTask` are about a research tree. */
+export type RuleHasWhat =
+    | 'birthDate' | 'birthPlace' | 'deathDate' | 'deathPlace' | 'photo' | 'source'
+    | 'parents' | 'partner' | 'children' | 'story' | 'note' | 'material' | 'conflict' | 'openTask';
+
+/** The kinds of event `near` looks at. */
+export type RuleNearEvent = 'birth' | 'death' | 'marriage' | 'residence';
+
+/**
+ * The parameters of each condition (spec 136 §3.2), by condition name.
+ * Names of people, places and lists are kept beside their ids so the
+ * condition can still be described when they are gone ("missing").
+ * - family: a person's family by axes (§4): `up` generations through both
+ *   parents or the father's / mother's side only, `down` generations, sideways
+ *   the direct line, siblings or cousins (`cousins` = degree, 1 = first
+ *   cousins), and spouses (none, spouses, spouses' families). With `ring`
+ *   (spec 164 O1) the circle of kinship decides and the axes are only its
+ *   approximation for an app that does not know circles (data version unchanged).
+ * - ancestors / descendants: as the one-condition rule (`generations` absent = all).
+ * - rod: family lines (rody) by id; line: a research line.
+ * - list: the people of another list.
+ * - born / died / married / livedIn / deathAge: years (deathAge: whole years of age).
+ * - near: a place (`placeKey`, src/places.ts) and its surroundings in km (0 = the
+ *   place and the parts of its town), `below` also the places under its record.
+ * - occupation: `values` folded (foldText), `labels` as shown.
+ * - count: at least (`min`) or at most (`max`) `n`.
+ * - text: in the story, the notes or both, ignoring case and accents.
+ * - added / changed: a period (RulePeriod).
+ * - tableFilter: a copy of a saved Table view's filter and sort.
+ */
+export interface RuleParamsMap {
+    family: {
+        personId: PersonId; personName: string;
+        up: RuleDepth; via: 'both' | 'father' | 'mother'; down: RuleDepth;
+        width: 'line' | 'siblings' | 'cousins'; cousins?: RuleDepth;
+        spouses: 'none' | 'spouses' | 'families';
+        ring?: RuleRing;
+    };
+    ancestors: { personId: PersonId; personName: string; generations?: number };
+    descendants: { personId: PersonId; personName: string; generations?: number };
+    rod: { rodIds: string[]; rodName: string };
+    line: { directionId: string; lineName: string };
+    list: { listId: string; listName: string };
+    born: RuleYears;
+    died: RuleYears;
+    married: RuleYears;
+    livedIn: RuleYears;
+    deathAge: RuleYears;
+    alive: { value: 'living' | 'deceased' };
+    near: { placeKey: string; placeName: string; events: RuleNearEvent[]; km: number; below?: true };
+    /** A birth, marriage, census, residence or death at a house of the tree (spec 030 §15), in the years when given. */
+    livedInHouse: { house: HouseId; houseName: string; years?: RuleYears };
+    /** A birth, marriage, census, residence or death at any house of the tree (spec 145 T9 §4). */
+    hasHouse: Record<string, never>;
+    /** The same at a house with history (over the threshold: 2 generations or 30 years), in the years when given (spec 145 T9 §4). */
+    livedInHistoryHouse: { years?: RuleYears };
+    /** Came into the house by marriage (an empty house = any house), the wedding in the years when given (spec 145 T9 §4). */
+    marriedIntoHouse: { house: HouseId | ''; houseName: string; years?: RuleYears };
+    gender: { value: 'male' | 'female' | 'unknown' };
+    occupation: { values: string[]; labels: string[] };
+    has: { have: boolean; what: RuleHasWhat };
+    count: { what: 'children' | 'marriages' | 'sources'; cmp: 'min' | 'max'; n: number };
+    text: { query: string; where: 'story' | 'note' | 'both' };
+    added: RulePeriod;
+    changed: RulePeriod;
+    tableFilter: { viewName: string; rowType: 'persons' | 'unions'; filter: TableView['filter']; sort: TableView['sort'] };
+}
+
+/** The parameters of a condition (a union discriminated by the condition's name). */
+export type RuleParams = RuleParamsMap[RuleCondName];
+
+/** One condition of a custom rule; `not` = "except" (taken away from its group). */
+export type RuleCond = { [C in RuleCondName]: { t: 'cond'; c: C; p: RuleParamsMap[C]; not?: true } }[RuleCondName];
+
+/** A group of a custom rule: all (intersection) or any (union) of its items, minus the items with `not`. */
+export interface RuleGroup { t: 'group'; op: 'all' | 'any'; items: RuleNode[]; not?: true }
+
+export type RuleNode = RuleCond | RuleGroup;
+
+/** A custom rule (spec 136 v1). The root is always a group; depth at most 3 (the root = 1). */
+export interface CustomRule { v: 1; root: RuleGroup }
+
+/** A custom list rule template saved on the device (spec 136 D5). */
+export interface ListTemplate { id: string; name: string; root: RuleGroup; created: string }
 
 /**
  * Manual corrections of the lineages (rody, see src/lineage.ts), by person id.
@@ -1147,6 +2002,141 @@ export interface PlaceRecord {
     needs?: string;
 }
 
+// ==================== MERGE HISTORY (spec 134 §0.3) ====================
+
+/** Where a merge's people came from (spec 134 §0.2): the plan's source, kept in the merge's record. */
+export interface PlanSource {
+    kind: 'ged' | 'json' | 'tree' | 'view' | 'share';
+    /** File name or tree name ("rodokmen-Jilmovi.ged", "Jilmovi – zkouška"). */
+    label: string;
+    program?: string;
+    fileDate?: string;
+    /** The source's import record id (GEDCOM), when it has one. */
+    importId?: string;
+    /** A fingerprint of the source (the file's SHA-256, or contentFingerprint of a tree), for a repeated merge (§13, K1.5). */
+    fingerprint?: string;
+    treeId?: TreeId;
+    /** The source is a tree linked to a research: its link and numbers do not carry over (spec 134 11g/11h, merge/research-marks.ts). */
+    research?: true;
+    /** Persons of the source, its "?" stand-ins aside (buildPlan counts them). */
+    persons: number;
+    /**
+     * A protected file (spec 151 §13): the source's people living by the rule,
+     * whose details the file leaves out. A joined one never writes its names
+     * and dates over the tree's person; an added one comes as protected.
+     */
+    protectedIds?: PersonId[];
+}
+
+export interface PlanCounts {
+    joined: number;
+    added: number;
+    skipped: number;
+    pending: number;
+    /** Persons of the source ("?" aside): joined + added + skipped + pending. */
+    total: number;
+    /** Details the write changes (field items on, the value differs). */
+    fieldChanges: number;
+    /** Other empty details of joined persons the write fills (fill items, 134 S-N1); 0 in a record of an older version. */
+    fieldFills: number;
+    /** Differences where the tree's value stays. */
+    differencesKept: number;
+    /** Differences where the import's value is kept alongside the tree's ("Keep both", K5.3). */
+    alongside: number;
+    partnerships: number;
+    links: number;
+    /** Sources of the import joined with a source the tree already has (not added again, 134 S-N3); 0 in a record of an older version. */
+    sourcesJoined: number;
+}
+
+/**
+ * One change a merge made to a record the tree already had, for its undo
+ * (src/merge/undo-plan.ts): key `key` of record `id` of collection `in`
+ * ('persons', 'partnerships', 'sources', 'media', 'places', …; '' = a key of
+ * the tree's data itself), its value before and after the merge (absent =
+ * none). `key` '' = the whole record (one the merge removed, or a value that
+ * is not an object). Values as JSON; a picture's data URL is never kept, only
+ * a token of it (src/merge/record.ts), so a picture the merge replaced comes
+ * back from the backup "Before merge".
+ */
+export interface MergeEdit {
+    in: string;
+    id: string;
+    key: string;
+    before?: unknown;
+    after?: unknown;
+}
+
+/**
+ * A house of the tree (spec 030 K1.1a): the town as `placeKey` reads it and
+ * the house as `houseKey` reads it, `<town>|<house>` ("belokamen|16"). The
+ * research sends the same key (it ports both algorithms; shared cases in
+ * test/fixtures/streets/cases.json, section `house`).
+ */
+export type HouseId = string;
+
+/** What a person said about one house (StromData.houses, data version 27). */
+export interface HouseUserData {
+    /** The house's name after the farm ("U Prouzalů", the Czech "jméno po chalupě"). */
+    name?: string;
+    /** Houses that are this one under another number (joined by hand): their facts count here. */
+    merged?: HouseId[];
+    /** Houses that are NOT this one (told apart by hand): never joined with it, whoever proposes it. */
+    split?: HouseId[];
+    /** Where the house stands, placed or confirmed by a person. */
+    location?: { lat: number; lng: number; how: 'manual' | 'confirmed' };
+    /** Events of the 20th century revealed for outputs (§10), by the research's item ids. */
+    revealInOutputs?: string[];
+    /**
+     * The location left out of outputs by hand (spec 145 T3): the book and the HTML give the town only, even for a
+     * house whose location they would show. Wins over the rule of the last ~100 years.
+     */
+    hideLocation?: true;
+}
+
+/**
+ * The record of a merge (spec 134 §0.3, data version 26): what one merge
+ * brought into the tree, kept in StromData.merges (the Merge history, the
+ * undo). Travels with the tree's data: a backup and a JSON export keep it,
+ * a GEDCOM export does not write it.
+ */
+export interface MergeRecord {
+    id: string;
+    at: string;
+    source: PlanSource;
+    target: { name: string; newTree: boolean };
+    counts: PlanCounts;
+    state: 'valid' | 'partial' | 'undone';
+    /** Ids in the tree of every person the merge added ("?" included). */
+    added: PersonId[];
+    /** [the tree's id, the source's id] of every joined person. */
+    joined: Array<[PersonId, PersonId]>;
+    /**
+     * The source's id of each added person whose id in the tree differs
+     * (tree id → source id; absent: the same id), so that a later merge of the
+     * same source knows the people this one brought (spec 134 K1.5).
+     */
+    from?: Record<string, string>;
+    /** Details of joined persons the write changed (ids in the tree), as text. */
+    fields: Array<{ person: PersonId; field: string; before: string; after: string }>;
+    partnerships: string[];
+    sources: string[];
+    places: string[];
+    media: string[];
+    /** Every change to a record the tree already had, for the undo (absent: none). */
+    edits?: MergeEdit[];
+    /** A print of each added person as the merge left it (src/merge/record.ts personPrint), to tell a later change. */
+    prints?: Record<string, string>;
+    backupId?: string;
+    /** The research's input (I…) of the send that took the merge there (spec 134 §11). */
+    sentToResearch?: string;
+    /** When the merge went to the research (ISO), and the mark of that send (`intake`), to read its input from the research's sends. */
+    sentAt?: string;
+    sentIntake?: string;
+    /** The undos so far: when, and the items undone (src/merge/undo-plan.ts item ids). */
+    undone?: Array<{ at: string; items: string[] }>;
+}
+
 export interface StromData {
     /** Data format version for migration support */
     version?: number;
@@ -1156,6 +2146,15 @@ export interface StromData {
 
     /** Per-tree catalog of sources/citations, keyed by Source id. */
     sources?: Record<string, Source>;
+
+    /**
+     * The tree's files (data v24, spec 102): scans, photos, letters and
+     * documents, one record per file keyed by its id, each with the places
+     * where it is in the tree (Attachment.places). The order is the order
+     * they were added; a person's attachments are the records with a place
+     * of that person (src/media.ts).
+     */
+    media?: Record<string, Attachment>;
 
     // Default person settings (exports with tree)
     defaultPersonId?: PersonId | LastFocusedMarker;  // undefined = first person, LAST_FOCUSED = where user left off, PersonId = specific
@@ -1208,16 +2207,68 @@ export interface StromData {
     qualityDismissed?: QualityDismissal[];
 
     /**
+     * The tree check's last report and the one before it (spec 091 D2, the
+     * built-in part; the research keeps its own). Into backups and JSON, not GED.
+     */
+    healthReports?: HealthReport[];
+
+    /**
      * Manual corrections of the lineages (data version 14): founders set by
      * hand and lines split off. Absent or empty = the lineages as computed.
      */
     lineageOverrides?: LineageOverrides;
 
     /**
+     * Saved views of the Table view (spec 073 §9.1, data version 17): row
+     * type, columns, pinning, collapsed groups, coverage row, filter, sort
+     * and the union sub-rows. The built-in views are not stored. Absent or
+     * empty = none saved.
+     */
+    tableViews?: TableView[];
+
+    /**
+     * Named lists of people (spec 084, data version 22), fixed or automatic.
+     * The ready-made "Added in the last 30 days" is stored only once changed
+     * (src/person-lists.ts). Absent or empty = none.
+     */
+    personLists?: PersonList[];
+    /** Ready-made lists deleted here: never made again (spec 084 Q3). */
+    personListsDropped?: 'added30'[];
+
+    /**
      * When Strom Research wrote what the people's `research` says (GEDCOM
      * header `_STROM_ASOF`, ISO date): "as of". Research trees only.
      */
     researchAsOf?: string;
+
+    /**
+     * The research's lines and side branches (GEDCOM header, spec 073 §16.9).
+     * Research trees only; never leaves the app.
+     */
+    researchDirections?: ResearchDirections;
+
+    /**
+     * The GEDCOM files loaded into this tree (data version 15, spec 066),
+     * oldest first. People, facts, links and sources name them by id.
+     */
+    imports?: ImportRecord[];
+
+    /**
+     * The merges into this tree (data version 26, spec 134 §0.3), oldest
+     * first: what each brought, for the Merge history and the undo. Absent
+     * or empty = none.
+     */
+    merges?: MergeRecord[];
+
+    /**
+     * What a person said about houses of the tree (data version 27, spec 030):
+     * a house's name after the farm, houses joined as one or told apart, a
+     * point placed by hand, events of the 20th century revealed for outputs.
+     * By HouseId (`<placeKey of the town>|<houseKey of the house>`, src/houses.ts).
+     * The houses themselves are worked out from the facts, never stored.
+     * Absent or empty = nothing said.
+     */
+    houses?: Record<HouseId, HouseUserData>;
 
     // Last focused state (used when defaultPersonId === LAST_FOCUSED)
     lastFocusPersonId?: PersonId;
@@ -1229,11 +2280,9 @@ export interface StromData {
  * How the tree is drawn. 'family' is the default focus-centric view; the others
  * are alternative readings of the SAME selection of people ('descendants'
  * chart, 'timeline' life-bars, 'fan' ancestor chart, 'map' of their places).
+ * 'table' lists the whole tree (every real person or union) as rows.
  */
-export type ViewMode = 'family' | 'descendants' | 'timeline' | 'fan' | 'map';
-
-/** Views drawn by something other than the layout pipeline (own containers). */
-export const STANDALONE_VIEWS: readonly ViewMode[] = ['timeline', 'fan', 'map'];
+export type ViewMode = 'family' | 'descendants' | 'timeline' | 'fan' | 'map' | 'table';
 
 // ==================== UI TYPES ====================
 
@@ -1291,12 +2340,6 @@ export type LayoutUnit = FamilyUnit | SingleUnit;
 /** Application mode - PWA on stromapp.info, embedded HTML file, or dev server */
 export type AppMode = 'pwa' | 'embedded' | 'dev' | 'server'; // OGT: 'server' = hosted on an OpenGenTree domain (src/ogt/hosting.ts)
 
-/** PWA hostname for mode detection */
-export const PWA_HOSTNAME = 'stromapp.info';
-
-/** Pre-release test site: the beta PWA on its own origin (own storage) */
-export const BETA_HOSTNAME = 'beta.stromapp.info';
-
 // ==================== CONFIGURATION ====================
 
 export interface LayoutConfig {
@@ -1321,16 +2364,20 @@ export interface LayoutConfig {
      * partner line runs at the same height on every card of a row.
      */
     personHeights?: ReadonlyMap<PersonId, number>;
-}
-
-/** The partner line's distance from the card's top: the set offset, else the card's middle. */
-export function spouseLineOffset(config: Pick<LayoutConfig, 'cardHeight' | 'spouseLineY'>): number {
-    return config.spouseLineY ?? config.cardHeight / 2;
-}
-
-/** The height of one person's card: its own (personHeights), else cardHeight. */
-export function personCardHeight(config: Pick<LayoutConfig, 'cardHeight' | 'personHeights'>, personId: PersonId): number {
-    return config.personHeights?.get(personId) ?? config.cardHeight;
+    /**
+     * The dense spacing (Settings → Spacing → Dense, DENSE_LAYOUT_CONFIG):
+     * bus lanes stay at most one lane below a gap's middle; a gap that needs
+     * more lanes grows instead (step 7, bands.ts). Unset: the normal spacing.
+     */
+    dense?: boolean;
+    /**
+     * Room the screen keeps under a row for something drawn there (the
+     * button of a family outside the tree under its top couple): for each
+     * set of persons, the gap below the top generation that holds one of
+     * them laid out is at least `px` tall (bands.ts roomBelowExtra). Unset:
+     * every gap is verticalGap (plus the dense lanes' growth).
+     */
+    roomBelow?: ReadonlyArray<{ personIds: ReadonlySet<PersonId>; px: number }>;
 }
 
 /**
@@ -1342,34 +2389,17 @@ export function personCardHeight(config: Pick<LayoutConfig, 'cardHeight' | 'pers
  */
 export type CardDensity = 'compact' | 'normal' | 'detailed' | 'register' | 'custom';
 
-/**
- * Card box per fixed density. Keys match LayoutConfig on purpose so the values can be
- * spread straight into it — with `width`/`height` names the spread silently did
- * nothing and the engine kept spacing for the default card.
- * MUST match the CSS for .person-card at each density.
- */
-export const CARD_SIZE: Record<'compact' | 'normal', Pick<LayoutConfig, 'cardWidth' | 'cardHeight'>> = {
-    // "Letopis" card: a 34px avatar + a two-row text column (name + meta).
-    // compact drops the avatar and meta (names only), so it is shorter and
-    // narrower. MUST match the CSS for .person-card at each density.
-    compact: { cardWidth: 150, cardHeight: 44 },
-    normal: { cardWidth: 188, cardHeight: 64 },
-};
+/** Settings → Person card → Photo on the card (spec 096): its size; small = the card as it always was. */
+export type CardPhotoSize = 'small' | 'medium' | 'large';
+/** The photo's (and the initials') shape on the card. */
+export type CardPhotoShape = 'circle' | 'rounded';
 
-export const DEFAULT_LAYOUT_CONFIG: LayoutConfig = {
-    cardWidth: 188,
-    cardHeight: 64,
-    horizontalGap: 31,
-    verticalGap: 80,
-    // Kept comfortably above horizontalGap/2 (the overlap-check minGap): the
-    // +16 horizontalGap bump for the 188px card pushed minGap to 15.5. Couples
-    // sit partnerGap apart and V-fan ancestor trees lean to ~partnerGap-1.5 at
-    // their inner leaves, so 18 keeps every partner/inner-leaf pair a real,
-    // valid distance apart.
-    partnerGap: 18,
-    padding: 50,
-    minEdgeClearance: 14
-};
+/**
+ * Spacing of the tree view (Settings → Person card → Spacing): the normal
+ * gaps between cards and generations, or tighter ones that fit more cards
+ * into the view. A setting of this device, never stored with the tree data.
+ */
+export type TreeSpacing = 'normal' | 'dense';
 
 // ==================== AUDIT LOG ====================
 
@@ -1404,6 +2434,8 @@ export type AuditAction =
     | 'place.split'
     | 'quality.dismiss'
     | 'quality.restore'
+    | 'fact.confirm'
+    | 'fact.unconfirm'
     | 'surname.reject'
     | 'surname.unreject'
     | 'surname.accept'
@@ -1411,8 +2443,16 @@ export type AuditAction =
     | 'lineage.founder'
     | 'lineage.split'
     | 'surnames.removeForm'
+    | 'tableView.save'
+    | 'tableView.rename'
+    | 'tableView.delete'
+    | 'house.edit'
+    | 'personList.save'
+    | 'personList.delete'
     | 'undo'
-    | 'redo';
+    | 'redo'
+    /** An edit made in a satellite window, saved by the main window (spec 079). */
+    | 'window.edit';
 
 export interface AuditEntry {
     /** ISO timestamp */
@@ -1431,15 +2471,6 @@ export interface AuditLog {
 // ==================== STORAGE ====================
 
 // ==================== EMBEDDED DATA ENVELOPE ====================
-
-/**
- * Current app version, shown in the About dialog and stamped into exports.
- * Injected from package.json at build time (see scripts/bundle.js); the literal
- * fallback is used only for dev builds and tests where no define is set and
- * should be kept in sync with package.json.
- */
-declare const __APP_VERSION__: string | undefined;
-export const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '3.21.2';
 
 /** Envelope wrapping embedded data in exported HTML files */
 export interface EmbeddedDataEnvelope {
@@ -1462,6 +2493,36 @@ export interface EmbeddedDataEnvelope {
     senderName?: string;
     /** exportId of the ORIGINAL export this file replies to (lineage). */
     replyToExportId?: string;
+    /**
+     * The protection of the living the file was written with (spec 151 §3):
+     * kept with the recipient's baseline, so the changes sent back are
+     * protected the same way. Absent in a file of an older version.
+     */
+    privacy?: import('./privacy.js').PrivacyMode;
+    /**
+     * The card type the file opens with (a gift package's app, spec 093 K5.7),
+     * taken only when the reader never chose one; `cardFields` with 'custom'.
+     */
+    view?: { cardDensity: CardDensity; cardFields?: import('./card-fields.js').CardFieldSettings };
+    /**
+     * The file opens in view mode (spec 153 §7): always in a gift's app,
+     * by choice in an HTML export. Absent (older files): as before.
+     */
+    viewMode?: true;
+    /**
+     * How the author's app showed names when the file was written (spec 166
+     * C23): Settings → Surname display and Show titles. The file's tree shows
+     * its names so by default, as the book and the poster do; a later choice
+     * in the reader's Settings wins (TreeMetadata.authorNames). Absent (older
+     * files): the reader's Settings.
+     */
+    names?: TreeNameDisplay;
+}
+
+/** A tree's own default of how names show (spec 166 C23): what the author's file carried; a field absent is Settings'. */
+export interface TreeNameDisplay {
+    surnameDisplay?: SurnameDisplay;
+    titlesShown?: boolean;
 }
 
 /** Reference to encrypted data type (actual type in crypto.ts) */
@@ -1472,23 +2533,7 @@ export interface EncryptedDataRef {
     data: string;
 }
 
-/** Generate unique export ID */
-export function generateExportId(): string {
-    return `exp_${Date.now()}_${uniqueIdSuffix()}`;
-}
-
-/** Check if object is an embedded data envelope */
-export function isEmbeddedEnvelope(obj: unknown): obj is EmbeddedDataEnvelope {
-    return obj !== null &&
-        typeof obj === 'object' &&
-        'exportId' in obj &&
-        'data' in obj &&
-        'appVersion' in obj;
-}
-
 // ==================== SETTINGS ====================
-
-export const SETTINGS_KEY = 'strom-settings';
 
 export type ThemeMode = 'light' | 'dark' | 'system';
 
@@ -1501,34 +2546,7 @@ export type ThemeMode = 'light' | 'dark' | 'system';
 export type SurnameDisplay = 'birth' | 'both' | 'married';
 /** Which surname a person goes by (Person.primaryName): the birth one or the married one. */
 export type PrimaryName = 'birth' | 'married';
-/** Whether a value is a valid Person.primaryName. */
-export function isPrimaryName(v: unknown): v is PrimaryName {
-    return v === 'birth' || v === 'married';
-}
 
-/**
- * Which surname a person kept by a merge goes by (Person.primaryName): the
- * choice travels with the married surname the kept person ends up with.
- * `keptMarriedBefore` is the kept person's married surname before the merge.
- * When it stayed, her own choice stays, and without one the other person's
- * comes along if its married surname is the same; when the other person's
- * married surname replaced it (filled a gap or won a conflict), the other's
- * choice comes along, her own one stays without it. Never one without a
- * married surname.
- */
-export function mergedPrimaryName(
-    kept: Pick<Person, 'marriedSurname' | 'primaryName'>,
-    other: Pick<Person, 'marriedSurname' | 'primaryName'>,
-    keptMarriedBefore: string | undefined,
-): PrimaryName | undefined {
-    const married = kept.marriedSurname?.trim();
-    if (!married) return undefined;
-    const own = isPrimaryName(kept.primaryName) ? kept.primaryName : undefined;
-    const theirs = isPrimaryName(other.primaryName) && other.marriedSurname?.trim() === married ? other.primaryName : undefined;
-    if (keptMarriedBefore?.trim() === married) return own ?? theirs;
-    return theirs ?? own;
-}
-export const SURNAME_DISPLAYS: readonly SurnameDisplay[] = ['birth', 'both', 'married'];
 export type LanguageSetting = 'en' | 'cs' | 'de' | 'pl' | 'system';
 
 export interface AppSettings {
@@ -1541,12 +2559,16 @@ export interface AppSettings {
     genLabels?: boolean;  // default: true - sticky generation labels over the canvas
     zoomControls?: boolean;  // default: true - floating zoom buttons over the tree
     onThisDay?: boolean;  // default: true - daily "on this day" reminder
-    branchColors?: boolean;  // default: true - colour cards by branch vs focus
+    /** @deprecated Before lineage markers (spec 112): read only to migrate to `branchMarker` (true → 'arc', false → 'none'). */
+    branchColors?: boolean;
+    branchMarker?: BranchMarker;  // default: 'arc' - shape of the lineage marker on cards ('none' = no shape; the tint is its own switch)
+    branchTint?: boolean;  // default: false - tint cards in the lineage colour (only while a marker is on)
     branchLegend?: boolean;  // default: false - show the branch-colour legend box
     deathAnniversaries?: boolean;  // default: false - include yearly death anniversaries
     onThisDayAllTrees?: boolean;   // default: false - "on this day" also from the other visible trees
     whatsNewAfterUpdate?: boolean;  // default: true - the "What's new" dialog at the first start of a new version
-    crossTreeBadges?: boolean;  // default: true - show cross-tree connection badges
+    /** Before 3.26: the ⇄ pill on cards (default true). Read only once, to bring it to `strom-card-signals.crossTree` (spec 066 P4 §8). */
+    crossTreeBadges?: boolean;
     fanKekule?: boolean;  // default: false - show Kekule (ahnentafel) numbers in the fan chart
     lifelineChildEvents?: boolean;  // default: false - person card's life timeline also lists the children's events (fallback of every tree, see lifelineByTree)
     historyLayer?: boolean;  // default: true (undefined = never chosen) - the research's events of the time in the life timeline (spec 020)
@@ -1555,9 +2577,36 @@ export interface AppSettings {
      * Per tree (spec 020 K4.5): the card timeline's default set in the tree's settings; absent = the two values above.
      * `kinds` (K8.6): only the kinds of history this tree shows otherwise than the three values below.
      */
-    lifelineByTree?: Record<string, { childEvents?: boolean; history?: boolean; kinds?: { region?: boolean; place?: boolean; local?: boolean } }>;
-    /** Per tree (spec 039): the family line chosen in the tree view (its id), kept until ended by ×. A view setting of this device, not tree data. */
+    lifelineByTree?: Record<string, {
+        childEvents?: boolean; history?: boolean; kinds?: { region?: boolean; place?: boolean; local?: boolean };
+        /** The Timeline's history options (spec 121 §0): the kinds and the region shown, local history on the life lines. */
+        timeline?: { kinds?: string[]; region?: string; local?: boolean };
+    }>;
+    /** Before spec 098 (read once, moved to selectionByTree): the family line chosen in the tree view, per tree. */
     rodByTree?: Record<string, string>;
+    /**
+     * Per tree (spec 098 §7): the main window's selection of people and its "Hide others", kept until cleared.
+     * A view setting of this device, never tree data. The ref is checked when read (src/view-selection.ts).
+     */
+    selectionByTree?: Record<string, { ref: unknown; hideOthers?: boolean }>;
+    /** Before spec 098 §11 (read once, moved to scopeByTree[tree].map): the map's scope per tree. */
+    mapScopeByTree?: Record<string, string>;
+    /**
+     * Per tree and view (spec 098 §7, §11): the scope of the Map, the Timeline and the Table,
+     * 'view' | 'sel' | 'tree'; a view's default (Map, Timeline 'view', Table 'tree') is not stored.
+     */
+    scopeByTree?: Record<string, { map?: string; timeline?: string; table?: string }>;
+    /**
+     * Per tree (spec 140 K1.4): how the overview's "What the research knows" is grouped, 'line' | 'tree';
+     * 'none' (the default) is not stored. A view setting of this device, never tree data.
+     */
+    knowsGroupByTree?: Record<string, string>;
+    /**
+     * Per tree (spec 142 §22): the filters of the research diary's default view, the direction (G… or 'none'),
+     * the person (P…), the archive, book or place. The view, period and kinds are in the live section choices.
+     * A view setting of this device, never tree data.
+     */
+    diaryDefaultByTree?: Record<string, { line?: string; person?: string; place?: { kind: string; name: string; id?: string } }>;
     historyKindRegion?: boolean;  // default: true - the card's timeline shows regional history (spec 1028 §6)
     historyKindPlace?: boolean;   // default: true - the card's timeline shows the history of a place (with history.place)
     historyKindLocal?: boolean;   // default: true - the card's timeline shows findings from the research's sources
@@ -1565,12 +2614,21 @@ export interface AppSettings {
     historyPlacesSort?: 'persons' | 'alpha';  // default: 'persons' - History of places → Places: all places by people or alphabetically
     placesSort?: 'state' | 'name' | 'people';  // default: 'state' - Places dialog order (a stored 'unplaced' reads as 'state')
     cardDensity?: CardDensity;  // default: 'normal' - how much detail a card shows
-    exportScope?: 'tree' | 'view';  // default: 'tree' - the export dialog's whole tree / current view switch
+    /** Settings → Person card → Photo on the card (spec 096); absent = small + circle (the card as before). This device only. */
+    cardPhoto?: { size?: CardPhotoSize; shape?: CardPhotoShape };
+    exportScope?: 'tree' | 'view' | 'list' | 'person';  // default: 'tree' - the export dialog's whole tree / current view / list of people / person's family tree switch
+    exportListId?: string;  // the list of the export dialog's list scope (spec 084 §12)
+    treeSpacing?: TreeSpacing;  // default: 'normal' - gaps between cards and generations in the tree view
+    posterSpacing?: TreeSpacing;  // default: 'normal' - the same for an exported image, poster or PDF
     /** The custom density's lines (src/card-fields.ts); set the first time "Custom" is chosen. */
     cardFields?: import('./card-fields.js').CardFieldSettings;
     familyButton?: boolean;  // default: false - toolbar shortcut to the family wizard
     descendantsFullFamilies?: boolean;  // default: false - descendants view shows partners' other families
     showTitles?: boolean;  // default: true - titles before/after the name (Person.titleBefore / titleAfter) shown with it
+    /** Settings `display.reliabilityCard` (spec 066 §2f), default: true - the reliability marks on the person card. */
+    reliabilityCard?: boolean;
+    /** Before 3.26: the reliability mini mark on the tree cards (default false). Read only once, into `strom-card-signals.status` (spec 066 P4 §8). */
+    reliabilityTree?: boolean;
     surnameDisplay?: SurnameDisplay;  // default: 'both' - which surname names show (Person.lastName / marriedSurname)
     advancedFields?: boolean;  // default: false (basic mode) - sources/attachments/refn/name variants/question on a person
     geocoding?: boolean;   // default: undefined (never asked) - user allowed sending place names to the geocoder
@@ -1582,7 +2640,34 @@ export interface AppSettings {
     whatsNew30Shown?: boolean;       // the one-time "What's new in 3.0" card was shown
     fileCopyReminders?: boolean;     // default: true - notice when edits are only in a storage the browser may clear
     importImages?: boolean;          // default: true - imports bring photos, attachments and source excerpts
+    outputWebPhotos?: boolean | 'embed'; // default (undefined, 'embed'): saved outputs (house page file, book, family pages, gift) put the houses' and towns' web pictures in the file (1129); true: they load from the web when opened (spec 145 T8); false: link only
+    outputHouseLocation?: boolean;   // default: true - outputs (house page file, book, family pages, gift, HTML export) show the houses' locations and maps (spec 145 T10); false: left out
+    outputPrivacy?: import('./privacy.js').PrivacyMode; // default: 'initials' - the protection of the living the outputs leaving the tree start with (spec 151 K1.3)
     recentSourceIds?: Record<string, string[]>;  // per tree id: last cited sources, newest first (source picker)
+    mergeRules?: Record<string, SavedMergeRule>;  // per program (mergeRuleKey): the import guide's saved scope and rule (spec 134 K10.4)
+    /**
+     * Custom list rule templates saved on this device (spec 136 D5), usable in any tree.
+     * Without people, places, lists, family lines and research lines (stripTemplateParams).
+     */
+    listTemplates?: ListTemplate[];
+}
+
+/**
+ * The import guide's choices remembered for files of one program (spec 134
+ * K10.4): the scope of step 1 and who is right (step 4) for the whole merge
+ * and by kind of detail. Rules by person or value belong to one tree's
+ * people and are never saved. Stored in this device's settings, never in a tree.
+ */
+export interface SavedMergeRule {
+    /** The program as the file names it ("MyHeritage Family Tree Builder"). */
+    program: string;
+    scope: 'a' | 'b' | 'c' | 'd';
+    rules: {
+        all: 'mine' | 'import' | 'both' | 'precise' | 'each';
+        kind?: Partial<Record<'name' | 'birth' | 'death' | 'places' | 'events' | 'notes' | 'photos' | 'sex' | 'marriage', 'mine' | 'import' | 'both' | 'precise' | 'each'>>;
+    };
+    /** ISO time it was saved. */
+    savedAt: string;
 }
 
 // ==================== MULTI-TREE STORAGE ====================
@@ -1590,14 +2675,18 @@ export interface AppSettings {
 /** Branded type for Tree IDs */
 export type TreeId = string & { readonly __brand: 'TreeId' };
 
-/** Helper to create a TreeId from string */
-export function toTreeId(id: string): TreeId {
-    return id as TreeId;
-}
+/** The language of a showcase's data (its places, captions, research texts); never the UI's. */
+export type SampleLang = 'cs' | 'en' | 'de' | 'pl';
 
-/** Generate unique TreeId */
-export function generateTreeId(): TreeId {
-    return `tree_${Date.now()}_${uniqueIdSuffix()}` as TreeId;
+/** What a showcase tree keeps of its file's header (TreeMetadata.sample, spec 143). */
+export interface TreeSampleMark {
+    /** The showcase's fixed id ("showcase-cs"), the same across its versions. */
+    exportId: string;
+    lang: SampleLang;
+    /** The showcase's version ("3.33.0"): a newer file offers an update. */
+    sampleVersion: string;
+    /** ISO time the showcase's data is as of ("as of 1 Nov 2026"). */
+    asOf: string;
 }
 
 /** Metadata for a tree (lightweight, always in memory) */
@@ -1618,12 +2707,38 @@ export interface TreeMetadata {
     /** Whether tree is locked (all persons read-only) */
     isLocked?: boolean;
     /**
+     * The bundled sample tree ("Try a sample tree"): never sent to a research
+     * nor tied to one. An older sample without the mark gets it when it is
+     * opened (demo-sample.ts looksLikeSampleTree).
+     */
+    demo?: true;
+    /**
+     * The showcase tree (spec 143): opened from a `strom-showcase` file
+     * (src/showcase-format.ts), from the web or a file. Its research is for
+     * viewing only. The mark, not the name, gives it the "Sample" tag, and its
+     * `exportId` finds it again: a second opening only switches to it.
+     */
+    sample?: TreeSampleMark;
+    /**
+     * View mode (spec 153): the tree opens for reading only — no editing,
+     * checks or research actions — until Edit turns it off. A choice of the
+     * person's, kept per tree; never in the undo history.
+     */
+    viewMode?: true;
+    /**
      * The data version of the stored record (written with every save, put
      * right at every read). Above STROM_DATA_VERSION: a newer app saved the
      * tree, so this one opens it read-only and never writes it — also before
      * it was read in this window.
      */
     dataVersion?: number;
+    /**
+     * How names show in this tree by default (spec 166 C23): the author's
+     * Surname display and Show titles a saved HTML file carried. Only a tree
+     * from someone else's file; each field goes when the person chooses it in
+     * Settings (the later choice wins). Absent: Settings.
+     */
+    authorNames?: TreeNameDisplay;
     /** Collaboration: exportId of the file this tree was saved from. */
     receivedExportId?: string;
     /** Collaboration: sender name of the file this tree was saved from. */
@@ -1634,6 +2749,46 @@ export interface TreeMetadata {
      * this tree instead of creating a duplicate.
      */
     research?: ResearchLink;
+    /**
+     * A copy of a tree with a research (Duplicate, "Open as a new copy", a
+     * second import of the research's file): the tree it was copied from and
+     * its name then. The copy itself has no research (spec 139 K5.1, K5.2):
+     * it is described as "copy of the tree <name> · no research".
+     */
+    copyOf?: { treeId: TreeId; name: string };
+    /**
+     * A tree made of a selection of another tree (Change structure › From a
+     * selection, spec 139 §4.2): that tree, its name then and what was
+     * selected ("Jesenský line"). Like a copy it has no research (K2.4).
+     */
+    fromTree?: { treeId: TreeId; name: string; what: string };
+    /**
+     * The file the tree was imported from (Manage trees row, spec 139 §7.2):
+     * written when the tree is made of a file, for an older tree from the last
+     * StromData.imports record with a file when it is opened. The row reads it
+     * without reading the tree's data.
+     */
+    importedFrom?: { file: string; kind: 'gedcom' | 'json' };
+    /**
+     * How many merges the tree's data records (StromData.merges), kept with
+     * every save and opening: the row's "Merge history (n)" without reading
+     * the data (spec 139 §9.2). Missing: none (or not known yet).
+     */
+    mergeCount?: number;
+    /**
+     * The one-time repair of trees sharing one research (package 134 point
+     * 13, TreeManager.repairSharedResearchTies) took this tree off its
+     * research: the tie as it was (kept, nothing else of it is), the tree
+     * that keeps the research, when, and the copy's last send there when it
+     * went after the copy was made. `noticed`: the notice was shown (once).
+     */
+    researchDetached?: {
+        link: ResearchLink;
+        keeper: { treeId: TreeId; name: string };
+        at: string;
+        sentAfterCopy?: { at: string; state: string };
+        noticed?: true;
+    };
     /**
      * "Start research with this tree" is under way: the one-time token the
      * research brings back (?adopt=) to name this tree. Valid for an hour.
@@ -1646,6 +2801,12 @@ export interface TreeMetadata {
      * them Unknown the same way when it is restored (N31).
      */
     legacySexU?: { map: Record<string, string>; at: number };
+    /**
+     * Images of the research's version that had not come when the tree was
+     * stored (spec 116, I1): by their place in the tree, what the next
+     * connect to the research asks for. Gone once they came.
+     */
+    pendingImages?: import('./image-loads.js').PendingImageNotes;
     /**
      * The tree was downloaded to move to another browser for the research
      * (research-transfer.ts), or from a phone to a computer (`mobile`). The
@@ -1671,10 +2832,21 @@ export interface TreeMetadata {
     fileCopyAt?: string;
     /** The "changes only in the browser" notice was closed for this tree (ISO); it returns after the next file copy. */
     fileCopyNoticeClosedAt?: string;
+    /**
+     * Fingerprint of the portraits, couples' photos and attachments only the
+     * browser keeps ('' = none; src/browser-media.ts), as last saved or read.
+     * Missing: not known yet.
+     */
+    mediaFp?: string;
+    /** The same fingerprint of what the last file copy carried (missing: not known). */
+    fileCopyMediaFp?: string;
     /** The last choice of "Save as HTML" on a person page (spec 025): content groups and privacy. */
     personPageExport?: {
         groups: import('./person-page.js').PersonPageGroups;
-        privacy: import('./privacy.js').PrivacyMode;
+        /** Missing: none remembered (a page without living people offers no choice and remembers none, spec 151 N11). */
+        privacy?: import('./privacy.js').PrivacyMode;
+        /** The mode was chosen with living people on the page (since 3.36); missing on an older entry (rememberedPersonPagePrivacy). */
+        privacyChosen?: boolean;
         /** The contents "On this page" in the file (missing = on). */
         toc?: boolean;
     };
@@ -1695,12 +2867,21 @@ export interface ResearchLink {
     head?: string;
     /**
      * An older copy of the research (the tree kept by "Open as a new copy", a
-     * duplicate, a second import): offered when sending changes back, never
-     * updated from the research — only the tree without `copy` is.
+     * duplicate, a second import): only a mark of where the tree came from.
+     * A copy is a tree without research — it sends nothing there and is never
+     * updated from it; only the tree without `copy` is (spec 139 K5.1,
+     * src/research-owner.ts).
      */
     copy?: boolean;
     /** The last send straight to the bridge and what became of it (a research that announces `accepts`). */
     sent?: ResearchSend;
+    /**
+     * Sources the person deleted in edit mode, by their research id (S0042;
+     * spec 117 §4): told to a research that retracts sources
+     * (`_STROM_SOURCE_DELETED`) until it says it did (`retracted` of `/sync`
+     * or `/status.sends`). Survives updates from the research.
+     */
+    deletedSources?: string[];
     /**
      * The bridge refused the last send at once, with its reason (cleared by the next good send or an update).
      * `held`: refused for what the research itself has to settle first (sealed elsewhere, files not downloaded,
@@ -1737,6 +2918,14 @@ export interface ResearchLink {
      */
     previewDue?: true;
     /**
+     * A merge written into the tree is not in the research yet (spec 134
+     * §11, K9.2): nothing goes by itself until it is sent ("Send to the
+     * research…") or undone. `mergeId`: the newest such merge's record,
+     * `at`: when the first of them was written, `persons`: the people they
+     * added. Survives updates from the research.
+     */
+    mergeHold?: { mergeId: string; at: string; persons: number };
+    /**
      * Send original files to the research (the tree keeps a preview); false
      * turns it off for this tree. Missing = on. Survives updates from the research.
      */
@@ -1771,7 +2960,33 @@ export interface ResearchLink {
      * Survives updates from the research.
      */
     titlesIn?: string;
+    /**
+     * The bridge's ETag of the file this tree was last loaded from (a bridge
+     * with `ged.etag`), with the base that load gave the tree: asked again
+     * with `If-None-Match` while the tree is still that load unchanged. Any
+     * other load replaces the link and drops it (setResearchLink).
+     */
+    treeEtag?: ResearchTreeEtag;
 }
+
+/** The ETag of the research's file a tree holds (ResearchLink.treeEtag). */
+export interface ResearchTreeEtag {
+    /** The `ETag` the bridge sent with the file, verbatim. */
+    tag: string;
+    /** The link's head the load gave (ResearchLink.head; '' without one). */
+    head: string;
+    /** The link's fingerprint the load gave (ResearchLink.fingerprint). */
+    fingerprint: string;
+    /** The file's images were taken (the import setting then): reused only while the setting is the same. */
+    images: boolean;
+    /** The file's variant: `ref` its images by their hash (`ged.imagesByHash`); absent: with them in it. */
+    variant?: 'ref';
+    /** The file came with the tree's own files (`media=app`, spec 108); absent: without them. */
+    media?: true;
+}
+
+/** A research's file with its images by their hash (`ref`) or in it (`data`). */
+export type TreeImagesVariant = 'ref' | 'data';
 
 /** How changes go to the research (see ResearchLink.sendMode). */
 export type ResearchSendMode = 'auto' | 'manual' | 'off';
@@ -1862,5 +3077,7 @@ export interface TreeIndex {
     // Default tree settings (exports with "Export All")
     defaultTreeId?: TreeId | LastFocusedMarker;  // undefined = first tree, LAST_FOCUSED = where user left off, TreeId = specific
     lastTreeId?: TreeId;  // used when defaultTreeId === LAST_FOCUSED
+    /** When the one-time repair of trees sharing one research ran (ISO; TreeManager.repairSharedResearchTies). */
+    researchTiesRepaired?: string;
 }
 

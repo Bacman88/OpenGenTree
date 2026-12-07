@@ -20,16 +20,24 @@
  * keeps every old path unchanged.
  */
 
+import { inShowcase, researchMarkNone, showcaseResearchKnown, showcaseWhy } from '../research-link.js';
+import { forgetFindAnswered } from '../research-find.js';
+import { showcaseOffAttrs } from './sample-why.js';
+import { canvasBusy } from './canvas-busy.js';
 import { researchActionLabel, researchMarkFlags, researchLinkFlags } from './research-open-mark.js';
 import { DataManager } from '../data.js';
 import { TreeManager } from '../tree-manager.js';
+import { researchCitationsOut, setCitationFeaturesLookup } from '../citation-gates.js';
+import { deletedSourcesToSend, forgetDeletedSources, forgetDeletedSourcesBack, setSourceRetractLookup } from '../source-retract.js';
 import { TreeRenderer } from '../renderer.js';
-import { ZoomPan } from '../zoom.js';
 import { strings, getCurrentLanguage } from '../strings.js';
-import { TreeId, PersonId, ResearchLink, ResearchSend, ResearchSendMode, StromData, ResearchConflict } from '../types.js';
+import { TreeId, PersonId, ResearchLink, ResearchSend, ResearchSendMode, StromData, TreeMetadata, ResearchConflict, ResearchHypothesis } from '../types.js';
+import { HypothesisPick, hypothesisPickable } from '../research-hypothesis-pick.js';
 import { formatLiveClock } from '../live-time.js';
 import { PhoneSummary } from '../phone.js';
 import { localNetworkDenied } from '../local-network.js';
+import { BRIDGE_ANSWER_MS, askOnce, tallyBridgeAsk, waitAtMost } from '../bridge-ask.js';
+import { completeStatus, statusAskUrl } from '../status-parts.js';
 import { currentAppBrowser } from '../research-transfer.js';
 import { isTreeStale } from '../tab-sync.js';
 import { formatFlexDate } from '../dates.js';
@@ -37,36 +45,53 @@ import { parseGedcom, convertToStrom } from '../ged-parser.js';
 import {
     LiveStatus, contentFingerprint, fingerprintLike, sanitizeLiveStatus, sanitizeSyncReply, isSafariBrowser,
     parseLiveBridge, researchSchemeUrl, readResearchHeader, stabilizeIds, researchPersonRef, ResearchAccepts,
-    researchIdsByContent, holdsResearchIds, ResearchSendRecord, AdoptIds, ExportXrefs, applySyncIds, sourceIdOfXref, researchGedcomTitles, researchSendsReadings, SyncReading,
-    researchHasTitles, hasTitles, withoutTitles, TITLES_FEATURE, researchConflictRef, isResearchHead, SYNC_REMOVED_FEATURE, SyncPersonConflict,
-    researchLinkMark, researchUrlMark, type ResearchActionMark,
+    researchIdsByContent, holdsResearchIds, ResearchSendRecord, AdoptIds, ExportXrefs, applySyncIds, sourceIdOfXref, researchGedcomTitles, researchSendsReadings, researchSendsSourceFields, SyncReading,
+    researchHasTitles, hasTitles, withoutTitles, TITLES_FEATURE, withMarriageOrderOf, hasManualMarriageOrder, MARRIAGE_ORDER_FEATURE, researchConflictRef, isResearchHead, SYNC_REMOVED_FEATURE, SyncPersonConflict,
+    SYNC_NW_CODES_FEATURE, researchLinkMark, researchUrlMark, type ResearchActionMark,
+    researchMediaOut, researchSendDeclaresMedia, researchSyncUrl, researchMediaFirstSendDue, researchKeepsAppMedia,
+    noteResearchDeviceActions, researchDeviceAllows,
 } from '../research-link.js';
+import { deviceComputerName, inDeviceMode } from './device-mode-ui.js';
+import { isDeviceReplay } from '../device/gateway-client.js';
+import { SettingsManager } from '../settings.js';
 import { loadResearchCopy } from '../research-copy.js';
+import { foreignSendCheck } from '../research-foreign-send.js';
+import { isMediaRefUnknown, mediaRefGate, mediaRefUnknownShas, noteMediaRefRefused, prepareMediaRef, utf8Length } from '../research-media-ref.js';
 import { ResearchWriteHeld, joinSaid, writeHeldOfRefusal, writeHeldOfStatus, writeHeldSettled } from '../research-write-held.js';
 import { forgetOriginalsHeld } from './originals-ui.js';
 import {
-    noteResearchLinks, noteResearchWaiting, noteResearchBridgeStatus, researchTreeOfStatus, storedResearchBridge, researchLinksEnabled,
+    noteResearchLinks, noteResearchWaiting, noteResearchBridgeStatus, researchTreeOfStatus, storedResearchBridge, storedResearchDemo, researchLinksEnabled,
     researchAutoState, patchResearchAutoState, researchWriteKey, researchWriteIsNews, researchAutoIntroSeen, noteResearchAutoIntroSeen, forgetResearchWaitingItems, anyResearchBridgeKnown,
     researchSendPreviewSkipped, announcedResearchScheme, RESEARCH_BRIDGE_MOVED_EVENT,
-    ResearchAutoState, ResearchHeldConflicts, StoredResearchTree,
+    ResearchAutoState, ResearchHeldConflicts, StoredResearchTree, rememberConflictSent, forgetConflictSent, researchConflictSides,
 } from '../research-device.js';
+import { deviceClient } from '../device-client.js';
+import { conflictDeviceWords, conflictDevicePair, conflictDevicePairLine, otherDeviceWords, sharedConflictWords, type ConflictDeviceWords } from '../conflict-devices.js';
 import {
     ResearchSyncState, ResearchSyncKind, researchSyncState, researchSyncWantsAttention, researchSyncUnsent,
     pendingSendFate, sourceReadings, THEN_LOAD_MAX_AGE_MS, conflictTakeovers, heldConflicts,
     researchKeepsTakenBack, latestUndone, nextUndone, openUndone, undoneLeftBehind, syncRefusalReason, unloadedWrittenSends, writtenConflictCount,
-    ownWriteHeadTarget,
+    ownWriteHeadTarget, replyNotWritten, sendRecordNotWritten,
 } from '../research-sync.js';
 import { MATERIAL_ASSIGN_FEATURE } from '../materials.js';
 import { rememberedMaterialFeatures } from './materials-ui.js';
 import { setResearchConflictsProvider } from '../card-signals.js';
 import { ConflictDecideMode, conflictDecideMode, DecideKind, DecideBody, DecideResult, postBridgeDecide, canDecideInApp } from '../research-decide.js';
+import { postBridgeRevert, researchShowsOrigin, RevertRequest, RevertResult } from '../research-revert.js';
 import { researchConflictTitle } from './person-research-ui.js';
 import { uiModule } from './module.js';
+import { computeUnder } from './canvas-busy.js';
+import { showProgressToast, type ProgressToastHandle, type ToastAction, type ToastWorkEnd } from './toast.js';
+import { runBusy, activatedElement, busyToast, BUSY_SHOW_MS, BUSY_TIMEOUTS, type BusyCtl, type BusyEnd } from './busy.js';
+import { holdLeave, takeLeftPending } from './busy-leave.js';
+import { startTreeLoad, currentTreeLoad } from './tree-load-progress.js';
 import { researchWrittenList } from './research-changes-ui.js';
-import {
-    fetchWithTimeout, fetchGedcomText, postSync, onComputer, readTree, researchGedcom, researchGedcomExport,
-} from './research-ui.js';
+import { liveSession, fetchWithTimeout, readStatusPart, readResearchTreeFile, postSync, readTree, researchGedcom, researchGedcomWithImages, researchReachable, researchDevice } from './research-ui.js';
 import { shownNameOrEmpty } from '../person-name.js';
+import { browserMediaFingerprint, browserMediaSafe, treeHasAppMedia, archiveHoldsAppMedia } from '../browser-media.js';
+import { poolRefSnapshot } from '../image-expand.js';
+import { gedcomText } from '../ged-export-images.js';
+import { settleMergeHold } from '../merge/research-hold.js';
 
 /** A person's conflicts less those still open that were decided since (`settled`, by id); the same list when none goes. */
 function withoutSettled(list: ResearchConflict[], settled: Set<string> | null): ResearchConflict[] {
@@ -77,6 +102,9 @@ function withoutSettled(list: ResearchConflict[], settled: Set<string> | null): 
 const NO_IDS = 'no-ids';
 
 /** A button of the research state block: the action researchSyncAction runs, its label, a link look. */
+/** How waiting for the open tree's changes before it is left ended (researchSendOpenTreeNow). */
+export type SendBeforeLeave = 'none' | 'sent' | 'timeout' | 'cancelled';
+
 export interface ResearchSyncBlockAction { action: string; label: string; asLink?: boolean }
 
 /** The state block's actions that open the research, by the link each launches in `researchSyncAction` (their mark). */
@@ -124,8 +152,12 @@ const POLL_PENDING_MS = 15_000;
 const POLL_DOWN_MS = 15_000;
 /** A status this fresh counts as "the bridge runs" without asking again. */
 const FRESH_MS = 30_000;
-/** Timeouts: the background ask, the ask before a send, the send itself (the research writes it, up to 20 s and then 202). */
-const POLL_TIMEOUT_MS = 3000;
+/**
+ * Timeouts: the background ask (as long as the bridge's own answer may take, a little more: a
+ * big research needs seconds), the ask before a send (it goes on with the last status known
+ * meanwhile), the send itself (the research writes it, up to 20 s and then 202).
+ */
+const POLL_TIMEOUT_MS = BRIDGE_ANSWER_MS + 1000;
 const PING_TIMEOUT_MS = 1500;
 const SEND_TIMEOUT_MS = 120_000;
 /** An answer younger than this is not asked again when the menu opens or the window comes back. */
@@ -161,9 +193,18 @@ export function researchSameVersion(was: string | undefined, now: string): boole
 
 /** A catch-up of titles the research never got is running (researchTitlesCatchUp). */
 let titlesCatchingUp = false;
+/** researchMarriageOrderCatchUp is at work (never twice at once). */
+let orderCatchingUp = false;
 
 /** Researches that said nothing of what they take, asked once in this page whether they do now. */
 const olderAsked = new Set<string>();
+/** The state block's actions that send the tree (greyed in the showcase). */
+const BLOCK_SEND_ACTIONS = new Set(['send', 'sendThenLoad', 'retry', 'sendAgain', 'startAndSend']);
+
+/** A state block's action that sends the tree (greyed in the showcase, wherever the block's action is drawn). */
+export function isBlockSendAction(action: string): boolean {
+    return BLOCK_SEND_ACTIONS.has(action);
+}
 /** Researches whose write answers said their `parent` (researchHeadBeforeWrite asks no /status for them). */
 const parentSaid = new Set<string>();
 /** Researches whose write answers said their new head (they commit the app's writes). */
@@ -183,8 +224,9 @@ interface BridgeRuntime {
     /** Since when it does not answer (ms; 0 = it answers). */
     downSince: number;
     /**
-     * How the last ask failed: `hung` — connected, no answer in time (the bridge
-     * runs but is stuck); `refused` — it answered but not to this address (the
+     * How the last ask failed: `hung` — connected, no answer in time several
+     * asks in a row (HUNG_AFTER_TIMEOUTS: the bridge runs but is stuck; one slow
+     * answer leaves the last state standing); `refused` — it answered but not to this address (the
      * token or the tree no longer its: open the research from the app again);
      * `denied` — the browser blocks the address (its local network permission,
      * "Apps on device" in Edge): the research may well be running;
@@ -194,6 +236,8 @@ interface BridgeRuntime {
 }
 
 const runtime = new Map<string, BridgeRuntime>();
+/** Asks in a row a research's bridge did not answer in time (tallyBridgeAsk). */
+const strikes = new Map<string, number>();
 
 /** Where to allow the research in this browser's site settings (Brave: its localhost access). */
 const blockedSub = (): string => strings.sync.blockedSub(currentAppBrowser() === 'brave' ? strings.sync.settingBrave : strings.sync.settingApps);
@@ -211,6 +255,52 @@ let polling = false;
 let started = false;
 /** The tree a send is on its way for (one at a time). */
 let sendingTree: TreeId | null = null;
+/**
+ * A send asked by hand, from the click to its end (waiting buttons §1.5): its working state (steps in the
+ * progress toast, the bar's button kept as it is), how it ended. A second start meanwhile does nothing.
+ */
+/** A load of the research's version asked, before its toast (the bridge is asked first): a second click does nothing. */
+let loadAsking = false;
+/**
+ * A load of the research's version from its click to the load's own toast (A3): the bridge asked and a send of what
+ * the research lacks said on the element clicked, or a progress toast when that element went with its menu or panel.
+ * `sending`: the send goes; its own load after it (asked again from inside the send) runs under this state.
+ */
+interface LoadAsk { sending: boolean; saySend(): void; handOver(): void }
+let loadAsk: LoadAsk | null = null;
+/** "Load the research's version" after a send taken back, asked and not yet loading: a second click does nothing. */
+let acceptAsking = false;
+
+/** The progress toast of a load asked without its element: seen after 120 ms, the send said in it, gone when the load's toast comes. */
+function loadAskToast(title: string): LoadAsk {
+    let words = title;
+    let toast: ProgressToastHandle | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => { timer = null; toast = showProgressToast({ title: words }); }, BUSY_SHOW_MS);
+    return {
+        sending: false,
+        saySend() { words = strings.busy.sendTitle; toast?.update({ title: words }); },
+        handOver() {
+            if (timer) clearTimeout(timer);
+            timer = null;
+            toast?.close();
+            toast = null;
+        },
+    };
+}
+let pillRedrawTimer: ReturnType<typeof setTimeout> | null = null;
+let handSend: { ctl: BusyCtl; treeId: TreeId; failed: Extract<BusyEnd, { ok: false }> | null; settle: () => void } | null = null;
+
+/** The research answered a send asked by hand and a question follows (a refusal…): its working state ends here. */
+function settleHandSend(treeId: TreeId): void {
+    if (handSend?.treeId === treeId) handSend.settle();
+}
+
+/** The element a send asked by hand shows its state on: the bar's Send when seen, else the click's, else a toast. */
+function sendBusyTarget(el?: HTMLElement | null): HTMLElement {
+    const bar = document.getElementById('research-sync-send');
+    if (bar && bar.isConnected && bar.getClientRects().length > 0) return bar;
+    return el ?? document.createElement('span');
+}
 /** The quiet-time timer of the open tree. */
 let autoTimer: ReturnType<typeof setTimeout> | null = null;
 let autoTimerTree: TreeId | null = null;
@@ -218,6 +308,13 @@ let autoTimerTree: TreeId | null = null;
 let autoDueAt = 0;
 /** Trees whose quiet time ran out while the bridge was not there: sent when it comes back. */
 const autoDue = new Set<TreeId>();
+/** Trees whose first write with their files (spec 108 K2.7) went by itself on this page: not again after every answer. */
+const mediaFirstTried = new Set<TreeId>();
+
+/** A version with the tree's files left some of its own out of the archive: one write with them may go by itself again. */
+export function researchMediaFirstAgain(treeId: TreeId): void {
+    mediaFirstTried.delete(treeId);
+}
 /** The send whose "Written N, not written M" was told (its plain "Written" toast is then not shown too). */
 let toldNotWritten = '';
 /** Sends by hand the research wrote before sending by itself is offered. */
@@ -237,6 +334,8 @@ let quietLoading = false;
  * before the startup tree was in, the empty stand-in's stayed until an edit.
  */
 let fpCache: { treeId: TreeId; current: string; matchesBase: boolean; base: string; data: StromData } | null = null;
+/** The open tree's fingerprint of the pictures and files only the browser keeps (browser-media.ts), with fpCache. */
+let mediaFpCache: { treeId: TreeId; fp: string; data: StromData } | null = null;
 /** The note under the mark (a new conflict, the first start of sending by itself). */
 let note: { kind: 'conflict' | 'intro'; html: string; timer: ReturnType<typeof setTimeout> | null } | null = null;
 
@@ -257,6 +356,8 @@ function markCount(n: number): string {
 const LOADED_BLOCK_MS = 60 * 60 * 1000;
 
 function safariBrowser(): boolean {
+    // A device of the gateway (spec 094 P3) asks its own origin: Safari's block of 127.0.0.1 does not apply.
+    if (researchDevice()) return false;
     return typeof navigator !== 'undefined' && isSafariBrowser(navigator.userAgent || '')
         && /apple/i.test(navigator.vendor || '');
 }
@@ -344,10 +445,88 @@ export function onBridgeStatus(listener: BridgeStatusListener): void {
     if (!bridgeStatusListeners.includes(listener)) bridgeStatusListeners.push(listener);
 }
 
+/**
+ * The last status each research's bridge gave in this page, kept while the
+ * bridge is down (the runtime forgets it then): what a row at rest shows.
+ */
+const lastSaidStatus = new Map<string, LiveStatus>();
+
+/** What a research's bridge last said in this page (also while it is down now), or null. */
+export function lastBridgeStatus(researchId: string): LiveStatus | null {
+    return lastSaidStatus.get(researchId.toLowerCase()) ?? null;
+}
+
+/** The last `treesRoot` any bridge said in this page (a computer's setting: every research here says the same). */
+let lastTreesRoot: string | null = null;
+
+/**
+ * Where the research on this computer makes a new research (`/status.treesRoot`, Strom Research 1.37), as a
+ * known status said it: `researchId`'s own when it said one, else the last any bridge said in this page; null:
+ * none said (an older research, none known) — the copy's dialog then shows the name alone (spec 139 §11.4).
+ */
+export function knownResearchTreesRoot(researchId?: string | null): string | null {
+    const own = researchId ? (researchStatusNow(researchId) ?? lastBridgeStatus(researchId))?.treesRoot : undefined;
+    return own ?? lastTreesRoot;
+}
+
 function tellBridgeStatus(researchId: string, status: LiveStatus): void {
+    lastSaidStatus.set(researchId.toLowerCase(), status);
+    if (status.treesRoot) lastTreesRoot = status.treesRoot;
     for (const listener of bridgeStatusListeners) {
         try { listener(researchId, status); } catch (err) { console.warn('Bridge status listener failed', err); }
     }
+}
+
+/** The research's last status in this page, as its bridge answers now (null: not asked yet, or it does not answer). */
+export function researchStatusNow(researchId: string): LiveStatus | null {
+    return runtime.get(researchId)?.status ?? null;
+}
+
+/** How fresh a failed ask must be to call the bridge down (waiting buttons §3.1). */
+const BRIDGE_DOWN_FRESH_MS = 30_000;
+
+/**
+ * The research's bridge is down for sure: its last ask, less than 30 s ago, got no answer (not a slow or stuck
+ * bridge, not one answering busy, not a browser refusing the address).
+ */
+export function researchBridgeDownNow(researchId: string, now = Date.now()): boolean {
+    const rt = runtime.get(researchId);
+    if (!rt || rt.up || now - rt.checkedAt >= BRIDGE_DOWN_FRESH_MS) return false;
+    return rt.why !== 'hung' && rt.why !== 'denied' && !(rt.busyUntil && rt.busyUntil > now);
+}
+
+// The citation gates (main citation, removal, order) read the features from here.
+setCitationFeaturesLookup(id => (researchStatusNow(id) ?? lastBridgeStatus(id))?.features ?? null);
+
+// Deleting a source of a followed tree (spec 117 §1) reads the bridge from here: its features (now, else as last said),
+// whether it answers now with its address known, and whether the research can be written here (not sealed elsewhere).
+setSourceRetractLookup(id => {
+    const status = researchStatusNow(id) ?? lastBridgeStatus(id);
+    return {
+        features: status?.features ?? null,
+        bridgeUp: !!runtime.get(id)?.up && !!parseLiveBridge(storedResearchBridge(id)?.base),
+        readOnly: status?.seal === 'elsewhere',
+    };
+});
+
+/**
+ * A satellite window (spec 097 K1.3): the research's status as the main
+ * window has it (the agent's mirror), so what reads the status here (the
+ * features, the mode) reads the main window's; null forgets it. `up`: the
+ * main window's bridge answers now (false: down here too, its last status
+ * kept as the main window keeps it). Nothing listening to a bridge's status
+ * hears it: this window asks no bridge.
+ */
+export function setMirroredResearchStatus(researchId: string, status: LiveStatus | null, up = true): void {
+    if (!status) {
+        runtime.delete(researchId);
+        lastSaidStatus.delete(researchId.toLowerCase());
+        return;
+    }
+    const prev = runtime.get(researchId);
+    const downSince = up ? 0 : (prev && !prev.up && prev.downSince ? prev.downSince : Date.now());
+    runtime.set(researchId, { up, checkedAt: Date.now(), status, blocked: false, downSince });
+    lastSaidStatus.set(researchId.toLowerCase(), status);
 }
 
 /** A status the bridge gave elsewhere (?live=, ?send=, following): it runs, and this is what it said. */
@@ -366,6 +545,16 @@ export function researchSendMode(link: ResearchLink | undefined): ResearchSendMo
     return link?.sendMode === 'manual' || link?.sendMode === 'off' ? link.sendMode : 'auto';
 }
 
+
+/** From this many people the list of changes says its state at once (comparing takes longer than 120 ms). */
+export const CHANGES_SHOWN_AT_ONCE = 5000;
+
+/** The list of changes computed under `el` (a button that stays) or the canvas overlay (a menu's item, §8). */
+function changesUnder(el: HTMLElement | null | undefined, work: () => void): Promise<void | undefined> {
+    const stays = el && !el.closest('[role="menu"], [role="menuitem"], .actions-menu, .bottom-sheet') ? el : null;
+    const n = Object.keys(DataManager.getData().persons).length;
+    return computeUnder(stays, work, { label: strings.busy.findingChanges, atOnce: n >= CHANGES_SHOWN_AT_ONCE });
+}
 export const researchSyncMethods = uiModule({
     /**
      * A send's answer about the sources sent as entries of a reading
@@ -395,8 +584,17 @@ export const researchSyncMethods = uiModule({
         });
         started = true;
         lastActiveTree = DataManager.getCurrentTreeId();
+        // The page was closed while something was written to the research: its result is not known (§2.7).
+        const left = takeLeftPending();
+        if (left) {
+            this.showToast(strings.busy.unknownAfterLeave, Infinity, {
+                closable: true, kind: 'busy-left',
+                action: { label: strings.busy.findOut, run: () => { void this.researchFindOutAfterLeave(); } },
+            });
+        }
         const changed = (): void => {
             fpCache = null;
+            mediaFpCache = null;
             this.researchNoteTreeSwitch();
             if (recomputeTimer) clearTimeout(recomputeTimer);
             recomputeTimer = setTimeout(() => { recomputeTimer = null; this.refreshResearchSyncUi(); }, RECOMPUTE_DEBOUNCE_MS);
@@ -414,6 +612,7 @@ export const researchSyncMethods = uiModule({
         });
         window.addEventListener('strom:tree-switched', () => {
             fpCache = null;
+            mediaFpCache = null;
             this.researchNoteTreeSwitch();
             this.refreshResearchSyncUi();
             void this.pollResearchBridge();
@@ -441,12 +640,15 @@ export const researchSyncMethods = uiModule({
         this.researchAutoArm();
     },
 
-    /** The active tree's research link, when the new behaviour applies to it (else null). */
+    /**
+     * The active tree's research link, when the new behaviour applies to it (else null).
+     * Only the research's owner has one: a copy is a tree without research (spec 139 K5.1).
+     */
     researchSyncLink(): { treeId: TreeId; link: ResearchLink } | null {
         if (DataManager.isViewMode()) return null;
         const treeId = DataManager.getCurrentTreeId();
         const link = treeId ? TreeManager.getTreeMetadata(treeId)?.research : undefined;
-        return treeId && link ? { treeId, link } : null;
+        return treeId && link && TreeManager.canSendToResearch(treeId) ? { treeId, link } : null;
     },
 
     /**
@@ -457,7 +659,10 @@ export const researchSyncMethods = uiModule({
      * Resolves whether `fn` ran.
      */
     async researchWindowLock(treeId: TreeId, ifAvailable: boolean, fn: () => Promise<void>): Promise<boolean> {
-        const locks = (navigator as Navigator & { locks?: LockManager }).locks;
+        // No navigator at all (a runtime without one, such as Node 20 under the unit tests): no Web Locks.
+        const locks = typeof navigator !== 'undefined' && navigator
+            ? (navigator as Navigator & { locks?: LockManager }).locks
+            : undefined;
         // Held by this window already (the quiet load after its own send): go on.
         if (!locks?.request || heldLocks.has(treeId)) {
             await fn();
@@ -501,6 +706,16 @@ export const researchSyncMethods = uiModule({
         return true;
     },
 
+    /**
+     * `POST /settings/run` written (spec 123 P2): its value put into the last status's `work.confirm` at once (no
+     * commit, so no event may follow), until the next status says it. Only for a status that has `work`.
+     */
+    noteRunConfirm(researchId: string, confirm: 'ask' | 'no'): void {
+        const rt = runtime.get(researchId);
+        if (!rt?.status?.work || rt.status.work.confirm === confirm) return;
+        runtime.set(researchId, { ...rt, status: { ...rt.status, work: { ...rt.status.work, confirm } } });
+    },
+
     /** The research's version as its bridge said it in this page ('' = not asked yet, or not said). */
     researchBridgeVersion(researchId: string): string {
         return runtime.get(researchId)?.status?.version ?? '';
@@ -516,9 +731,31 @@ export const researchSyncMethods = uiModule({
      * its bridge answering in this page with `conflict.decide`, else a link into the research, else not on this device.
      */
     researchConflictDecideMode(): ConflictDecideMode {
+        // View mode (spec 153 §5): the conflict's sides only to read, no choice.
+        if (DataManager.isBrowse()) return 'none';
+        // A device of the home network (spec 094 §4, 4.8): through its gateway when announced, never a link.
+        if (inDeviceMode()) return researchDeviceAllows('conflict') ? 'bridge' : 'none';
+        // The showcase (spec 143 K4.1): never through its bridge (only read); its links drawn greyed.
+        if (inShowcase()) return this.researchLinkAvailable('conflict') ? 'link' : 'none';
         const id = this.activeResearchId();
         const status = id ? this.researchStatusOf(id) : null;
         return conflictDecideMode({ bridge: status ? { features: status.features } : null, linkAvailable: this.researchLinkAvailable('conflict') });
+    },
+
+    /**
+     * How the card of a hypothesis of the active research tree is offered (spec 074, DEV §2):
+     * the research's features as its bridge says them now, else as it said them last in this
+     * page; the `hypothesis` link announced on this computer; a tree that takes no edits only read.
+     */
+    researchHypothesisPickable(h: ResearchHypothesis): HypothesisPick {
+        const id = this.activeResearchId();
+        const status = id ? this.researchStatusOf(id) ?? lastBridgeStatus(id) : null;
+        return hypothesisPickable(h, {
+            readOnly: !id || DataManager.isReadOnly(),
+            features: status?.features ?? null,
+            // A device decides through its gateway when announced (spec 094 §4, 4.8).
+            linkAvailable: inDeviceMode() ? researchDeviceAllows('hypothesis') : this.researchLinkAvailable('hypothesis'),
+        });
     },
 
     /**
@@ -533,7 +770,7 @@ export const researchSyncMethods = uiModule({
         let result: DecideResult = { ok: false, code: 'network', status: 0, reason: '' };
         if (!ctx || !bridge) return result;
         await this.researchWindowLock(ctx.treeId, false, async () => {
-            result = await postBridgeDecide(bridge.base, kind, id, body);
+            result = await postBridgeDecide(bridge.base, kind, id, body, { device: inDeviceMode() });
         });
         // The research's version after the write: known at once (not only at the next ask).
         const answer = result as DecideResult;
@@ -542,6 +779,81 @@ export const researchSyncMethods = uiModule({
             if (rt?.status) runtime.set(ctx.link.id, { ...rt, status: { ...rt.status, head: answer.head } });
             noteResearchBridgeStatus(ctx.link.id, null, answer.head);
         }
+        // Its "Awaiting action" as the research has it now in the overview viewed without following.
+        if (answer.ok) this.researchViewedStatusAfterWrite(ctx.link.id);
+        return answer;
+    },
+
+    /**
+     * The active research tree's bridge shows where its values came from and
+     * puts back a family tree's value (`origin` in /status.features). Off
+     * (no bridge, an older research, a tree that is no research's): the
+     * person card shows only the app's own "from family tree" mark, no
+     * "Originally" row and no Revert.
+     */
+    researchShowsOriginNow(): boolean {
+        const id = this.activeResearchId();
+        return researchShowsOrigin(id ? this.researchStatusOf(id)?.features : null);
+    },
+
+    /**
+     * Put back a family tree's value in the active research tree through its
+     * bridge (POST <token>/facts/revert), as the only window doing a research
+     * step for the tree. The answer typed; never throws; no bridge:
+     * `noBridge`. Changes nothing of the tree (the research's new head is
+     * noted); researchRevertFact loads the value.
+     */
+    async postRevert(req: RevertRequest): Promise<RevertResult> {
+        const ctx = this.researchSyncLink();
+        const bridge = ctx ? parseLiveBridge(storedResearchBridge(ctx.link.id)?.base) : null;
+        let result: RevertResult = { kind: 'noBridge' };
+        if (!ctx || !bridge) return result;
+        const features = this.researchStatusOf(ctx.link.id)?.features;
+        await this.researchWindowLock(ctx.treeId, false, async () => {
+            result = await postBridgeRevert(bridge.base, req, features);
+        });
+        const answer = result as RevertResult;
+        if (answer.kind === 'ok' && answer.head) {
+            const rt = runtime.get(ctx.link.id);
+            if (rt?.status) runtime.set(ctx.link.id, { ...rt, status: { ...rt.status, head: answer.head } });
+            noteResearchBridgeStatus(ctx.link.id, null, answer.head);
+        }
+        if (answer.kind === 'ok') this.researchViewedStatusAfterWrite(ctx.link.id);
+        return answer;
+    },
+
+    /**
+     * One write of the app's own through the active research tree's bridge
+     * (verifying a fact, confirming one from the scan): `send` gets the
+     * bridge's address and the features it said, run as the only window
+     * doing a research step for the tree (a send of another window goes
+     * first). On an answer with a head, the research's new version is noted
+     * at once and (unless `load: false`) taken quietly when it changes no
+     * value here, as after a decided conflict (researchConflictKeptLoad).
+     * The overview viewing the research without following asks its status
+     * at once (not for a `dry` preview, which writes nothing).
+     * Null: no bridge, or `send` threw. Never throws.
+     */
+    async postResearchBridgeWrite<T extends { ok: boolean }>(send: (base: string, features: readonly string[]) => Promise<T>,
+        opts: { load?: boolean; dry?: boolean } = {}): Promise<T | null> {
+        const ctx = this.researchSyncLink();
+        const bridge = ctx ? parseLiveBridge(storedResearchBridge(ctx.link.id)?.base) : null;
+        if (!ctx || !bridge) return null;
+        const features = (this.researchStatusOf(ctx.link.id) ?? lastBridgeStatus(ctx.link.id))?.features ?? [];
+        let result: T | null = null;
+        await this.researchWindowLock(ctx.treeId, false, async () => {
+            try { result = await send(bridge.base, features); } catch { result = null; }
+        });
+        const answer = result as T | null;
+        const head = answer?.ok ? (answer as { head?: unknown }).head : undefined;
+        if (typeof head === 'string' && head) {
+            const rt = runtime.get(ctx.link.id);
+            if (rt?.status) runtime.set(ctx.link.id, { ...rt, status: { ...rt.status, head } });
+            noteResearchBridgeStatus(ctx.link.id, null, head);
+            if (opts.load !== false) void this.researchConflictKeptLoad(head).catch(() => undefined);
+        }
+        // A real write (not a preview): the overview viewed without following asks the research at once.
+        if (answer?.ok && !opts.dry) this.researchViewedStatusAfterWrite(ctx.link.id);
         return answer;
     },
 
@@ -685,9 +997,23 @@ export const researchSyncMethods = uiModule({
         return !!runtime.get(id)?.status || !!storedResearchBridge(id)?.base || ctx.link.mode === 'archive' || !anyResearchBridgeKnown();
     },
 
-    /** Nothing that leads to an agent: an archive, a research waiting for its agent, or one whose mode is not known here. */
+    /**
+     * Nothing that leads to an agent: an archive, a research waiting for its agent, one whose mode is not known
+     * here, or the showcase `strom demo` made (spec 143 K2).
+     */
     activeResearchNoAgent(): boolean {
-        return this.activeResearchAgentless() || !this.activeResearchModeKnown();
+        return this.activeResearchAgentless() || !this.activeResearchModeKnown() || this.activeResearchDemo();
+    },
+
+    /**
+     * The active research tree's research is the showcase `strom demo` made (`tree.demo` of its status, now or
+     * as last kept): read like any research, written through its bridge, nothing of the agent's offered.
+     */
+    activeResearchDemo(): boolean {
+        const ctx = this.researchSyncLink();
+        if (!ctx) return false;
+        const now = runtime.get(ctx.link.id)?.status;
+        return now ? now.treeDemo === true : storedResearchDemo(ctx.link.id);
     },
 
     /**
@@ -738,8 +1064,10 @@ export const researchSyncMethods = uiModule({
 
     /** The tree's changes go by themselves (a research that tells what it has, not Safari). */
     researchAutoOn(link: ResearchLink | undefined): boolean {
-        // (Out of "only load" with changes waiting: the first send goes by hand, through "What will be sent".)
-        return !!link && researchSendMode(link) === 'auto' && !link.previewDue && this.researchSyncCapable(link.id) && !safariBrowser();
+        // (Out of "only load" with changes waiting: the first send goes by hand, through "What will be sent";
+        // a merge not sent yet waits for a send by hand too, spec 134 K9.2.)
+        // A copy never sends (spec 139 K5.1; postResearchSend asks the owner too).
+        return !!link && !link.copy && researchSendMode(link) === 'auto' && !link.previewDue && !link.mergeHold && this.researchSyncCapable(link.id) && !safariBrowser();
     },
 
     /** The bridge answered within FRESH_MS. */
@@ -810,7 +1138,7 @@ export const researchSyncMethods = uiModule({
         const title = held.kind === 'seal' ? h.titleSeal : held.kind === 'cloud' ? h.titleCloud : h.titleDisk;
         const pill = held.kind === 'seal' ? h.pillSeal : held.kind === 'cloud' ? h.pillCloud : h.pillDisk;
         const own = held.kind === 'seal' ? h.aheadSeal : held.kind === 'cloud' ? h.aheadCloud(held.n ?? 0) : '';
-        // The research's sentence (in its language) says what to do there; the app adds that nothing is lost.
+        // The research's sentence (in its language) says what to do there; the app adds that the edits wait in this browser.
         const said = held.said || own;
         const sub = joinSaid(said, ahead ? h.keptAhead : h.kept);
         return { title, pill, sub, toast: held.said ? sub : joinSaid(title, sub) };
@@ -837,7 +1165,7 @@ export const researchSyncMethods = uiModule({
         const ctx = this.researchSyncLink();
         if (!ctx) return { kind: 'none', core: 'none' };
         const { treeId, link } = ctx;
-        const shown = onComputer() && researchLinksEnabled() && !DataManager.isTreeLocked();
+        const shown = researchReachable() && researchLinksEnabled() && !DataManager.isTreeLocked();
         const capable = this.researchSyncCapable(link.id);
         if (!shown || !capable) return { kind: 'none', core: 'none' };
         const rt = runtime.get(link.id);
@@ -883,43 +1211,78 @@ export const researchSyncMethods = uiModule({
     // ==================== ASKING THE BRIDGE ====================
 
     /**
-     * Ask a research's bridge for its status (short timeout); takes in what it says. Null: it does not answer.
+     * Ask a research's bridge for its status; takes in what it says. Null: it does not answer.
+     * `timeout`: how long this caller waits — the ask itself may take BRIDGE_ANSWER_MS (a big
+     * research needs seconds), one at a time per bridge; a caller whose time is up goes on with
+     * what was last known (the answer is taken in when it comes). Only HUNG_AFTER_TIMEOUTS asks
+     * in a row without an answer make it "not responding".
      * `base`: at that address (the followed bridge) instead of the one kept.
      */
     async askResearchBridge(researchId: string, timeout: number, base?: string): Promise<LiveStatus | null> {
         const bridge = parseLiveBridge(base ?? storedResearchBridge(researchId)?.base);
         if (!bridge) return null;
-        let status: LiveStatus | null = null;
-        let blocked = false;
-        let busyFor = 0;
-        let why: BridgeRuntime['why'] = '';
-        try {
-            const res = await fetchWithTimeout(`${bridge.status}?poll=1`, timeout);
-            if (res.ok) status = sanitizeLiveStatus(await res.json());
-            // Busy (starting up, a long write): ask again after the time it names.
-            else if (res.status === 503) busyFor = retryAfterMs(res.headers.get('Retry-After'));
-            // Something answers there, but not to this address (an old token, another tree's bridge).
-            else if (res.status === 401 || res.status === 403 || res.status === 404) why = 'refused';
-        } catch (err) {
-            blocked = err instanceof TypeError;
-            // No answer in time: the bridge is there but stuck (B5 of the rc.22 round).
-            if ((err as { name?: string })?.name === 'AbortError' || (err as { name?: string })?.name === 'TimeoutError') why = 'hung';
-            // Refused by the browser itself: never said as "not running" (F4 of the Windows round).
-            else if (blocked && await localNetworkDenied()) why = 'denied';
-        }
-        // An address of another research (the port went to another tree's bridge): not ours.
-        if (status && status.treeId !== researchId) { status = null; why = 'refused'; }
-        const prev = runtime.get(researchId);
-        const downSince = status ? 0 : (prev?.up || !prev?.downSince ? Date.now() : prev.downSince);
-        runtime.set(researchId, { up: !!status, checkedAt: Date.now(), status, blocked: !status && blocked, downSince,
-            busyUntil: busyFor ? Date.now() + busyFor : 0, why: status ? '' : why });
-        if (status) {
-            noteResearchLinks(status.links, status.linkScheme);
-            noteResearchWaiting(researchId, status.waiting, status);
-            noteResearchBridgeStatus(researchId, status.accepts, status.head, researchTreeOfStatus(status));
-            tellBridgeStatus(researchId, status);
-        }
-        return status;
+        const url = `${bridge.status}?poll=1`;
+        const ask = askOnce(`${researchId} ${url}`, async (): Promise<LiveStatus | null> => {
+            let status: LiveStatus | null = null;
+            let blocked = false;
+            let busyFor = 0;
+            let why: BridgeRuntime['why'] = '';
+            let timedOut = false;
+            let deviceActions: unknown;
+            let deviceOthers: unknown;
+            try {
+                // A bridge that answers the light status: its heavy parts read only when they changed.
+                const res = await fetchWithTimeout(statusAskUrl(url), BRIDGE_ANSWER_MS);
+                if (res.ok) {
+                    const json: unknown = await res.json();
+                    const device = (json as { device?: { actions?: unknown; others?: unknown } } | null)?.device;
+                    deviceActions = device?.actions;
+                    deviceOthers = device?.others;
+                    status = sanitizeLiveStatus(await completeStatus(url, json, readStatusPart));
+                }
+                // Busy (starting up, a long write): ask again after the time it names.
+                else if (res.status === 503) busyFor = retryAfterMs(res.headers.get('Retry-After'));
+                // Something answers there, but not to this address (an old token, another tree's bridge).
+                else if (res.status === 401 || res.status === 403 || res.status === 404) why = 'refused';
+            } catch (err) {
+                blocked = err instanceof TypeError;
+                // No answer in time: slow, or stuck once it happens a few times in a row (B5 of the rc.22 round).
+                if ((err as { name?: string })?.name === 'AbortError' || (err as { name?: string })?.name === 'TimeoutError') timedOut = true;
+                // Refused by the browser itself: never said as "not running" (F4 of the Windows round).
+                else if (blocked && await localNetworkDenied()) why = 'denied';
+            }
+            const tally = tallyBridgeAsk(strikes.get(researchId) ?? 0, timedOut ? 'timeout' : 'answer');
+            strikes.set(researchId, tally.strikes);
+            const prev = runtime.get(researchId);
+            // Slow, not stuck: what it said last stands (nothing is called off, no "strom live stop").
+            if (tally.keepLast) return prev?.up ? prev.status : null;
+            if (tally.hung) why = 'hung';
+            // An address of another research (the port went to another tree's bridge): not ours.
+            if (status && status.treeId !== researchId) { status = null; why = 'refused'; }
+            const downSince = status ? 0 : (prev?.up || !prev?.downSince ? Date.now() : prev.downSince);
+            runtime.set(researchId, { up: !!status, checkedAt: Date.now(), status, blocked: !status && blocked, downSince,
+                busyUntil: busyFor ? Date.now() + busyFor : 0, why: status ? '' : why });
+            // Down: the research builds its search index again when it comes back, its first query waits longer (spec 165 §7).
+            if (!status) forgetFindAnswered(bridge.base);
+            // A showcase (spec 143 K4): its snapshot, read as any status; nothing of it kept as this computer's
+            // research's links or what waits there.
+            if (status && showcaseResearchKnown(researchId)) tellBridgeStatus(researchId, status);
+            else if (status) {
+                // A device (spec 094): the actions the gateway announced for it; it hands over no links.
+                if (researchDevice()) noteResearchDeviceActions(deviceActions, deviceOthers, status.features);
+                else noteResearchLinks(status.links, status.linkScheme);
+                noteResearchWaiting(researchId, status.waiting, status);
+                noteResearchBridgeStatus(researchId, status.accepts, status.head, researchTreeOfStatus(status));
+                tellBridgeStatus(researchId, status);
+            }
+            return status;
+        });
+        const waited = await waitAtMost(ask, timeout);
+        if (waited.done) return waited.value;
+        // Still on its way: this caller goes on with what was last known; the answer is shown when it comes.
+        void ask.then(() => this.refreshResearchSyncUi());
+        const rt = runtime.get(researchId);
+        return rt?.up ? rt.status : null;
     },
 
     /**
@@ -931,7 +1294,7 @@ export const researchSyncMethods = uiModule({
     async pollResearchBridge(opts: { timeout?: number; reschedule?: boolean } = {}): Promise<boolean> {
         if (opts.reschedule !== false) this.scheduleResearchPoll();
         const ctx = this.researchSyncLink();
-        if (!ctx || !onComputer() || !researchLinksEnabled()) return false;
+        if (!ctx || !researchReachable() || !researchLinksEnabled()) return false;
         const researchId = ctx.link.id;
         // A research that said what it takes (at a ?live= / ?send=) is asked
         // on its own. One that did not (an older version) is asked once per
@@ -947,10 +1310,17 @@ export const researchSyncMethods = uiModule({
         if (polling && opts.timeout === undefined) return this.researchBridgeFresh(researchId);
         polling = true;
         let status: LiveStatus | null;
+        const healthBefore = runtime.get(researchId)?.status?.health;
         try {
             status = await this.askResearchBridge(researchId, opts.timeout ?? POLL_TIMEOUT_MS);
         } finally {
             polling = false;
+        }
+        // The tree check of an editable tree talks to this bridge (tree-health-ui healthBridgeOf, N2): its
+        // `health` moved, the open report reads its run again (a followed tree's live status says it itself).
+        const live = liveSession();
+        if (status && !(live && !live.ended && live.researchId === researchId) && status.health?.rev !== healthBefore?.rev) {
+            this.treeHealthStatusChanged(healthBefore, status.health);
         }
         // Followed live and now an archive or waiting for its agent: following ends (the stream may never say so).
         if (status) this.liveEndIfAgentless(researchId, status);
@@ -969,6 +1339,8 @@ export const researchSyncMethods = uiModule({
             // was decided there): read again, never counted from the old one (B1 of beta.56).
             const held = this.researchHeld(ctx.treeId);
             if (held && status.head && status.head !== held.head) await this.researchReadHeld(ctx.treeId);
+            // A hypothesis asked from this page: its new version read, the decision loaded (spec 074 DEV §4).
+            if (status.head) await this.researchHypothesesHeadSeen(ctx.treeId, status.head);
         }
         this.refreshResearchSyncUi();
         // Updated since: it takes sends now — what waits starts its quiet time.
@@ -976,6 +1348,8 @@ export const researchSyncMethods = uiModule({
         if (status && opts.reschedule !== false) void this.researchAutoCheck();
         // Originals waiting for it go while it answers.
         if (status) void this.researchOriginalsKick();
+        // A device: photos handed over whose batch a reload or the computer away cut go again by themselves.
+        if (status) void this.batchResumeDevicePhotos();
         // A tree just imported or linked: its places not on the map, offered once (spec 034 U5 point 7).
         if (status) void this.maybeOfferPlaces();
         return !!status;
@@ -1008,6 +1382,7 @@ export const researchSyncMethods = uiModule({
      */
     researchBridgeMoved(researchId: string): void {
         runtime.delete(researchId);
+        strikes.delete(researchId);
         olderAsked.delete(researchId);
         for (const tree of TreeManager.getTrees()) {
             const link = tree.research;
@@ -1106,6 +1481,9 @@ export const researchSyncMethods = uiModule({
 
     /** A send waiting in the research (its inbox, or still being written): written, discarded, or still there. */
     async settleResearchSend(treeId: TreeId, status: LiveStatus): Promise<void> {
+        // The sources deleted here that a written send of this tree retracted (spec 117 §4; under review: once confirmed there).
+        const retracted = (status.sends ?? []).filter(r => r.state === 'written' && r.tree === treeId).flatMap(r => r.retracted ?? []);
+        if (retracted.length) forgetDeletedSources(treeId, retracted);
         const link = TreeManager.getTreeMetadata(treeId)?.research;
         const sent = link?.sent;
         if (!link || !sent || sent.state !== 'pending') return;
@@ -1149,10 +1527,22 @@ export const researchSyncMethods = uiModule({
             }
             return;
         }
+        // What it did not write, as its record says (`sync.notWritten.codes`, V5): kept as a send's answer keeps
+        // it — the block of the send and "What was written" show it (R15) —, without a toast.
+        const rec = status.features?.includes(SYNC_NW_CODES_FEATURE) && !fate.inherited
+            ? status.sends?.find(r => r.intake === sent.intake && (r.state === 'written' || r.state === 'nothing')) : undefined;
+        const recNw = rec ? sendRecordNotWritten(rec, !!status.features?.includes(SYNC_REMOVED_FEATURE)) : null;
+        if (recNw) {
+            patchResearchAutoState(treeId, { notWritten: { at: closed.closedAt!, fingerprint: sent.fingerprint,
+                written: fate.nothing ? 0 : Math.max(0, rec!.changes ?? closed.changes ?? 0), items: recNw.items, unexplained: recNw.unexplained, codes: true } });
+        }
         if (!fate.nothing) {
             patchResearchAutoState(treeId, { lastWritten: { at: closed.closedAt!, changes: closed.changes, conflicts: 0,
                 ...(closed.intake ? { intake: closed.intake } : {}), fingerprint: closed.fingerprint } });
-            this.researchNoteWritten(treeId, sent.fingerprint, closed.closedAt!);
+            // What it wrote of the tree's own files, as its record says (spec 108 K2.6, a research with `media.app`).
+            const mediaRec = fate.inherited ? undefined : status.sends?.find(r => r.intake === sent.intake && r.state === 'written');
+            this.researchNoteWritten(treeId, sent.fingerprint, closed.closedAt!, undefined,
+                { items: mediaRec?.media ?? [], count: mediaRec?.mediaCount ?? 0 }, mediaRec?.retracted ?? []);
         } else if (!fate.inherited) {
             this.researchNoteTookNothing(treeId, sent.fingerprint);
         }
@@ -1224,9 +1614,14 @@ export const researchSyncMethods = uiModule({
         patchResearchAutoState(treeId, { lastWritten: undefined });
         fpCache = null;
         const s = strings.sync;
+        // Not this tree's own: never offered again, its version loads instead (1115).
+        const after = TreeManager.getTreeMetadata(treeId)?.research;
+        const foreign = !!after && this.researchUndoneForeign(treeId, after);
         this.showToast(s.undoneToast(when(lw.at)), Infinity, {
             closable: true,
-            action: { label: s.sendAgain, run: () => { void this.researchSendTree(treeId, { undoAgain: true }); } },
+            action: foreign
+                ? this.researchAcceptUndoAction()
+                : { label: s.sendAgain, run: () => { void this.researchSendTree(treeId, { undoAgain: true }); } },
         });
     },
 
@@ -1308,8 +1703,12 @@ export const researchSyncMethods = uiModule({
         // "Restore the state before loading" stands until the next edit of the tree (O2, V-H): never offered
         // again, not even when an undo brings the tree back to what was loaded.
         if (researchAutoState(treeId).loadBackup) patchResearchAutoState(treeId, { loadBackup: undefined });
+        // Following the research: the one edit open is a list of people (N2), which the research never gets —
+        // nothing waits to be sent and nothing goes.
+        if (DataManager.getCurrentTreeId() === treeId && DataManager.isLiveFollowing()) return;
         const link = TreeManager.getTreeMetadata(treeId)?.research;
-        if (!link || !this.researchSyncCapable(link.id)) return;
+        // A copy: nothing waits for a research it does not own (spec 139 K5.1).
+        if (!link || !TreeManager.canSendToResearch(treeId) || !this.researchSyncCapable(link.id)) return;
         fpCache = null;
         const st = researchAutoState(treeId);
         patchResearchAutoState(treeId, {
@@ -1323,9 +1722,9 @@ export const researchSyncMethods = uiModule({
     },
 
     /** A send on its way (any tree): resolves once it is answered, or after `maxMs` (true: none on its way any more). */
-    async researchSendSettled(maxMs: number): Promise<boolean> {
+    async researchSendSettled(maxMs: number, signal?: AbortSignal): Promise<boolean> {
         const until = Date.now() + maxMs;
-        while (sendingTree && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 100));
+        while (sendingTree && Date.now() < until && !signal?.aborted) await new Promise(resolve => setTimeout(resolve, 100));
         return !sendingTree;
     },
 
@@ -1333,22 +1732,40 @@ export const researchSyncMethods = uiModule({
      * Before the open tree is left (spec 011): what it has that the research
      * lacks goes now, if it goes by itself, and the switch waits for the
      * answer (at most `maxMs`). A bridge known not to answer is not waited
-     * for: those changes wait for it, kept in the tree.
+     * for: those changes wait for it, kept in the tree. `onWait` is told when
+     * it really waits (a send on its way, or one started now); `signal` stops
+     * the waiting (the send goes on). The outcome: 'none' nothing waited for,
+     * 'sent' answered (or failed: the changes stay in the tree), 'timeout'
+     * not answered within `maxMs`, 'cancelled' the waiting stopped.
      */
-    async researchSendOpenTreeNow(maxMs: number): Promise<void> {
+    async researchSendOpenTreeNow(maxMs: number, opts: { signal?: AbortSignal; onWait?: () => void } = {}): Promise<SendBeforeLeave> {
         const treeId = DataManager.getCurrentTreeId();
         const link = treeId ? TreeManager.getTreeMetadata(treeId)?.research : undefined;
-        if (!treeId || !link || !this.researchAutoOn(link) || link.refused || this.researchBridgeKnownDown(link.id)) return;
+        if (!treeId || !link || !this.researchAutoOn(link) || link.refused || this.researchBridgeKnownDown(link.id)) return 'none';
+        const { signal } = opts;
         const until = Date.now() + maxMs;
-        await this.researchSendSettled(maxMs);
-        if (DataManager.getCurrentTreeId() !== treeId) return;
+        let waited = false;
+        if (sendingTree) {
+            waited = true;
+            opts.onWait?.();
+            const settled = await this.researchSendSettled(maxMs, signal);
+            if (signal?.aborted) return 'cancelled';
+            if (!settled) return 'timeout';
+        }
+        if (DataManager.getCurrentTreeId() !== treeId) return waited ? 'sent' : 'none';
         const fps = this.researchSyncFingerprints(treeId, link);
-        if (fps.matchesBase || fps.current === link.sent?.fingerprint) return;
+        if (fps.matchesBase || fps.current === link.sent?.fingerprint) return waited ? 'sent' : 'none';
         if (autoTimerTree === treeId) this.clearResearchAutoTimer();
-        await Promise.race([
-            this.researchAutoSend(treeId, 'switch'),
-            new Promise(resolve => setTimeout(resolve, Math.max(0, until - Date.now()))),
-        ]);
+        if (!waited) opts.onWait?.();
+        const left = Math.max(0, until - Date.now());
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const stop = new Promise<'timeout' | 'cancelled'>(resolve => {
+            timer = setTimeout(() => resolve('timeout'), left);
+            signal?.addEventListener('abort', () => resolve('cancelled'), { once: true });
+        });
+        const first = await Promise.race([this.researchAutoSend(treeId, 'switch').then(() => 'sent' as const, () => 'sent' as const), stop]);
+        if (timer) clearTimeout(timer);
+        return first;
     },
 
     /** The open tree changed: the one left goes now (its quiet time would never end), the new one is watched. */
@@ -1423,7 +1840,8 @@ export const researchSyncMethods = uiModule({
     /** Leaving the page (hidden): the open tree's changes go now, the request outliving the page when small. */
     async researchAutoLeave(): Promise<void> {
         const ctx = this.researchSyncLink();
-        if (!ctx || !this.researchAutoOn(ctx.link)) return;
+        // A switch reading another tree: the changes wait (sent with the switch's own send or the next time).
+        if (!ctx || !this.researchAutoOn(ctx.link) || DataManager.isSwitchingTree()) return;
         this.clearResearchAutoTimer();
         await this.researchAutoSend(ctx.treeId, 'leave');
     },
@@ -1435,9 +1853,11 @@ export const researchSyncMethods = uiModule({
      * way, and the bridge answers. The bridge not there: nothing is opened,
      * the changes wait ("not running") and go when it answers again.
      */
-    async researchAutoSend(treeId: TreeId, why: 'quiet' | 'switch' | 'leave' | 'bridge' | 'newer'): Promise<void> {
+    async researchAutoSend(treeId: TreeId, why: 'quiet' | 'switch' | 'leave' | 'bridge' | 'newer' | 'media'): Promise<void> {
         const link = TreeManager.getTreeMetadata(treeId)?.research;
-        if (!link || !this.researchAutoOn(link) || link.refused) return;
+        if (!link || !TreeManager.canSendToResearch(treeId) || !this.researchAutoOn(link) || link.refused) return;
+        // A tree in view mode sends nothing (spec 153 K1.3), its changes wait until it is edited again.
+        if (TreeManager.isViewModeTree(treeId)) return;
         // A send taken back and a research that would write it again from a copy: the user decides first
         // (Send again, or the research's version), never a copy by itself (finding 43).
         if (this.researchHoldsForUndo(link)) return;
@@ -1446,13 +1866,22 @@ export const researchSyncMethods = uiModule({
             if (sendingTree !== treeId && DataManager.getCurrentTreeId() === treeId) this.scheduleResearchAutoSend(treeId);
             return;
         }
+        // While a switch reads this tree to open it, it does not go: its changes wait for the next answer
+        // of the bridge once it is open. Any other tree goes as ever — the open one with its own data
+        // (getDataFor), another read from storage — so the tree left, sent as the switch starts, is not
+        // held back by a switch that follows at once.
+        if (DataManager.isSwitchingTo(treeId)) {
+            autoDue.add(treeId);
+            return;
+        }
         const active = DataManager.getCurrentTreeId() === treeId;
         if (active && (DataManager.isTreeLocked() || DataManager.isReadOnly())) return;
-        const data = active ? DataManager.getData() : await readTree(treeId);
+        const data = active ? DataManager.getDataFor(treeId) : await readTree(treeId);
         if (!data) return;
         const fps = active ? this.researchSyncFingerprints(treeId, link) : fingerprintsOf(data, link);
-        // Nothing the research lacks: its version, the state sent, or the state it discarded (sent again only after an edit).
-        if (fps.matchesBase || fps.current === link.sent?.fingerprint) {
+        // Nothing the research lacks: its version, the state sent, or the state it discarded (sent again only after an edit) —
+        // unless the tree's files have not reached its archive yet (spec 108 K2.7).
+        if ((fps.matchesBase || fps.current === link.sent?.fingerprint) && !this.researchMediaFirstDue(treeId, link, data)) {
             autoDue.delete(treeId);
             return;
         }
@@ -1478,10 +1907,23 @@ export const researchSyncMethods = uiModule({
         await this.postResearchSend(treeId, { auto: true, keepalive: why === 'leave' });
     },
 
+    /**
+     * Following stopped by the user: "How should changes go to the research?" comes now, not at the next
+     * answer of the bridge (063 U3 A7) — under the same conditions (its research running and taking sends,
+     * asked once). The bridge not heard from yet: it is asked now, and its answer asks.
+     */
+    researchAskSendModeAfterFollow(): void {
+        const ctx = this.researchSyncLink();
+        if (!ctx) return;
+        if (runtime.get(ctx.link.id)?.up && this.researchSyncCapable(ctx.link.id)) this.maybeAskResearchSendMode(ctx.treeId);
+        else void this.pollResearchBridge();
+    },
+
     /** After an answer from the bridge: what waited for it goes now (the research's version loads only when asked). */
     async researchAutoCheck(): Promise<void> {
         const ctx = this.researchSyncLink();
-        if (!ctx) return;
+        // A switch reading another tree: the next answer after it decides.
+        if (!ctx || DataManager.isSwitchingTree()) return;
         const { treeId, link } = ctx;
         // Once per tree: how should changes go (asked while its research runs).
         if (runtime.get(link.id)?.up && this.researchSyncCapable(link.id)) this.maybeAskResearchSendMode(treeId);
@@ -1494,7 +1936,33 @@ export const researchSyncMethods = uiModule({
                 || (this.researchHeld(treeId)?.takeovers.length ?? 0) > 0;
             if (kind === 'unsentAndNewer' && !conflictsLeft) { await this.researchAutoSend(treeId, 'newer'); return; }
             if (autoDue.has(treeId)) { await this.researchAutoSend(treeId, kind === 'unsentAndNewer' ? 'newer' : 'bridge'); return; }
+            // A research that now keeps the app's files, and the tree's have not reached it (spec 108 K2.7): one write goes
+            // by itself, even with nothing else to send — once on this page; a failure waits as any send (autoDue).
+            if (!mediaFirstTried.has(treeId) && this.researchMediaFirstDue(treeId, link, DataManager.getDataFor(treeId))) {
+                mediaFirstTried.add(treeId);
+                await this.researchAutoSend(treeId, 'media');
+            }
         }
+    },
+
+    /**
+     * A write of this tree says it carries every file of the tree (`POST /sync?media=app`, spec 108 P4): a research
+     * that keeps the app's files, and the tree holds the research's files too (images taken: the setting, its last load;
+     * its last version came with the tree's files, not the file with its images in it after they could not all be had).
+     */
+    researchSendDeclaresMediaFor(treeId: TreeId, link: ResearchLink): boolean {
+        const missed = researchAutoState(treeId).mediaMissed;
+        return researchSendDeclaresMedia(this.researchStatusOf(link.id), {
+            importImages: SettingsManager.isImportImages(),
+            loadedWithoutImages: link.treeEtag?.images === false || (!!missed && missed.toLowerCase() === link.id.toLowerCase()),
+        });
+    },
+
+    /** The tree's files have not reached its research's archive yet (spec 108 K2.7, researchMediaFirstSendDue). */
+    researchMediaFirstDue(treeId: TreeId, link: ResearchLink, data: StromData | null | undefined): boolean {
+        if (!data) return false;
+        return researchMediaFirstSendDue({ declares: this.researchSendDeclaresMediaFor(treeId, link), hasMedia: treeHasAppMedia(data),
+            researchId: link.id, sentTo: researchAutoState(treeId).appMediaSent });
     },
 
     // ==================== SENDING ====================
@@ -1512,12 +1980,48 @@ export const researchSyncMethods = uiModule({
      * it runs (no dialog), else the old way through the terminal. `thenLoad`:
      * load the research's new version once the send is written there.
      */
-    async researchSendNow(opts: { thenLoad?: boolean; treeId?: TreeId; undoAgain?: boolean; previewed?: boolean } = {}): Promise<void> {
+    async researchSendNow(opts: { thenLoad?: boolean; treeId?: TreeId; undoAgain?: boolean; previewed?: boolean } = {}, el?: HTMLElement | null): Promise<void> {
+        const ctx = this.researchSyncLink();
+        if (!ctx || sendingTree || handSend) return;
+        if (opts.treeId && ctx.treeId !== opts.treeId) return;
+        const treeId = ctx.treeId;
+        const before = ctx.link.sent?.at ?? null;
+        const b = strings.busy;
+        // The click's element is taken before anything waits (a menu closes, focus moves).
+        const target = sendBusyTarget(el ?? activatedElement());
+        await runBusy(target, async (ctl) => {
+            let settle = (): void => undefined;
+            const settled = new Promise<void>(resolve => { settle = resolve; });
+            const st: NonNullable<typeof handSend> = { ctl, treeId, failed: null, settle };
+            handSend = st;
+            const run = this.researchSendNowRun(opts);
+            try {
+                // A question after the answer (a refusal, people removed) is the send's end: the
+                // state goes, and that question's own Try again may send again.
+                await Promise.race([run, settled]);
+            } finally {
+                if (handSend === st) handSend = null;
+                run.catch(err => console.warn('Sending to the research failed', err));
+            }
+            if (st.failed) {
+                ctl.end(st.failed);
+                return;
+            }
+            const sent = TreeManager.getTreeMetadata(treeId)?.research?.sent;
+            const written = !!sent && sent.state === 'written' && sent.at !== before;
+            // The result's own toast tells the rest: the progress toast just goes.
+            ctl.end(written ? { ok: true, done: b.done.written, summary: null } : { ok: true, summary: null });
+        }, { label: b.sending, kind: 'tree', timeoutMs: SEND_TIMEOUT_MS + 15_000, long: { title: b.sendTitle }, endToast: true, stepsInToast: true, toastWhenGone: true });
+    },
+
+    async researchSendNowRun(opts: { thenLoad?: boolean; treeId?: TreeId; undoAgain?: boolean; previewed?: boolean } = {}): Promise<void> {
         const ctx = this.researchSyncLink();
         if (!ctx || sendingTree) return;
         // Asked for one tree: never send another (the open tree changed meanwhile).
         if (opts.treeId && ctx.treeId !== opts.treeId) return;
         const { treeId, link } = ctx;
+        // View mode (spec 153 K1.3): nothing goes to the research, not even changes made before it was on.
+        if (DataManager.isBrowse() || TreeManager.isViewModeTree(treeId)) return;
         if (!this.researchSyncCapable(link.id)) {
             // An older research: the old way, it starts it in the terminal (?send= comes back).
             await this.sendTreeToResearch(treeId);
@@ -1574,7 +2078,7 @@ export const researchSyncMethods = uiModule({
         if (!after || after.refused) return;
         const fps = this.researchSyncFingerprints(treeId, after);
         if (fps.matchesBase || fps.current === after.sent?.fingerprint) return;
-        await this.researchSendNow({ treeId });
+        await this.researchSendNowRun({ treeId });
     },
 
     /**
@@ -1587,6 +2091,17 @@ export const researchSyncMethods = uiModule({
         const meta = TreeManager.getTreeMetadata(treeId);
         const link = meta?.research;
         if (!link || sendingTree) return;
+        // The showcase (spec 143 K4.1): its research is only read; asked by hand, only why is said.
+        if (meta?.sample) {
+            if (!opts.auto) showcaseWhy(null, 'send');
+            return;
+        }
+        // Only the research's owner writes to it: never a copy, a second tree of the same research, nor the
+        // sample tree (a tie it got before 3.29 included; spec 139 K5.1).
+        if (!TreeManager.canSendToResearch(treeId)) {
+            console.warn(meta?.demo ? 'Not sending the sample tree to a research' : 'Not sending a tree that does not own its research', treeId);
+            return;
+        }
         const s = strings.sync;
         // "Only load from the research": nothing goes, ever — said when the user asked to send.
         if (researchSendMode(link) === 'off') {
@@ -1596,8 +2111,9 @@ export const researchSyncMethods = uiModule({
         // Another window stored this tree since: what this one holds would
         // take back what that one has. Never send it; a reload brings it up to date.
         // Leaving the page: only what is known at once (another window's save is told to this one as it
-        // happens) — reading the stored base takes longer than the page has (audit 017 a-D1).
-        if (isTreeStale(treeId) || (!opts.keepalive && !await TreeManager.researchBaseMatches(treeId))) {
+        // happens, and the base this window last stored or read) — reading the stored base takes longer
+        // than the page has (audit 017 a-D1).
+        if (isTreeStale(treeId) || (opts.keepalive ? !TreeManager.researchBaseKnownMatches(treeId) : !await TreeManager.researchBaseMatches(treeId))) {
             console.warn('Not sending a stale copy of the tree to the research', treeId);
             if (!opts.auto) this.showToast(s.staleTab, 8000, { action: { label: strings.storageSafety.reload, run: () => window.location.reload() } });
             return;
@@ -1619,17 +2135,24 @@ export const researchSyncMethods = uiModule({
     },
 
     /** The send itself (postResearchSend, under the windows' lock). */
-    async postResearchSendNow(treeId: TreeId, opts: { auto: boolean; thenLoad?: boolean; keepalive?: boolean; again?: boolean; undoAgain?: boolean; noIdsRetried?: boolean }): Promise<void> {
+    async postResearchSendNow(treeId: TreeId, opts: { auto: boolean; thenLoad?: boolean; keepalive?: boolean; again?: boolean; undoAgain?: boolean; noIdsRetried?: boolean; mediaRefRetried?: boolean }): Promise<void> {
         const meta = TreeManager.getTreeMetadata(treeId);
         const link = meta?.research;
-        if (!link || sendingTree) return;
+        if (!link || sendingTree || !TreeManager.canSendToResearch(treeId) || TreeManager.getTreeMetadata(treeId)?.sample) return;
         const s = strings.sync;
+        // Never while a switch reads this tree to open it: what goes is the tree's own data, with its own
+        // id and link. Sent by itself, it waits for the next answer of the bridge once it is open.
+        if (DataManager.isSwitchingTo(treeId)) {
+            if (opts.auto) autoDue.add(treeId);
+            return;
+        }
         const active = DataManager.getCurrentTreeId() === treeId;
-        const data = active ? DataManager.getData() : await readTree(treeId);
+        const data = active ? DataManager.getDataFor(treeId) : await readTree(treeId);
         const bridge = parseLiveBridge(storedResearchBridge(link.id)?.base);
         if (!data || !bridge) return;
         const fps = active ? this.researchSyncFingerprints(treeId, link) : fingerprintsOf(data, link);
-        if (fps.matchesBase) {
+        // The tree's files not in the research's archive yet (spec 108 K2.7): the tree goes even as its version.
+        if (fps.matchesBase && !this.researchMediaFirstDue(treeId, link, data)) {
             TreeManager.patchResearchLink(treeId, { refused: undefined });
             if (!opts.auto) {
                 // "Send, then load": nothing to send, its version loads (asked as any load) — never "the same tree".
@@ -1660,6 +2183,8 @@ export const researchSyncMethods = uiModule({
         // Its version as it is now: one the poll has not seen yet (a person added there just before)
         // would read as this tree's own after the write, and never be offered to load (R3 of beta.56).
         const polledHead = runtime.get(link.id)?.status?.head ?? '';
+        const hand = !opts.auto && handSend?.treeId === treeId ? handSend : null;
+        hand?.ctl.step(strings.busy.sendCheck);
         const head = (opts.keepalive ? null : await this.askResearchBridge(link.id, PING_TIMEOUT_MS))?.head || polledHead;
         // Another send started while it was asked: one at a time.
         if (sendingTree) return;
@@ -1669,6 +2194,28 @@ export const researchSyncMethods = uiModule({
         // writes it again from what it kept, on the state it was sent from (POST /sync/<R…>/again,
         // 1.12). A copy sent instead reads there as "removed by the research": nothing written (finding 35).
         const again = opts.undoAgain && !opts.auto && link.sent?.state === 'undone' && link.sent.intake ? link.sent : null;
+        // Not this tree's own: its people hardly name anyone of the research's version (another tree's data
+        // under this tie, the sample tree). Never sent — the changes wait here, the send can be asked again.
+        // A send taken back that was so is not written there again either (1115).
+        if (again && this.researchUndoneForeign(treeId, link)) {
+            console.warn('Not writing again a send taken back that was not this tree\'s own', treeId, again.intake);
+            this.refreshResearchSyncUi();
+            // Asked by hand (an older toast): said why nothing went.
+            this.showToast(s.undoneForeignNotSent, 10000, { closable: true });
+            return;
+        }
+        if (!again) {
+            const baseRefs = await this.researchBaseRefs(treeId, !!opts.keepalive);
+            if (sendingTree) return;
+            const check = baseRefs ? foreignSendCheck(baseRefs, data) : null;
+            if (check?.foreign) {
+                console.warn('Not sending a copy that hardly names the research\'s people (another tree\'s data?)', treeId, check);
+                this.refreshResearchSyncUi();
+                // Asked by hand: said why nothing went (by itself only the mark shows the changes waiting).
+                if (!opts.auto) this.showToast(s.foreignNotSent, 10000, { closable: true });
+                return;
+            }
+        }
         // What goes over is then the state that send had, not this one (edits since go after it).
         const sentFp = again ? again.fingerprint : fps.current;
         // The research took in an earlier copy of this tree and its version was not loaded here since: this copy
@@ -1686,35 +2233,75 @@ export const researchSyncMethods = uiModule({
         // The titles as the research takes them (B-1); a send that carries them, once written, leaves them there (B18-1).
         const titles = researchGedcomTitles(this.researchStatusOf(link.id));
         const carriesTitles = again ? !!again.titles : titles === 'line';
-        const exported = again ? null : researchGedcomExport(data, meta?.name ?? '', {
+        // Every file of the tree goes (portraits, couples' photos, attachments; an attachment only its original
+        // by name and hash): said so (`?media=app`), the archive takes off what the tree no longer has (spec 108 P4).
+        // A send taken back, written again, is as it was said then (the research keeps that).
+        const declaresMedia = !again && this.researchSendDeclaresMediaFor(treeId, link);
+        // The sources deleted here in edit mode (spec 117 §4): one back in the tree (Undo) forgotten, the rest said deleted.
+        if (!again) forgetDeletedSourcesBack(treeId, data);
+        const deletedSources = again ? [] : deletedSourcesToSend(TreeManager.getTreeMetadata(treeId)?.research);
+        // The tree as it is now, its pooled images as references: each is read as the GEDCOM is written
+        // (ged-export-images.ts), the tree is never expanded whole.
+        const whole = again ? null : poolRefSnapshot(data);
+        // The pictures the research holds go by reference (spec 133): never in a send written again (nothing is
+        // exported), nor in the one send with every picture's data after a reference it did not find.
+        const mediaFeatures = this.researchStatusOf(link.id)?.features;
+        const mediaRef = !whole || opts.mediaRefRetried ? undefined
+            : await prepareMediaRef({ researchId: link.id, base: bridge.base, features: mediaFeatures, data: whole, keepalive: !!opts.keepalive });
+        // Another send started while it was asked: one at a time.
+        if (sendingTree) return;
+        const exported = !whole ? null : await researchGedcomWithImages(whole, meta?.name ?? '', {
             id: link.id, head: link.head, appTree: treeId, transcripts: this.researchTranscriptsLink(link).transcripts, sent: fps.current,
-            ...(since ? { since } : {}),
-        }, titles, researchSendsReadings(this.researchStatusOf(link.id)));
-        const gedcom = exported?.content ?? '';
+            client: deviceClient(), ...(since ? { since } : {}), ...(deletedSources.length ? { deletedSources } : {}),
+        }, titles, researchSendsReadings(this.researchStatusOf(link.id)), researchSendsSourceFields(this.researchStatusOf(link.id)), researchCitationsOut(this.researchStatusOf(link.id)),
+        researchMediaOut(this.researchStatusOf(link.id)), mediaRef);
+        // The images were read before this send counts as going: another send asked meanwhile is stopped here, not posted beside it.
+        if (sendingTree) return;
+        const gedcom = exported ? gedcomText(exported) : '';
+        // What went by reference and how big the send is (no names; spec 133 K3.2).
+        if (exported && mediaRefGate(mediaFeatures)) {
+            console.info('Research send', { chars: gedcom.length, bytes: utf8Length(gedcom), ...exported.media, withData: !!opts.mediaRefRetried });
+        }
         // What this send carries, person by person (what was written, once it is).
         if (!again) this.researchNoteSending(treeId, data, fps.current);
         sendingTree = treeId;
         // Before this tree first goes to the research from this browser: a backup, whatever the setting
         // (not while the page is being left — the send must go at once).
-        if (active && !again && !opts.keepalive && !researchAutoState(treeId).firstSendBackup) {
+        if (active && DataManager.getCurrentTreeId() === treeId && !again && !opts.keepalive && !researchAutoState(treeId).firstSendBackup) {
             if (await DataManager.snapshotNow('pre-first-send')) patchResearchAutoState(treeId, { firstSendBackup: true });
         }
         if (autoTimerTree === treeId) this.clearResearchAutoTimer();
         this.refreshResearchSyncUi();
         // Leaving the page: its answer may never come back here — remembered, so the next look at the
         // research takes this send as the last one, never sends it a second time (audit 017 a-D1).
-        if (opts.keepalive && !again) {
-            patchResearchAutoState(treeId, { leftSend: { fingerprint: sentFp, at: new Date().toISOString(), head,
-                ...(ownBase ? { ownBase: true as const } : {}), ...(carriesTitles ? { titles: true as const } : {}), ...(version ? { version } : {}) } });
+        const sentAt = new Date().toISOString();
+        const leftSend = () => ({ fingerprint: sentFp, at: sentAt, head,
+            ...(ownBase ? { ownBase: true as const } : {}), ...(carriesTitles ? { titles: true as const } : {}), ...(version ? { version } : {}) });
+        if (opts.keepalive && !again) patchResearchAutoState(treeId, { leftSend: leftSend() });
+        if (hand) {
+            const n = this.researchChangesCount();
+            const k = n ? n.persons + n.other : 0;
+            hand.ctl.step(k > 0 ? strings.busy.sendWriting(k) : strings.busy.sendTitle);
         }
+        // Leaving the page while it is written asks first, and a note says its result is not known (§2.7).
+        const releaseLeave = opts.auto ? null : holdLeave('send', treeId);
         let res: Response;
         try {
-            res = await postSync(again ? `${bridge.base}/sync/${encodeURIComponent(again.intake!)}/again` : `${bridge.base}/sync`,
+            res = await postSync(again ? `${bridge.base}/sync/${encodeURIComponent(again.intake!)}/again` : researchSyncUrl(bridge.base, declaresMedia),
                 gedcom, SEND_TIMEOUT_MS, !!opts.keepalive && gedcom.length < KEEPALIVE_MAX_CHARS);
             // The page is still here: the answer is taken in as any.
             if (opts.keepalive) patchResearchAutoState(treeId, { leftSend: undefined });
         } catch (err) {
             if (opts.keepalive) patchResearchAutoState(treeId, { leftSend: undefined });
+            // A device: the gateway took this send already and only its answer was lost (U9d). Never sent again:
+            // remembered as a send left, the research's state read at once (deviceWriteUnsure) says whether it
+            // was written — as after leaving the page; not written, its changes wait as before.
+            if (isDeviceReplay(err)) {
+                if (!again) patchResearchAutoState(treeId, { leftSend: leftSend() });
+                sendingTree = null;
+                this.refreshResearchSyncUi();
+                return;
+            }
             console.warn('Sending to the research failed', err);
             sendingTree = null;
             const prev = runtime.get(link.id);
@@ -1725,24 +2312,53 @@ export const researchSyncMethods = uiModule({
                 this.refreshResearchSyncUi();
             } else {
                 // The research answered before, so it takes sends straight: not the old way through its
-                // terminal, but said what happened, with the way to try again (B6 of the rc.22 round).
+                // terminal, but said what happened, with the way to try again and the file to take (1e).
                 this.refreshResearchSyncUi();
-                this.showToast(err instanceof DOMException && err.name === 'AbortError' ? s.sendNoAnswer : s.sendUnreachable, Infinity, {
-                    closable: true,
-                    action: { label: s.retry, run: () => { void this.researchSendTree(treeId, { undoAgain: !!again }); } },
-                });
+                const text = err instanceof DOMException && err.name === 'AbortError' ? s.sendNoAnswer : s.sendUnreachable;
+                const retry = () => { void this.researchSendTree(treeId, { undoAgain: !!again }); };
+                const alt = { label: strings.research.sendExportGedcom, run: () => { void this.downloadResearchGedcom(treeId); } };
+                if (hand) hand.failed = { ok: false, kind: err instanceof DOMException && err.name === 'AbortError' ? 'timeout' : 'network', text, title: strings.busy.sendFailed, retry, alt };
+                else {
+                    this.showToast(text, Infinity, {
+                        closable: true, title: strings.busy.sendFailed,
+                        action: { label: s.retry, run: retry }, more: alt,
+                    });
+                }
             }
             return;
+        } finally {
+            releaseLeave?.();
         }
+        // What it did not write keeps its codes only from a research that says it sends them.
+        const replyFeatures = this.researchStatusOf(link.id)?.features;
         let reply = sanitizeSyncReply(null);
-        try { reply = sanitizeSyncReply(await res.json()); } catch { /* a refusal without a reason */ }
+        let replyBody: unknown = null;
+        try {
+            replyBody = await res.json();
+            reply = sanitizeSyncReply(replyBody, replyFeatures);
+        } catch { /* a refusal without a reason */ }
         sendingTree = null;
+        // A picture by reference the research does not find (spec 133 §1.4): nothing was taken. Those hashes go
+        // with data from now on, and the same tree goes once more with every picture's data — nothing to tell.
+        if (!res.ok && isMediaRefUnknown(replyBody) && mediaRef && !opts.mediaRefRetried) {
+            const unknown = mediaRefUnknownShas(replyBody);
+            noteMediaRefRefused(link.id, unknown);
+            console.info('Research send: a picture by reference not found there, sent again with data', { unknown: unknown.length });
+            return this.postResearchSendNow(treeId, { ...opts, mediaRefRetried: true });
+        }
         // The research has this copy now (any answer with its mark; a send written again is the old copy, not this one).
         if (res.ok && reply.ok && reply.intake && !again) {
             patchResearchAutoState(treeId, { lastCopy: { intake: reply.intake, base: link.head ?? '', ...(version ? { version } : {}) } });
         }
+        // Conflicts between this send and an earlier one (another device's, spec 094 K2.4): said only in this answer,
+        // shown later too. An older research says none: nothing is kept.
+        if (res.ok && reply.conflictSent.length) rememberConflictSent(treeId, reply.conflictSent);
+        // The tree's files went with it, said so: its research's archive has them (spec 108 K2.7).
+        if (res.ok && reply.ok && declaresMedia) patchResearchAutoState(treeId, { appMediaSent: link.id });
         // The first send out of "only load" went (through the preview): sending by itself may go on.
         if (res.ok && reply.ok && link.previewDue) TreeManager.patchResearchLink(treeId, { previewDue: undefined });
+        // A merge waiting for a send went with it (spec 134 §11): marked sent, sending by itself goes on.
+        if (res.ok && reply.ok && !again) await settleMergeHold(treeId, data, reply.intake);
         // Busy (503): not a refusal — it goes again at the next look.
         if (res.status === 503) {
             if (opts.auto) autoDue.add(treeId);
@@ -1777,7 +2393,10 @@ export const researchSyncMethods = uiModule({
             TreeManager.patchResearchLink(treeId, { refused: { reason: held.said, at: new Date().toISOString(), held } });
             this.refreshResearchSyncUi();
             if (opts.auto) this.tellResearchWriteHeld(treeId, held);
-            else await this.showResearchWriteHeld(held);
+            else {
+                settleHandSend(treeId);
+                await this.showResearchWriteHeld(held);
+            }
             return;
         }
         if (!res.ok || !reply.ok) {
@@ -1788,7 +2407,10 @@ export const researchSyncMethods = uiModule({
             TreeManager.patchResearchLink(treeId, { refused: { reason: '', at: new Date().toISOString() } });
             this.refreshResearchSyncUi();
             if (opts.auto) this.tellResearchAutoStopped(treeId, why);
-            else await this.showResearchRefused(why, { ...opts, details: reply.reason });
+            else {
+                settleHandSend(treeId);
+                await this.showResearchRefused(why, { ...opts, details: reply.reason });
+            }
             return;
         }
         // Written again: what the research held back of the files may go too.
@@ -1810,33 +2432,32 @@ export const researchSyncMethods = uiModule({
         const changes = reply.applied ?? reply.changes;
         // Changes the research counted but neither wrote nor said why (not skipped, not left out as taken
         // back, not a conflict): never silent — the user's edits would stand here only (A5 of the rc.23 round).
-        // What it lists (`notWritten`, rc.25) is said with its reason (taken back has its own word).
-        const explained = reply.skipped.length + (reply.conflicts ?? 0)
-            + (reply.notWritten.length ? reply.notWritten.length : reply.takenBack ?? 0);
-        const unexplained = written && reply.applied !== null && reply.changes !== null ? reply.changes - reply.applied - explained : 0;
-        const listed = reply.notWritten.filter(n => n.why !== 'takenBack');
+        // What it lists (`notWritten`, rc.25) is said with its reason (taken back has its own word); with codes
+        // (`sync.notWritten.codes`) what it skipped too, in the same list.
         const removedOn = !!this.researchStatusOf(link.id)?.features?.includes(SYNC_REMOVED_FEATURE);
-        const notWrittenCount = written ? listed.length + Math.max(0, unexplained) : 0;
+        const codes = !!replyFeatures?.includes(SYNC_NW_CODES_FEATURE);
+        const nwReply = replyNotWritten(reply, { written, codes, removedOn,
+            // A source by the sent file's xref: the app's own id is known from that file.
+            sourceIdOf: xref => exported ? sourceIdOfXref(exported.xrefs, xref) : '' });
+        const notWrittenCount = nwReply.count;
         if (notWrittenCount > 0) {
-            if (unexplained > 0) console.warn('The research wrote fewer changes than it counted, without saying why', reply);
+            if (nwReply.unexplained > 0) console.warn('The research wrote fewer changes than it counted, without saying why', reply);
             // What it wrote is its `applied`, never what this app sent: the rest is kept as not written (the
             // state, "What was written") until the next send is written (V-J).
             patchResearchAutoState(treeId, { notWritten: { at: now, fingerprint: sentFp, written: Math.max(0, changes ?? 0),
-                items: listed.slice(0, 50).map(n => {
-                    // A source by the sent file's xref: the app's own id is known from that file.
-                    const sourceId = n.source.startsWith('@') && exported ? sourceIdOfXref(exported.xrefs, n.source) : '';
-                    // `removed` only from a research that says it does (`sync.removed`): any other answer as before.
-                    const why = n.why === 'removed' && !removedOn ? '' : n.why;
-                    return { person: n.person, fact: n.fact, why, ...(why === 'removed' && n.removedBy ? { removedBy: n.removedBy } : {}),
-                        ...(n.name ? { name: n.name } : {}), ...(n.family ? { family: n.family } : {}),
-                        ...(n.source ? { source: n.source } : {}), ...(sourceId ? { sourceId } : {}), ...(n.place ? { place: n.place } : {}) };
-                }), unexplained: Math.max(0, unexplained) } });
-            // "Written N, not written M · Show": by hand and by itself alike (the written count is in it).
+                items: nwReply.items, unexplained: nwReply.unexplained, ...(codes ? { codes: true as const } : {}) } });
             toldNotWritten = sentFp;
-            this.showToast(`${s.writtenCount(Math.max(0, changes ?? 0), notWrittenCount)} ${listed.length ? s.notWrittenListed(notWrittenCount) : s.notWrittenToast(notWrittenCount)}`, Infinity, {
-                closable: true,
-                action: { label: s.showConflicts, run: () => this.showResearchChanges('written') },
-            });
+            const show = { label: s.showConflicts, run: () => this.showResearchChanges('written') };
+            if (nwReply.notTaken) {
+                // Nothing taken, the changes named: never "nothing new" (by hand and by itself alike).
+                this.showToast(s.notTakenToast(notWrittenCount), Infinity, { closable: true, action: show });
+            } else {
+                // "Written N, not written M · Show": by hand and by itself alike (the written count is in it).
+                const listed = nwReply.items.length > 0;
+                this.showToast(`${s.writtenCount(Math.max(0, changes ?? 0), notWrittenCount)} ${listed ? s.notWrittenListed(notWrittenCount) : s.notWrittenToast(notWrittenCount)}`, Infinity, {
+                    closable: true, action: show,
+                });
+            }
         } else if (written && reply.changes !== 0) {
             patchResearchAutoState(treeId, { notWritten: undefined });
         }
@@ -1890,7 +2511,9 @@ export const researchSyncMethods = uiModule({
         // so the next sends name them even while its version is not loaded here (no duplicate person).
         const retagged = written && reply.ids && exported && active ? this.researchTakeSyncIds(treeId, exported.xrefs, reply.ids, sentFp) : null;
         // The research's version is the state sent with its numbers: the copy goes under the fingerprint the send now has.
-        if (written && reply.changes !== 0) this.researchNoteWritten(treeId, sentFp, now, retagged ?? undefined);
+        if (written && reply.changes !== 0) this.researchNoteWritten(treeId, sentFp, now, retagged ?? undefined, { items: reply.media, count: reply.mediaCount }, reply.retracted);
+        // The sources deleted here that the write retracted (spec 117 §4): no longer said deleted.
+        if (reply.retracted.length) forgetDeletedSources(treeId, reply.retracted);
         // Nothing new taken: the copy stays the research's version, now for this send too (N40).
         else if (written && reply.changes === 0 && !undone) this.researchNoteTookNothing(treeId, sentFp, retagged?.fingerprint);
         // Edits since the send taken back were not in it: they still wait.
@@ -1910,6 +2533,7 @@ export const researchSyncMethods = uiModule({
             // This send itself was written: remembered and its conflicts told like any write (nothing loads —
             // the copy and the research differ by the send taken back).
             if (written && reply.changes !== 0) await this.researchAfterWrite(treeId, sent, known);
+            settleHandSend(treeId);
             await this.tellResearchRemovedAsks(treeId, !!opts.auto);
             return;
         }
@@ -1925,7 +2549,8 @@ export const researchSyncMethods = uiModule({
         if (reply.changes === 0) {
             // Edits went, the research took none of them: said so (its tree may be ahead, never "the same").
             // "Send, then load" loads its version all the same — asked first, what it replaces shown (N60-4).
-            if (!opts.auto) this.showToast(s.nothingTakenToast, 6000);
+            // What it named as not taken was told above ("The research did not take N changes"), never "nothing new".
+            if (!opts.auto && !nwReply.notTaken) this.showToast(s.nothingTakenToast, 6000);
             if (!opts.auto && opts.thenLoad && active) await this.researchLoadNewer();
         } else if (written) {
             // A write that left conflicts never loads after itself: told as any write (the note, the
@@ -1939,6 +2564,7 @@ export const researchSyncMethods = uiModule({
             } else {
                 await this.researchAfterWrite(treeId, sent, known);
             }
+            settleHandSend(treeId);
             await this.tellResearchRemovedAsks(treeId, !!opts.auto);
         } else if (writing) {
             if (!opts.auto) this.showToast(strings.sync.markWriting, 4000);
@@ -1949,8 +2575,9 @@ export const researchSyncMethods = uiModule({
         }
         // Written, but some changes it could not write and skipped (1.12): said in this app's words
         // (the research's `why` is its own text — shown once it sends a code to say it here).
-        if (reply.skipped.length) {
-            this.showToast(s.skippedToast(reply.skipped.length, ''), 12000, { closable: true });
+        // With codes, what it skipped with a code is in the list of what was not written (told above).
+        if (nwReply.skippedApart) {
+            this.showToast(s.skippedToast(nwReply.skippedApart, ''), 12000, { closable: true });
         }
         // Edited while it was on its way: the quiet time starts again.
         this.researchAutoArm();
@@ -1991,7 +2618,8 @@ export const researchSyncMethods = uiModule({
         if (sent.manual && sent.changes !== 0) patchResearchAutoState(treeId, { manualWrites: (researchAutoState(treeId).manualWrites ?? 0) + 1 });
         if (sent.manual) {
             if (conflicts > 0) {
-                this.showToast(s.writtenConflictToast(sent.changes ?? 0, conflicts), 8000,
+                const devices = this.researchConflictsDevices(treeId, known?.ids ?? []);
+                this.showToast([s.writtenConflictToast(sent.changes ?? 0, conflicts), devices ? conflictDevicePairLine(devices) : ''].filter(Boolean).join(' '), 8000,
                     { action: { label: s.showConflicts, run: () => this.researchShowConflicts(persons) } });
             } else if (sent.changes !== 0 && toldNotWritten !== sent.fingerprint) {
                 // (0 written: nothing to say here — what was left out or skipped is told on its own;
@@ -1999,7 +2627,7 @@ export const researchSyncMethods = uiModule({
                 this.showToast(s.writtenToast(sent.changes ?? 0), 6000);
             }
         } else if (conflicts > 0) {
-            this.showResearchConflictNote(conflicts, persons);
+            this.showResearchConflictNote(conflicts, persons, this.researchConflictsDevices(treeId, known?.ids ?? []));
         }
         this.refreshResearchSyncUi();
     },
@@ -2022,8 +2650,10 @@ export const researchSyncMethods = uiModule({
         const bridge = parseLiveBridge(storedResearchBridge(link.id)?.base);
         if (!bridge) return { ok: false, why: 'unreachable' };
         let text: string;
+        let images: ReadonlyMap<string, string> | undefined;
+        let media: true | undefined;
         try {
-            text = await fetchGedcomText(bridge.ged);
+            ({ text, images, media } = await readResearchTreeFile(bridge.ged, this.researchStatusOf(link.id)?.features));
         } catch (err) {
             console.warn('Loading the research version for its numbers failed', err);
             return { ok: false, why: 'unreachable' };
@@ -2033,13 +2663,15 @@ export const researchSyncMethods = uiModule({
             console.warn('The research version is not this tree', { stromResearch: header.isStromResearch, tree: header.treeId, expected: link.id });
             return { ok: false, why: 'other-tree' };
         }
-        const research = convertToStrom(parseGedcom(text)).data;
+        const research = convertToStrom(parseGedcom(text), { images }).data;
         if (this.researchSyncFingerprints(treeId, link).matchesBase) {
-            const done = await this.applyResearch(research, header, { quiet: true });
+            const done = await this.applyResearch(research, { ...header, ...(media ? { appMedia: true as const } : {}) }, { quiet: true });
             return done === treeId && !TreeManager.getTreeMetadata(treeId)?.research?.awaitingIds
                 ? { ok: true } : { ok: false, why: 'unavailable' };
         }
-        const current = DataManager.getData();
+        // The tree may have been left while the research's version was read.
+        const current = DataManager.getDataFor(treeId);
+        if (!current) return { ok: false, why: 'unavailable' };
         const kept = await loadResearchCopy(treeId);
         const base = kept ?? current;
         const next = researchIdsByContent(current, base, research);
@@ -2053,7 +2685,7 @@ export const researchSyncMethods = uiModule({
             });
             return { ok: false, why: 'unmatched', research, header };
         }
-        if (next.persons + next.sources > 0) DataManager.replaceWithSourceData(next.data);
+        if (next.persons + next.sources > 0 && !DataManager.replaceWithSourceData(treeId, next.data)) return { ok: false, why: 'unavailable' };
         // The kept version gets them too: changes per person stay the user's own.
         this.researchKeepCopy(treeId, researchIdsByContent(base, base, research).data, link.fingerprint);
         TreeManager.patchResearchLink(treeId, { awaitingIds: undefined });
@@ -2071,7 +2703,9 @@ export const researchSyncMethods = uiModule({
         const s = strings.sync;
         this.showToast(s.noIdsToast, Infinity, {
             closable: true,
-            action: { label: s.loadVersion, run: () => { void this.researchLoadIds(treeId); } },
+            // It works in the toast (A189): the research's version loading, then its end there.
+            action: { label: s.loadVersion, run: () => this.researchLoadIds(treeId, { inToast: true }),
+                work: { label: strings.busy.loadingTree, timeoutMs: Infinity } },
         });
     },
 
@@ -2081,27 +2715,40 @@ export const researchSyncMethods = uiModule({
      * is taking that version (over this tree, a backup kept, or as a new tree):
      * asked, never done by itself.
      */
-    async researchLoadIds(treeId: TreeId): Promise<void> {
-        if (DataManager.getCurrentTreeId() !== treeId || !await this.ensureLocalUnlocked()) return;
+    async researchLoadIds(treeId: TreeId, opts: { inToast?: boolean } = {}): Promise<ToastWorkEnd | undefined> {
+        if (DataManager.getCurrentTreeId() !== treeId || !await this.ensureLocalUnlocked()) return undefined;
         const s = strings.sync;
         const got = await this.researchReadIds(treeId);
         if (!got.ok) {
             if (got.why === 'unmatched' && got.research && got.header) {
-                if (!await this.showConfirm(s.noIdsUnmatched, s.noIdsUnmatchedTitle, { confirmLabel: s.loadVersion })) return;
-                await this.applyResearch(got.research, got.header, { plainAsk: true });
-                this.refreshResearchSyncUi();
-                return;
+                const { research, header } = got;
+                const ask = async (): Promise<void> => {
+                    if (!await this.showConfirm(s.noIdsUnmatched, s.noIdsUnmatchedTitle, { confirmLabel: s.loadVersion })) return;
+                    await this.applyResearch(research, header, { plainAsk: true });
+                    this.refreshResearchSyncUi();
+                };
+                // The toast goes; the question is asked on its own.
+                if (opts.inToast) void ask(); else await ask();
+                return undefined;
             }
-            this.showToast(got.why === 'other-tree' ? s.noIdsOtherTree : s.noIdsFailed, 6000);
-            return;
+            const text = got.why === 'other-tree' ? s.noIdsOtherTree : s.noIdsFailed;
+            if (opts.inToast) return { ok: false, text, whole: true, retry: got.why === 'unreachable' };
+            this.showToast(text, 6000);
+            return undefined;
         }
         patchResearchAutoState(treeId, { toldRefused: (researchAutoState(treeId).toldRefused ?? []).filter(r => r !== NO_IDS) });
         this.refreshResearchSyncUi();
         const link = TreeManager.getTreeMetadata(treeId)?.research;
         if (link && !this.researchSyncFingerprints(treeId, link).matchesBase) {
+            if (opts.inToast) {
+                // Said in the toast (its work ended first); the send then shows its own progress.
+                setTimeout(() => void this.postResearchSend(treeId, { auto: false }), 0);
+                return { ok: true, text: s.noIdsLoaded };
+            }
             this.showToast(s.noIdsLoaded, 4000);
             await this.postResearchSend(treeId, { auto: false });
         }
+        return undefined;
     },
 
     /** Sending by itself stopped on a held write: said once per kind, with the research's sentence (and the seal's way). */
@@ -2152,25 +2799,33 @@ export const researchSyncMethods = uiModule({
         return this.researchSyncFingerprints(treeId, link).current === lb.fingerprint ? lb : null;
     },
 
-    /** Back to the tree as it was before the research's version was loaded (Ctrl+Z brings the load back). */
-    async researchRestoreBeforeLoad(treeId: TreeId): Promise<void> {
+    /**
+     * Back to the tree as it was before the research's version was loaded (Ctrl+Z brings the load back).
+     * `inToast`: the load toast's action (A185), its end given back to that toast.
+     */
+    async researchRestoreBeforeLoad(treeId: TreeId, opts: { inToast?: boolean } = {}): Promise<ToastWorkEnd | undefined> {
         const lb = researchAutoState(treeId).loadBackup;
-        if (!lb || DataManager.getCurrentTreeId() !== treeId || DataManager.isReadOnly()) return;
+        if (!lb || DataManager.getCurrentTreeId() !== treeId || DataManager.isReadOnly()) return undefined;
         // The tree as it was, built on the tie it had then: the next send names that head (and the copy since),
         // the research's version is "newer" again, to load when asked (V-B).
         const before = lb.before;
         const restored = await DataManager.restoreSnapshot(lb.id, before ? { head: before.head, fingerprint: before.fingerprint } : null).catch(() => null);
         if (!restored) {
+            if (opts.inToast) return { ok: false, text: strings.storageSafety.snapshotFailed, whole: true, retry: false };
             this.showToast(strings.storageSafety.snapshotFailed, 5000);
-            return;
+            return undefined;
         }
         if (before) TreeManager.patchResearchLink(treeId, { syncedAt: before.syncedAt, sent: before.sent });
         patchResearchAutoState(treeId, { loadBackup: undefined, held: undefined });
         fpCache = null;
-        await TreeRenderer.renderAsync();
+        // A75, A92, 8a: the tree as it was drawn anew under the canvas overlay (painted first).
+        await canvasBusy(() => TreeRenderer.renderAsync());
         this.refreshSearch();
         this.refreshResearchSyncUi();
-        this.showToast(strings.sync.restoredBeforeLoad, 8000, { action: { label: strings.undo.undo, run: () => this.performUndo() } });
+        const undo = { label: strings.undo.undo, run: () => this.performUndo() };
+        if (opts.inToast) return { ok: true, text: strings.sync.restoredBeforeLoad, action: undo };
+        this.showToast(strings.sync.restoredBeforeLoad, 8000, { action: undo });
+        return undefined;
     },
 
     /** "Only load from the research" and the user asked to send: said, with the way to change it. */
@@ -2182,7 +2837,13 @@ export const researchSyncMethods = uiModule({
     /** Tree menus' "Send changes": the same send for any tree (switched to first when a running research takes it straight). */
     async researchSendTree(treeId: TreeId, opts: { thenLoad?: boolean; undoAgain?: boolean } = {}): Promise<void> {
         const link = TreeManager.getTreeMetadata(treeId)?.research;
-        if (!link) return;
+        // The showcase (spec 143 K4.1): nothing of it goes anywhere, only why is said.
+        if (link && TreeManager.getTreeMetadata(treeId)?.sample) {
+            showcaseWhy(null, 'send');
+            return;
+        }
+        // A copy is a tree without research: nothing of it goes there (spec 139 K5.1).
+        if (!link || !TreeManager.canSendToResearch(treeId)) return;
         if (!this.researchSyncCapable(link.id)) {
             await this.sendTreeToResearch(treeId);
             return;
@@ -2212,50 +2873,154 @@ export const researchSyncMethods = uiModule({
      * writes at once: changes it lacks go first and the version loads after
      * (no question — the write cannot lose them).
      */
-    async researchLoadNewer(opts: { afterSend?: boolean } = {}): Promise<void> {
+    async researchLoadNewer(opts: { afterSend?: boolean } = {}, el?: HTMLElement | null): Promise<void> {
         const ctx = this.researchSyncLink();
-        if (!ctx) return;
+        // One load at a time (waiting buttons §2.3): a second click while one goes does nothing (the send of a load
+        // asked loads after itself through here).
+        if (!ctx || loadAsking || currentTreeLoad() || loadAsk && !loadAsk.sending) return;
         const { treeId, link } = ctx;
         const bridge = parseLiveBridge(storedResearchBridge(link.id)?.base);
-        if (bridge && await this.researchBridgeReady(link.id)) {
+        const shown = el?.isConnected ? el : null;
+        const ping = async (): Promise<boolean> => {
+            loadAsking = true;
+            try {
+                return await this.researchBridgeReady(link.id);
+            } finally {
+                loadAsking = false;
+            }
+        };
+        const load = async (ged: string): Promise<void> => {
             if (!opts.afterSend && this.researchAutoOn(link) && !this.researchReviewOn(link.id) && !link.refused) {
                 const fps = this.researchSyncFingerprints(treeId, link);
                 if (!fps.matchesBase && fps.current !== link.sent?.fingerprint) {
-                    await this.postResearchSend(treeId, { auto: true, thenLoad: true });
+                    // The send said first (on the element, or its toast), the load after it under the same state.
+                    const ask = loadAsk;
+                    if (ask) { ask.sending = true; ask.saySend(); }
+                    try {
+                        await this.postResearchSend(treeId, { auto: true, thenLoad: true });
+                    } finally {
+                        if (ask) ask.sending = false;
+                    }
                     return;
                 }
             }
             // (Changes the last send left unwritten would go: the load dialog says so, V-J.)
             // (The very same tree under a new head — a write of the family's material — is only taken.)
-            await this.importResearchFromUrl(`${bridge.base}/tree.ged`, opts.afterSend ? { afterSend: treeId } : { takeSame: true });
-            return;
+            if (currentTreeLoad()) return;
+            // The load's own progress toast takes over from the toast of the ask.
+            loadAsk?.handOver();
+            const run = startTreeLoad({ el: null, treeId, retry: () => { void this.researchLoadNewer(opts); } });
+            await this.importResearchFromUrl(ged, { ...(opts.afterSend ? { afterSend: treeId } : { takeSame: true }), load: run });
+        };
+        if (bridge) {
+            // Through the bridge: its answer, a send of what it lacks and the load under the element's state from the
+            // click on (network work, shown at once; A3); without the element (its menu or panel closed) the same
+            // under a progress toast until the load's own toast.
+            let ran = false;
+            let ready = false;
+            const ged = `${bridge.base}/tree.ged`;
+            if (loadAsk) {
+                // Asked again by the send of a load asked: under that load's state.
+                ready = await ping();
+                if (ready) await load(ged);
+            } else if (shown) {
+                await runBusy(shown, async (ctl) => {
+                    ran = true;
+                    const ask: LoadAsk = { sending: false, saySend: () => ctl.step(strings.busy.sending), handOver: () => undefined };
+                    loadAsk = ask;
+                    try {
+                        ready = await ping();
+                        if (ready) await load(ged);
+                    } finally {
+                        if (loadAsk === ask) loadAsk = null;
+                    }
+                }, { label: strings.busy.generic, atOnce: true, kind: 'local' });
+                // Working already (a second click): nothing more.
+                if (!ran) return;
+            } else {
+                const ask = loadAskToast(strings.busy.loadingTree);
+                loadAsk = ask;
+                try {
+                    ready = await ping();
+                    if (ready) await load(ged);
+                } finally {
+                    if (loadAsk === ask) loadAsk = null;
+                    ask.handOver();
+                }
+            }
+            if (ready) return;
         }
         const url = this.activeResearchLink('app');
-        if (url) this.launchResearchLink(url, 'version');
+        if (url) this.launchResearchLink(url, 'version', el ?? undefined);
     },
 
     /** A send taken back that cannot go again as it is: why, and "Load the research's version" (the undo kept). */
     tellResearchUndoneChoice(message: string): void {
         this.showToast(message, Infinity, {
             closable: true,
-            action: { label: strings.sync.loadVersion, run: () => { void this.researchAcceptUndo(); } },
+            action: this.researchAcceptUndoAction(),
         });
+    },
+
+    /** "Load the research's version" in a toast: the bridge asked in the toast itself, then the load's own toast (A67). */
+    researchAcceptUndoAction(): ToastAction {
+        return {
+            label: strings.sync.loadVersion,
+            run: () => this.researchAcceptUndo(null, { inToast: true }),
+            work: { label: strings.busy.generic, timeoutMs: BUSY_TIMEOUTS.bridge },
+        };
     },
 
     /**
      * Keep what the research took back: its version over this tree, asked
      * plainly (replace it, a backup kept, or open as a copy) — never "send
-     * first", which would only send it again.
+     * first", which would only send it again. `el`: the element clicked, its state from the click through the
+     * bridge's answer and the load (a progress toast when it went with its menu, A67); `inToast`: a toast's action
+     * working in it, which ends when the load's own toast comes (a failure is the toast's end).
      */
-    async researchAcceptUndo(): Promise<void> {
+    async researchAcceptUndo(el?: HTMLElement | null, opts: { inToast?: boolean } = {}): Promise<ToastWorkEnd | void> {
         const ctx = this.researchSyncLink();
         const bridge = ctx ? parseLiveBridge(storedResearchBridge(ctx.link.id)?.base) : null;
-        if (!ctx || !bridge || !await this.researchBridgeReady(ctx.link.id)) {
+        const failed = (): ToastWorkEnd | void => {
+            if (opts.inToast) return { ok: false, text: strings.sync.noIdsFailed, whole: true };
             this.showToast(strings.sync.noIdsFailed, 6000);
+        };
+        if (!ctx || !bridge) return failed();
+        // Asked already (a second click), or a load goes: nothing more.
+        if (acceptAsking || currentTreeLoad()) return;
+        const ask = async (): Promise<boolean> => {
+            acceptAsking = true;
+            try {
+                return await this.researchBridgeReady(ctx.link.id);
+            } finally {
+                acceptAsking = false;
+            }
+        };
+        const go = async (): Promise<void> => {
+            if (currentTreeLoad()) return;
+            const load = startTreeLoad({ treeId: ctx.treeId, retry: () => { void this.researchAcceptUndo(); } });
+            await this.importResearchFromUrl(`${bridge.base}/tree.ged`, { plainAsk: true, load });
+            this.refreshResearchSyncUi();
+        };
+        if (opts.inToast) {
+            if (!await ask()) return failed();
+            void go();
             return;
         }
-        await this.importResearchFromUrl(`${bridge.base}/tree.ged`, { plainAsk: true });
-        this.refreshResearchSyncUi();
+        const shown = el?.isConnected ? el : null;
+        if (shown) {
+            let ran = false;
+            let ready = false;
+            await runBusy(shown, async () => {
+                ran = true;
+                ready = await ask();
+                if (ready) await go();
+            }, { label: strings.busy.generic, atOnce: true, kind: 'local' });
+            if (ran && !ready) failed();
+            return;
+        }
+        if (!await busyToast(strings.busy.loadingTree, ask)) return failed();
+        await go();
     },
 
     /** "Cancel loading": the send stays, the new version is not loaded by itself. */
@@ -2311,9 +3076,8 @@ export const researchSyncMethods = uiModule({
         const live = persons.filter(id => DataManager.getPerson(id));
         if (live.length === 1) {
             const id = live[0];
-            TreeRenderer.setFocus(id);
-            ZoomPan.centerOnPerson(id);
-            this.showPersonResearchDialog(id);
+            // A77, 8a: the tree laid out round the person under the canvas overlay, then the person's dialog.
+            void canvasBusy(() => TreeRenderer.setFocus(id)).then(() => this.showPersonResearchDialog(id));
             return;
         }
         this.showResearchWaiting();
@@ -2324,23 +3088,27 @@ export const researchSyncMethods = uiModule({
         const ctx = this.researchSyncLink();
         if (!ctx) return;
         const keepMenu = action === 'cancelLoad';
+        // The element of the click, before the menu closes (its working state, or a toast for it).
+        const el = activatedElement();
         if (!keepMenu) this.closeActionsMenu();
         switch (action) {
-            case 'send': case 'retry': void this.researchSendNow(); break;
+            case 'send': case 'retry': void this.researchSendNow({}, el); break;
             // "Send again" on a send taken back writes that send again (`/again`); on a discarded one, the changes go again.
-            case 'sendAgain': void this.researchSendNow({ undoAgain: ctx.link.sent?.state === 'undone' }); break;
-            case 'acceptUndo': void this.researchAcceptUndo(); break;
+            case 'sendAgain': void this.researchSendNow({ undoAgain: ctx.link.sent?.state === 'undone' }, el); break;
+            case 'acceptUndo': void this.researchAcceptUndo(el); break;
             case 'sealTakeOver': {
                 const url = this.activeResearchLink('seal');
                 if (url) this.launchResearchLink(url);
                 break;
             }
-            case 'sendThenLoad': void this.researchSendNow({ thenLoad: true }); break;
-            case 'showChanges': this.showResearchChanges('send'); break;
-            case 'showChangesFirst': this.showResearchChanges('send', { confirm: true }); break;
+            case 'sendThenLoad': void this.researchSendNow({ thenLoad: true }, el); break;
+            // §8: the changes against the research's version are one computation over the tree: under the
+            // button's working state, or the canvas overlay when a menu closes on the choice.
+            case 'showChanges': void changesUnder(el, () => this.showResearchChanges('send')); break;
+            case 'showChangesFirst': void changesUnder(el, () => this.showResearchChanges('send', { confirm: true })); break;
             case 'showOriginals': this.showOriginalsQueue(); break;
-            case 'showWritten': this.showResearchChanges('written'); break;
-            case 'loadNewer': void this.researchLoadNewer(); break;
+            case 'showWritten': void changesUnder(el, () => this.showResearchChanges('written')); break;
+            case 'loadNewer': void this.researchLoadNewer({}, el); break;
             case 'reload': window.location.reload(); break;
             case 'cancelLoad': this.researchCancelThenLoad(); break;
             case 'startResearch': {
@@ -2425,6 +3193,15 @@ export const researchSyncMethods = uiModule({
         return persons.filter(id => this.personOpenConflicts(id).length > 0);
     },
 
+    /**
+     * The conflicts a write named, when every one is between the same two sends' devices (spec 094 K2.4):
+     * those devices; null otherwise (one with the research's own value, none known, or different pairs).
+     */
+    researchConflictsDevices(treeId: TreeId, ids: readonly string[]): ConflictDeviceWords | null {
+        const pc = inDeviceMode() ? deviceComputerName() : '';
+        return sharedConflictWords(ids.map(id => conflictDeviceWords(researchConflictSides(treeId, id), undefined, pc)));
+    },
+
     /** "Decide in the research (research)": the one open conflict of the one person, when the research announced the link. */
     researchDecideUrl(treeId: TreeId): string | null {
         if (!this.researchLinkAvailable('conflict')) return null;
@@ -2444,7 +3221,7 @@ export const researchSyncMethods = uiModule({
      * the line saying whom and what the menu's "Show" leads to. Null: more
      * than one, none known here, or one decided in the research only.
      */
-    researchShowConflictTarget(treeId: TreeId): { personId: PersonId; conflictId: string; lead: string } | null {
+    researchShowConflictTarget(treeId: TreeId): { personId: PersonId; conflictId: string; lead: string; devices: ConflictDeviceWords | null } | null {
         const named = researchAutoState(treeId).lastWritten?.conflictIds ?? [];
         if (named.length > 1) return null;
         // Named by the write: wherever it is shown here; unnamed: one person with one open conflict (as "Decide in the research (research)").
@@ -2462,7 +3239,9 @@ export const researchSyncMethods = uiModule({
         const [[conflictId, { personId, conflict }]] = [...found];
         const person = DataManager.getPerson(personId);
         if (!person || !canDecideInApp(conflict, person)) return null;
-        return { personId, conflictId, lead: [shownNameOrEmpty(person), researchConflictTitle(conflict)].filter(Boolean).join(' · ') };
+        // Between two sends of two devices (spec 094 K2.4): whose edits, after whom and what.
+        const devices = conflictDeviceWords(researchConflictSides(treeId, conflictId));
+        return { personId, conflictId, devices, lead: [shownNameOrEmpty(person), researchConflictTitle(conflict), devices ? conflictDevicePair(devices) : ''].filter(Boolean).join(' · ') };
     },
 
     /** "Show" (DEV §6.2): the person's "What the research knows" at the conflict's card; else the conflicts as before. */
@@ -2474,15 +3253,15 @@ export const researchSyncMethods = uiModule({
         }
         this.closeResearchSyncNote();
         this.closeActionsMenu();
-        TreeRenderer.setFocus(target.personId);
-        ZoomPan.centerOnPerson(target.personId);
-        this.showPersonResearchDialog(target.personId, { conflict: target.conflictId });
+        // A77, 8a: the tree laid out round the person under the canvas overlay, then the dialog at the conflict.
+        void canvasBusy(() => TreeRenderer.setFocus(target.personId))
+            .then(() => this.showPersonResearchDialog(target.personId, { conflict: target.conflictId }));
     },
 
     /** What a delete adds in an archive the research already wrote to: it is set aside there, not lost. */
     researchArchiveDeleteNote(): { tag: string; text: string } | undefined {
         const ctx = this.researchSyncLink();
-        if (!ctx || !onComputer() || !this.researchSyncCapable(ctx.link.id)) return undefined;
+        if (!ctx || !researchReachable() || !this.researchSyncCapable(ctx.link.id)) return undefined;
         if (this.researchModeOf(ctx.link.id, ctx.link) !== 'archive') return undefined;
         // The archive has the tree: it came from there, or a send was written there.
         if (!ctx.link.head && !researchAutoState(ctx.treeId).lastWritten) return undefined;
@@ -2494,6 +3273,7 @@ export const researchSyncMethods = uiModule({
     /** Redraw everything that shows the state (menu block, ⋯ dot, toolbar). */
     refreshResearchSyncUi(): void {
         void this.researchTitlesCatchUp();
+        void this.researchMarriageOrderCatchUp();
         this.refreshActionMenuBadges();
         this.renderResearchSyncPill();
         // "Only in browser" depends on what the research holds.
@@ -2504,6 +3284,8 @@ export const researchSyncMethods = uiModule({
         this.refreshResearchConflictCards();
         // The switcher's research marks (the open tree's own ask answered; spec 011).
         this.refreshResearchMarks();
+        // The Sample tag of a tree whose research `strom demo` made: its status says so (spec 143 K2).
+        this.setCurrentTreeTag(this.phoneResearchTreeName() ? null : TreeManager.getActiveTreeMetadata());
         // Source images left out of the research's file: loadable while its bridge runs.
         this.researchImagesBridgeChanged();
         // Materials: the research's capabilities remembered, the person's section and the cards' counts.
@@ -2512,6 +3294,10 @@ export const researchSyncMethods = uiModule({
         this.surnameSuggestBridgeChanged();
         // Kinds of history in Settings (spec 035 §5): the Search column follows the bridge, up or gone.
         this.historyKindsBridgeChanged();
+        // The Research overview open without following: drawn from what the bridge says now (spec 057 §7.2).
+        this.syncOverviewViewing();
+        // The Table's agent and queue cells without following (spec 057 §7.4): drawn again when what the bridge says changed.
+        this.tableResearchAgentChanged();
     },
 
     /**
@@ -2559,17 +3345,78 @@ export const researchSyncMethods = uiModule({
     },
 
     /**
+     * A research that does not keep an order of marriages set by hand (1.37:
+     * no `person.marriageOrder`) gives its version back in an order of its own,
+     * and the order stays here (keepMarriageOrder). Where the order (withMarriageOrderOf) is all the
+     * open tree has that the research's version lacks, it is nothing to send:
+     * the research would write nothing of it ("Send" lit for good, a send
+     * taking 0 changes; cross-version N2 of 3.33.0). The kept copy and the tie's
+     * fingerprint take this tree's order, so the tree is in step; the research
+     * menu says the order stays in the app only (researchOlderBlockHtml).
+     */
+    async researchMarriageOrderCatchUp(): Promise<void> {
+        if (orderCatchingUp) return;
+        const ctx = this.researchSyncLink();
+        if (!ctx || DataManager.isReadOnly() || DataManager.isTreeLocked()) return;
+        const features = this.researchStatusOf(ctx.link.id)?.features;
+        if (!features || features.includes(MARRIAGE_ORDER_FEATURE) || ctx.link.sent?.state === 'pending') return;
+        if (!hasManualMarriageOrder(DataManager.getData())) return;
+        orderCatchingUp = true;
+        try {
+            await this.researchChangesReady();
+            const now = this.researchSyncLink();
+            if (!now || now.treeId !== ctx.treeId || now.link.sent?.state === 'pending') return;
+            const base = this.researchChangesBase();
+            if (!base || base === 'same' || base.treeId !== now.treeId) return;
+            const { treeId, link } = now;
+            const data = DataManager.getData();
+            const fps = this.researchSyncFingerprints(treeId, link);
+            const asHere = (copyData: StromData): StromData => withMarriageOrderOf(copyData, data);
+            const standsBase = researchBaseStands(link);
+            const sentHere = link.sent?.state === 'written' && !standsBase;
+            // The fingerprint the research's version has here: the tree with the research's order is that version.
+            const target = standsBase ? link.fingerprint : sentHere ? link.sent!.fingerprint : '';
+            const back = withMarriageOrderOf(data, base.base);
+            if (!target || back === data || fingerprintLike(back, target) !== target) return;
+            await this.researchRetagCopy(treeId, [link.fingerprint, ...(link.sent?.fingerprint ? [link.sent.fingerprint] : [])].filter((f): f is string => !!f), fps.current, asHere);
+            TreeManager.patchResearchLink(treeId, {
+                ...(standsBase ? { fingerprint: fps.current } : {}),
+                ...(sentHere ? { sent: { ...link.sent!, fingerprint: fps.current } } : {}),
+            });
+            fpCache = null;
+        } finally {
+            orderCatchingUp = false;
+        }
+        this.refreshResearchSyncUi();
+    },
+
+    /**
      * Does the research hold this tree's edits, so the "only in browser"
      * pill need not show? Yes when it has everything (in sync, or the last
      * send taken in), and while edits are fresh — they go within minutes;
      * no once they stay unsent for RESEARCH_HOLD_MS (the bridge down, refused,
      * by hand and not sent). `until`: when a "yes" turns into "no".
-     * Only on a computer, for a research that says what it takes.
+     * Only on a computer, for a research that says what it takes, and never
+     * while the tree has portraits, couples' photos or attachments no file
+     * copy holds: the research does not keep those (spec 108 K1b.1) — unless
+     * it keeps them and a write handed them over (researchArchiveHoldsMedia).
+     * `photos`: it holds everything but those (the indicator says it is the
+     * photos; `until`, if any, is when the rest stops being held too).
      */
-    researchHoldsTree(treeId: TreeId, now = Date.now()): { holds: boolean; until?: number } {
+    researchHoldsTree(treeId: TreeId, now = Date.now()): { holds: boolean; until?: number; photos?: boolean } {
         const meta = TreeManager.getTreeMetadata(treeId);
         const link = meta?.research;
-        if (!link || !onComputer() || !researchLinksEnabled() || !this.researchSyncCapable(link.id)) return { holds: false };
+        if (!link || !researchReachable() || !researchLinksEnabled() || !this.researchSyncCapable(link.id)) return { holds: false };
+        const rest = this.researchHoldsTreeText(treeId, now);
+        if (browserMediaSafe(this.researchTreeMediaFp(treeId, meta), meta.fileCopyMediaFp, this.researchArchiveHoldsMedia(treeId))) return rest;
+        return rest.holds ? { holds: false, photos: true, ...(rest.until ? { until: rest.until } : {}) } : { holds: false };
+    },
+
+    /** researchHoldsTree without the pictures: the tree's data is in the research or on its way (a linked tree only). */
+    researchHoldsTreeText(treeId: TreeId, now: number): { holds: boolean; until?: number } {
+        const meta = TreeManager.getTreeMetadata(treeId);
+        const link = meta?.research;
+        if (!meta || !link) return { holds: false };
         const st = researchAutoState(treeId);
         const sentGone = link.sent?.state === 'discarded' || link.sent?.state === 'undone';
         let unsent: boolean;
@@ -2584,6 +3431,28 @@ export const researchSyncMethods = uiModule({
         if (!Number.isFinite(since)) return { holds: false };
         const until = since + RESEARCH_HOLD_MS;
         return now < until ? { holds: true, until } : { holds: false };
+    },
+
+    /**
+     * The tree's research keeps its portraits, couples' photos and attachments (spec 108 K2.6): it says
+     * `media.app` (not asked in this page: its word at the write) and a write of this tree handed them over.
+     */
+    researchArchiveHoldsMedia(treeId: TreeId): boolean {
+        const link = TreeManager.getTreeMetadata(treeId)?.research;
+        if (!link) return false;
+        const features = this.researchStatusOf(link.id)?.features;
+        return archiveHoldsAppMedia({ keeps: features ? researchKeepsAppMedia({ features }) : null, researchId: link.id,
+            sentTo: researchAutoState(treeId).appMediaSent });
+    },
+
+    /** The tree's fingerprint of the pictures and files only the browser keeps: the open one's from memory. */
+    researchTreeMediaFp(treeId: TreeId, meta: TreeMetadata): string | undefined {
+        if (treeId !== DataManager.getCurrentTreeId()) return meta.mediaFp;
+        const data = DataManager.getData();
+        if (mediaFpCache?.treeId !== treeId || mediaFpCache.data !== data) {
+            mediaFpCache = { treeId, fp: browserMediaFingerprint(data), data };
+        }
+        return mediaFpCache.fp;
     },
 
     /** The state block at the top of the research menu: its tone, text and actions (null when there is none). */
@@ -2629,6 +3498,9 @@ export const researchSyncMethods = uiModule({
                     const name = one ? shownNameOrEmpty(one) : '';
                     actions.push({ action: 'showConflicts', label: name ? `${name} ›` : `${s.showConflicts} ›`, asLink: true });
                     if (treeId && this.researchDecideUrl(treeId)) actions.push({ action: 'decideInResearch', label: s.decideInResearch, asLink: true });
+                    // Several between the same two devices' sends: that pair (one is said in the lead).
+                    const devices = treeId ? this.researchConflictsDevices(treeId, lw?.conflictIds ?? []) : null;
+                    if (devices) parts.push(conflictDevicePair(devices));
                 }
                 return { tone: 'quiet', title: s.writtenAt(when(lw?.at)), sub: parts.join(' · ') || undefined, actions, lead: show?.lead };
             },
@@ -2652,8 +3524,12 @@ export const researchSyncMethods = uiModule({
                 const conn = link ? this.researchConnectionNote(link.id) : null;
                 // The research's value stands there only while a conflict really is open.
                 const at = s.writtenAt(when(lw?.at ?? state.sent?.closedAt));
+                // Between two devices' sends (the one in the lead, or several of the same pair): what stays here
+                // and what stands in the research said by device, not as the app's value and the research's.
+                const devices = conflicts > 0 && treeId ? (show ? show.devices : this.researchConflictsDevices(treeId, lw?.conflictIds ?? [])) : null;
+                const held = devices ? strings.conflict.heldFrom(devices.user, devices.research) : s.writtenConflictsSub;
                 return { tone: conn && conn.warn ? 'warn' : 'neutral', title: conflicts > 0 ? s.flyConflict(conflicts) : at,
-                    sub: [conn ? `${conn.title}.` : '', conn?.sub ?? '', conflicts > 0 ? at : '', conflicts > 0 ? s.writtenConflictsSub : ''].filter(Boolean).join(' '), actions, lead: show?.lead };
+                    sub: [conn ? `${conn.title}.` : '', conn?.sub ?? '', conflicts > 0 ? at : '', conflicts > 0 ? held : ''].filter(Boolean).join(' '), actions, lead: show?.lead };
             },
             unsent: () => ({ tone: 'warn', title: s.stateUnsentShort, sub: changed ? s.changedAt(changed) : undefined, actions: [{ action: 'send', label: s.send }] }),
             notTaken: () => ({ tone: 'neutral', title: s.stateUnsentShort, sub: s.notTakenSub, actions: [{ action: 'send', label: s.send }] }),
@@ -2670,13 +3546,15 @@ export const researchSyncMethods = uiModule({
                 // The archive still holds what was not written (a removal taken back there, audit 017 a-D2), or another
                 // window removed the person there (`sync.removed`): its version at once.
                 const kept = !!nw?.items.some(i => i.why === 'kept' || i.why === 'removed');
-                return { tone: nw?.seen ? 'neutral' : 'warn', title: s.writtenCount(nw?.written ?? 0, m).replace(/\.$/, ''),
+                // Nothing written, its changes named by codes: "The research did not take N changes" (R15).
+                const title = nw?.codes && nw.written === 0 ? s.notTakenTitle(m) : s.writtenCount(nw?.written ?? 0, m).replace(/\.$/, '');
+                return { tone: nw?.seen ? 'neutral' : 'warn', title,
                     sub: s.notWrittenSub(when(nw?.at)), actions: [{ action: 'showWritten', label: s.showConflicts, asLink: true },
                         ...(kept ? [{ action: 'loadNewer' as const, label: s.loadVersion, asLink: true }] : [])] };
             },
             // Out of "only load": what piled up meanwhile, nothing goes before it is seen.
             piled: () => {
-                const n = this.researchChangesNow()?.length ?? 0;
+                const n = this.researchChangesShown()?.length ?? 0;
                 return { tone: 'neutral', title: n ? strings.treeSettings.piled(n) : s.stateUnsentShort,
                     actions: [{ action: 'showChangesFirst', label: strings.treeSettings.whatWillBeSent }] };
             },
@@ -2686,7 +3564,8 @@ export const researchSyncMethods = uiModule({
                 return { tone: 'quiet', title: s.loadedTitle(when(lb?.at)), actions: [{ action: 'restoreBeforeLoad', label: s.restoreBeforeLoad, asLink: true }] };
             },
             // Only loading: a quiet line in place of the state, with the way to change it.
-            off: () => ({ tone: 'quiet', title: s.sendOffLine, actions: [{ action: 'changeSendMode', label: s.sendOffChange, asLink: true }] }),
+            // A showcase only reads its research (spec 143 K4.1): no way to change it to sending.
+            off: () => ({ tone: 'quiet', title: s.sendOffLine, actions: inShowcase() ? [] : [{ action: 'changeSendMode', label: s.sendOffChange, asLink: true }] }),
             // Send goes as any send (by hand through "What will be sent"); the newer version loads only when asked (V-I).
             unsentAndNewer: () => ({ tone: 'warn', title: s.stateUnsentShort, sub: s.unsentNewerSub, actions: [{ action: 'send', label: s.send }] }),
             waitThenLoad: () => ({ tone: 'neutral', title: s.stateSent(when(state.sent?.at), state.sent?.changes ?? null),
@@ -2769,16 +3648,17 @@ export const researchSyncMethods = uiModule({
         }
         // Changes per person: how many people, and "What will be sent ›" / "What was written ›".
         if (['unsent', 'autoWaiting', 'unsentBridgeDown', 'unsentAndNewer', 'notTaken'].includes(state.kind)) {
-            const list = this.researchChangesNow();
+            const list = this.researchChangesShown();
             if (list && list.length > 0) {
                 // The facts on one line (menu 1020 §2.2): "2 people changed · 14:32", not "… · Changed 14:32".
                 const timeOnly = (state.kind === 'unsent' || state.kind === 'unsentBridgeDown') && !!changed && b.sub === s.changedAt(changed);
-                const facts = timeOnly ? changed : b.sub;
-                // The time never stands alone on a line of a narrow block: "· 16:01" stays with the word before it.
+                // The time never stands alone on a line of a narrow block: "· 16:01" stays with the word before it,
+                // and a 12-hour time keeps its "PM" ("11:13 PM" is one word).
+                const facts = timeOnly ? changed.replace(/\s/g, '\u00a0') : b.sub;
                 b.sub = [strings.changes.personsChanged(list.length), facts].filter(Boolean).join(timeOnly ? '\u00a0·\u00a0' : ' · ');
                 b.actions = [...(b.actions ?? []), { action: 'showChanges', label: strings.changes.whatWillBeSent, asLink: true }];
             }
-        } else if (state.kind === 'written' && treeId && ((w) => !!w && w.list.length + w.other.length > 0)(researchWrittenList(treeId)) && researchSendMode(link) !== 'off') {
+        } else if (state.kind === 'written' && treeId && ((w) => !!w && w.list.length + w.other.length + w.more > 0)(researchWrittenList(treeId)) && researchSendMode(link) !== 'off') {
             b.actions = [...(b.actions ?? []), { action: 'showWritten', label: strings.changes.whatWasWritten, asLink: true }];
         }
         // Changes of an older send taken back, left behind by Send again of a later one (R3 keeps them out of
@@ -2786,7 +3666,8 @@ export const researchSyncMethods = uiModule({
         const behind = this.researchUndoneLeftBehind();
         if (behind && !['rejected', 'stale', 'safari', 'sending'].includes(state.kind)) {
             b.tone = 'warn';
-            b.sub = [b.sub, s.leftBehind(when(behind.at))].filter(Boolean).join(' ');
+            const from = otherDeviceWords(behind.client);
+            b.sub = [b.sub, s.leftBehind(when(behind.at)), from ? strings.research.sentFromDevice(from) : ''].filter(Boolean).join(' ');
             if (!(b.actions ?? []).some(a => a.action === 'loadNewer')) b.actions = [...(b.actions ?? []), { action: 'loadNewer', label: s.loadVersion, asLink: true }];
         }
         // Whether a person comes back or goes, asked by a send and not decided there yet: said in any state
@@ -2840,22 +3721,25 @@ export const researchSyncMethods = uiModule({
             : a.action === 'startResearch' ? s.startShort
             : a.label;
         const button = (a: ResearchSyncBlockAction, main: boolean): string => {
-            const describe = main ? ' aria-describedby="research-sync-status"' : '';
+            // A send in the showcase: in sight greyed with its own mark, a click says why (as the bar's Send).
+            const off = BLOCK_SEND_ACTIONS.has(a.action)
+                ? showcaseOffAttrs('send', a.label, main ? 'research-sync-status' : '', this.researchSyncActionMark(a.action)) : '';
+            const describe = main && !off ? ' aria-describedby="research-sync-status"' : '';
             const busy = sendingNow && !a.asLink && ['send', 'sendThenLoad', 'retry', 'sendAgain'].includes(a.action);
             const cls = main ? ' research-sync-main' : '';
             const label = main ? short(a) : a.label;
             // The short label is spoken whole ("Send changes"): it starts the same, so voice control finds it.
             const named = label !== a.label && !busy ? ` aria-label="${esc(a.label)}"` : '';
             return a.asLink
-                ? `<button type="button" class="research-sync-link${cls}" role="menuitem" data-action="${a.action}"${describe} onclick="${call('researchSyncAction', `'${a.action}'`)}">${this.researchSyncActionLabel(a.action, label)}</button>`
-                : `<button type="button" class="primary btn-sm research-sync-btn${cls}" role="menuitem" data-action="${a.action}"${named}${describe}${busy ? ' disabled aria-busy="true"' : ''}`
-                    + ` onclick="${call('researchSyncAction', `'${a.action}'`)}">${busy ? `<span class="research-sync-spinner" aria-hidden="true"></span>${esc(s.sending)}` : this.researchSyncActionLabel(a.action, label)}</button>`;
+                ? `<button type="button" class="research-sync-link${cls}" role="menuitem" data-action="${a.action}"${describe}${off} onclick="${call('researchSyncAction', `'${a.action}'`)}">${this.researchSyncActionLabel(a.action, label)}</button>`
+                : `<button type="button" class="primary btn-sm research-sync-btn${cls}" role="menuitem" data-action="${a.action}"${named}${describe}${off}${busy ? ' disabled aria-busy="true"' : ''}`
+                    + ` onclick="${call('researchSyncAction', `'${a.action}'`)}">${busy ? `<i class="busy-spin s12" aria-hidden="true"></i>${esc(s.sending)}` : this.researchSyncActionLabel(a.action, label)}</button>`;
         };
         const note = b.note ? ` title="${esc(b.note)}" aria-description="${esc(b.note)}"` : '';
         return `<div class="research-sync-block research-sync-block--${b.tone}" id="research-sync-block" data-state="${b.kind}" role="group" aria-label="${esc(b.title)}">`
             + '<span class="research-sync-dot" aria-hidden="true"></span>'
             + `<div class="research-sync-status" id="research-sync-status" role="status" aria-live="polite"${note}>`
-            + `<div class="research-sync-title">${b.spinner ? '<span class="research-sync-spinner" aria-hidden="true"></span>' : ''}<span>${esc(b.title)}</span></div>`
+            + `<div class="research-sync-title">${b.spinner ? '<i class="busy-spin s12" aria-hidden="true"></i>' : ''}<span>${esc(b.title)}</span></div>`
             // A tag ("Strom archive") opens the second line, before the facts: the title stays one line (menu 1020 D17).
             + (b.sub || opts.tag ? '<div class="research-sync-sub">'
                 + (opts.tag ? `<span class="research-sync-tag" id="research-menu-archive">${esc(opts.tag)}</span>` : '')
@@ -2879,11 +3763,18 @@ export const researchSyncMethods = uiModule({
     } {
         const s = strings.sync;
         const conflicts = treeId ? this.researchUndoneConflicts(treeId) : 0;
-        const actions: { action: string; label: string; asLink?: boolean }[] = [{ action: 'sendAgain', label: s.sendAgain }];
         const link = treeId ? TreeManager.getTreeMetadata(treeId)?.research : undefined;
+        // Not this tree's own (another tree's data went under its tie): never offered again — loading the
+        // research's version is the way on (1115).
+        const foreign = !!treeId && !!link && this.researchUndoneForeign(treeId, link);
+        const actions: { action: string; label: string; asLink?: boolean }[] = foreign ? [] : [{ action: 'sendAgain', label: s.sendAgain }];
         const kept = !!link && !this.researchHoldsForUndo(link);
-        const sub = [kept ? s.undoneKeptSub(when(sent?.closedAt)) : auto ? s.undoneAutoSub(when(sent?.closedAt)) : s.undoneSub(when(sent?.closedAt))];
+        const sub = [foreign ? s.undoneForeignSub(when(sent?.closedAt))
+            : kept ? s.undoneKeptSub(when(sent?.closedAt)) : auto ? s.undoneAutoSub(when(sent?.closedAt)) : s.undoneSub(when(sent?.closedAt))];
         if (sent?.takenBack) sub.push(s.takenBackSub(sent.takenBack));
+        // A send of another browser (spec 094 K2.4): which one, first.
+        const from = link && sent?.intake ? this.researchSendDevice(link.id, sent.intake) : '';
+        if (from) sub.unshift(strings.research.sentFromDevice(from));
         const conn = link ? this.researchConnectionNote(link.id) : null;
         if (conn) sub.unshift(`${conn.title}.`, ...(conn.warn ? [conn.sub] : []));
         if (treeId && conflicts > 0) {
@@ -2896,8 +3787,30 @@ export const researchSyncMethods = uiModule({
             actions.push({ action: 'showConflicts', label: name ? `${name} ›` : `${s.showConflicts} ›`, asLink: true });
             if (this.researchDecideUrl(treeId)) actions.push({ action: 'decideInResearch', label: s.decideInResearch, asLink: true });
         }
-        actions.push({ action: 'acceptUndo', label: s.loadVersion, asLink: true });
+        // The main action when Send again is not offered; a link beside it otherwise.
+        if (foreign) actions.unshift({ action: 'acceptUndo', label: s.loadVersion });
+        else actions.push({ action: 'acceptUndo', label: s.loadVersion, asLink: true });
         return { tone: 'warn', title: s.stateUndone(when(sent?.at)), sub: sub.join(' '), actions };
+    },
+
+    /** The browser a send of the research came from, when another one than this (spec 094 K2.4); '' this one or none said. */
+    researchSendDevice(researchId: string, intake: string): string {
+        return otherDeviceWords(this.researchStatusOf(researchId)?.sends?.find(r => r.intake === intake)?.client);
+    },
+
+    /**
+     * The send taken back was not this tree's own, so it is never written
+     * there again: the research's record of it names another app tree, or
+     * its content (kept here as the research's version once it was written)
+     * hardly names anyone of the research's other kept version
+     * (foreignSendCheck). Not known: as any send taken back.
+     */
+    researchUndoneForeign(treeId: TreeId, link: ResearchLink): boolean {
+        const sent = link.sent;
+        if (sent?.state !== 'undone') return false;
+        const rec = sent.intake ? this.researchStatusOf(link.id)?.sends?.find(r => r.intake === sent.intake) : undefined;
+        if (rec?.tree && rec.tree !== treeId && rec.tree !== link.id) return true;
+        return this.researchKeptSendForeign(treeId, [rec?.sent ?? '', sent.fingerprint]) === true;
     },
 
     /**
@@ -2951,6 +3864,7 @@ export const researchSyncMethods = uiModule({
         // The last write's own count: this one off it (its record there follows at the next ask).
         const lw = st.lastWritten;
         const named = !!lw?.conflictIds?.includes(conflictId);
+        forgetConflictSent(treeId, conflictId);
         patchResearchAutoState(treeId, {
             settledConflicts: { base, ids },
             ...(lw && named ? { lastWritten: { ...lw, conflicts: Math.max(0, (lw.conflicts ?? 0) - 1), conflictIds: lw.conflictIds!.filter(x => x !== conflictId) } } : {}),
@@ -3031,8 +3945,9 @@ export const researchSyncMethods = uiModule({
         const bridge = parseLiveBridge(storedResearchBridge(link.id)?.base);
         if (!bridge) return false;
         let text: string;
+        let images: ReadonlyMap<string, string> | undefined;
         try {
-            text = await fetchGedcomText(bridge.ged);
+            ({ text, images } = await readResearchTreeFile(bridge.ged, this.researchStatusOf(link.id)?.features));
         } catch {
             return false;
         }
@@ -3040,7 +3955,7 @@ export const researchSyncMethods = uiModule({
         if (!header.isStromResearch || header.treeId !== link.id) return false;
         let data: StromData;
         try {
-            data = convertToStrom(parseGedcom(text)).data;
+            data = convertToStrom(parseGedcom(text), { images }).data;
         } catch {
             return false;
         }
@@ -3079,7 +3994,7 @@ export const researchSyncMethods = uiModule({
         if (!changed) return null;
         quietLoading = true;
         try {
-            DataManager.replaceWithSourceData(data);
+            DataManager.replaceWithSourceData(treeId, data);
         } finally {
             quietLoading = false;
         }
@@ -3163,14 +4078,23 @@ export const researchSyncMethods = uiModule({
             pill.className = 'storage-pill research-sync-pill';
             this.closeResearchSyncNote();
         };
-        if (kind === 'none' || !ctx) { hide(); return; }
+        // View mode (spec 153 K1.3): no Send button and no research mark in the toolbar.
+        if (kind === 'none' || !ctx || DataManager.isBrowse()) { hide(); return; }
+        // On a device the computer's state is the tree switcher's second line (094 §3.1): no quiet mark of the
+        // bridge beside it, which would stay green while the computer is away.
+        const quietMarkOff = inDeviceMode();
         const set = (cls: string, html: string, title = ''): void => {
+            const full = html + (note ? `<div class="research-sync-note" role="status">${note.html}</div>` : '');
+            // A button of the bar in its working state or its ✓: redrawn after it (waiting buttons §1.5).
+            if (pill.dataset.html !== full && pill.querySelector('[data-busy="lock"], [data-busy="busy"], [data-busy="done"]')) {
+                if (!pillRedrawTimer) pillRedrawTimer = setTimeout(() => { pillRedrawTimer = null; this.renderResearchSyncPill(); }, 300);
+                return;
+            }
             pill.onclick = null;
             pill.style.display = '';
             pill.className = `storage-pill research-sync-pill ${cls}`;
             if (title) pill.title = title;
             else pill.removeAttribute('title');
-            const full = html + (note ? `<div class="research-sync-note" role="status">${note.html}</div>` : '');
             if (pill.dataset.html !== full) {
                 pill.innerHTML = full;
                 pill.dataset.html = full;
@@ -3184,7 +4108,10 @@ export const researchSyncMethods = uiModule({
             // A send taken back or discarded: in sight however changes go (sent by hand too, B1).
             rejected: { text: state.sent?.state === 'undone'
                 ? [s.pillUndone, this.researchUndoneConflicts(ctx.treeId) > 0 ? s.conflictsN(this.researchUndoneConflicts(ctx.treeId)) : ''].filter(Boolean).join(' · ')
-                : state.sent?.failed ? s.pillFailed : s.pillRejected, button: s.sendAgain, action: 'sendAgain' },
+                : state.sent?.failed ? s.pillFailed : s.pillRejected,
+                // A send taken back that was not this tree's own: its version loads, nothing is sent again (1115).
+                ...(state.sent?.state === 'undone' && this.researchUndoneForeign(ctx.treeId, ctx.link)
+                    ? { button: s.loadVersion, action: 'acceptUndo' } : { button: s.sendAgain, action: 'sendAgain' }) },
             writtenConflicts: { text: [this.researchHeldConflictCount(ctx.treeId, state.sent) > 0
                 ? s.flyConflict(this.researchHeldConflictCount(ctx.treeId, state.sent)) : s.writtenAt(when(researchAutoState(ctx.treeId).lastWritten?.at ?? state.sent?.closedAt)),
                 this.researchConnectionNote(ctx.link.id)?.title ?? ''].filter(Boolean).join(' · '), button: s.showConflicts, action: 'conflicts' },
@@ -3221,7 +4148,7 @@ export const researchSyncMethods = uiModule({
             // round: the pill named by the state, its text hidden, had the button in its middle).
             set('is-warn', `<span class="research-sync-pill-mark" title="${esc(tip)}" aria-hidden="true">!</span>`
                 + `<span class="research-sync-pill-label" title="${esc(tip)}">${esc(w.text)}</span>`
-                + `<button type="button" class="research-sync-pill-send" data-action="${w.action}" onclick="event.stopPropagation(); ${call('researchSyncAction', `'${w.action}'`)}">${this.researchSyncActionLabel(w.action, w.button)}</button>`);
+                + `<button type="button" class="research-sync-pill-send" data-action="${w.action}"${w.action === 'send' || w.action === 'retry' ? showcaseOffAttrs('send', w.button, '', this.researchSyncActionMark(w.action)) : ''} onclick="event.stopPropagation(); ${call('researchSyncAction', `'${w.action}'`)}">${this.researchSyncActionLabel(w.action, w.button)}</button>`);
             pill.onclick = (e) => {
                 if (!(e.target as Element | null)?.closest('button')) this.openResearchSyncMenu();
             };
@@ -3243,7 +4170,7 @@ export const researchSyncMethods = uiModule({
         }
         pill.removeAttribute('aria-live');
         if (kind === 'waitThenLoad') {
-            set('is-wait', '<span class="research-sync-spinner" aria-hidden="true"></span>'
+            set('is-wait', '<i class="busy-spin s12" aria-hidden="true"></i>'
                 + `<span class="research-sync-pill-label" onclick="${call('openResearchSyncMenu')}">${esc(s.waitThenLoad)}</span>`, s.waitThenLoad);
             return;
         }
@@ -3252,6 +4179,7 @@ export const researchSyncMethods = uiModule({
             if (safariBrowser()) { hide(); return; }
             // "Only load from the research": never a Send button — the quiet mark says nothing goes.
             if (researchSendMode(link) === 'off') {
+                if (quietMarkOff) { hide(); return; }
                 const down = kind === 'bridgeDown';
                 const label = down ? s.stateBridgeDown : s.sendOffLine;
                 set('is-send', `<button type="button" class="research-sync-mark" id="research-sync-mark" data-look="${down ? 'ghost' : 'off'}"`
@@ -3261,6 +4189,7 @@ export const researchSyncMethods = uiModule({
             }
             // Nothing to send: the button's place stays (empty), so the toolbar does not move when it comes.
             if (kind !== 'unsent' && kind !== 'notTaken') {
+                if (quietMarkOff) { hide(); return; }
                 // In its place the quiet mark (in step, or the research not running), at the end next to the tree switcher.
                 const down = kind === 'bridgeDown' || kind === 'unsentBridgeDown';
                 // Changes waiting for a research that is not running: their number stays in sight beside the mark (audit 017 a-D6).
@@ -3276,18 +4205,22 @@ export const researchSyncMethods = uiModule({
                     + this.researchSendMoreHtml(true));
                 return;
             }
-            const busy = sendingTree === ctx.treeId;
+            // A send asked by hand keeps the button as it is: its working state is on it (runBusy).
+            const busy = sendingTree === ctx.treeId && !handSend;
             // Split: "Send to research | 3 ⌄", the second part shows who changed (A2).
             const more = this.researchSendMoreHtml(busy);
+            // The showcase (spec 143 K4.1): in sight greyed, a click says why (it goes through the bridge: no mark).
+            const showcase = showcaseOffAttrs('send', s.sendButton, '', researchMarkNone());
             set(`is-send${more.startsWith('<button') ? ' is-split' : ''}`, `<button type="button" class="research-sync-send" id="research-sync-send"${busy ? ' disabled aria-busy="true"' : ''}`
-                + ` title="${esc(s.sendButtonTitle)}" onclick="${call('researchSyncAction', "'send'")}">`
+                + ` title="${esc(s.sendButtonTitle)}"${showcase} onclick="${call('researchSyncAction', "'send'")}">`
                 + (busy
-                    ? `<span class="research-sync-spinner" aria-hidden="true"></span><span>${esc(s.sending)}</span>`
+                    ? `<i class="busy-spin s12" aria-hidden="true"></i><span>${esc(s.sending)}</span>`
                     : `<span class="research-sync-send-long">${esc(s.sendButton)}</span><span class="research-sync-send-short">${esc(s.barSend)}</span>`)
                 + '</button>' + more);
             return;
         }
         // Sent by itself: the mark, always there (the toolbar does not move while a send goes).
+        if (quietMarkOff) { hide(); return; }
         const lw = researchAutoState(ctx.treeId).lastWritten;
         const writtenAt = lw ? s.writtenAt(when(lw.at)) : s.stateInSync;
         let look: 'ring' | 'spin' | 'check' | 'dot' | 'ghost';
@@ -3325,7 +4258,7 @@ export const researchSyncMethods = uiModule({
         }
         set('is-mark', `<button type="button" class="research-sync-mark${count ? ' research-sync-mark--count' : ''}" id="research-sync-mark" data-look="${look}"`
             + ` title="${esc(label)}" aria-label="${esc(label)}" onclick="${call('openResearchSyncMenu')}">`
-            + (look === 'spin' ? '<span class="research-sync-spinner" aria-hidden="true"></span>'
+            + (look === 'spin' ? '<i class="busy-spin s12" aria-hidden="true"></i>'
                 : look === 'check' ? '<span class="research-sync-mark-check" aria-hidden="true">✓</span>'
                 : `<span class="research-sync-mark-${look}" aria-hidden="true"></span>`)
             + markCount(count) + '</button>');
@@ -3334,6 +4267,13 @@ export const researchSyncMethods = uiModule({
     },
 
     /** The pill (its state, the mark): the research menu, focus back here when it closes. */
+    /** "Find out" after a page closed mid-write: the bridge asked now, its state shown in the research menu. */
+    async researchFindOutAfterLeave(): Promise<void> {
+        await this.pollResearchBridge({ reschedule: false });
+        this.refreshResearchSyncUi();
+        if (this.researchSyncLink()) this.openResearchSyncMenu();
+    },
+
     openResearchSyncMenu(): void {
         this.closeResearchSyncNote();
         if (this.isResearchMenuOpen()) {
@@ -3348,18 +4288,20 @@ export const researchSyncMethods = uiModule({
     },
 
     /** The note under the mark: a send by itself left a new conflict. */
-    showResearchConflictNote(conflicts: number, persons: readonly PersonId[]): void {
+    showResearchConflictNote(conflicts: number, persons: readonly PersonId[], devices: ConflictDeviceWords | null = null): void {
         const s = strings.sync;
         const one = persons.length === 1 ? DataManager.getPerson(persons[0]) : null;
         const name = one ? shownNameOrEmpty(one) : '';
+        // Between two sends of two devices (spec 094 K2.4): the pair after the count.
+        const said = [s.flyConflict(conflicts), devices ? conflictDevicePairLine(devices) : ''].filter(Boolean);
         // No room for the note under the mark: a toast says it, with the way to the conflicts.
         if (!toolbarWide()) {
-            this.showToast(s.flyConflict(conflicts), CONFLICT_NOTE_MS,
+            this.showToast(said.join('. '), CONFLICT_NOTE_MS,
                 { action: { label: name || s.showConflicts, run: () => this.researchShowConflicts([...persons]) } });
             return;
         }
         const ids = JSON.stringify(persons).replace(/"/g, '&quot;');
-        this.setResearchSyncNote('conflict', `<span class="research-sync-note-text">${esc(s.flyConflict(conflicts))}</span>`
+        this.setResearchSyncNote('conflict', `<span class="research-sync-note-text">${esc(said.join('. '))}</span>`
             + `<button type="button" class="research-sync-note-link" onclick="${call('researchShowConflicts', ids)}">${esc(name || s.showConflicts)} ›</button>`
             + `<button type="button" class="research-sync-note-x" aria-label="${esc(strings.buttons.close)}" onclick="${call('closeResearchSyncNote')}">&times;</button>`,
         CONFLICT_NOTE_MS);

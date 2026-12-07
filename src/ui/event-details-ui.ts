@@ -38,7 +38,9 @@ export function offeredDetails(type: LifeEventType | 'marriage'): DetailKey[] {
         case 'birth':
         case 'baptism':
         case 'residence': return ['address'];
-        case 'marriage': return ['age', 'address'];
+        case 'marriage':
+        // A census lists the person's age and the house they lived in.
+        case 'census': return ['age', 'address'];
         default: return [];
     }
 }
@@ -105,6 +107,22 @@ export function eventDetailLine(d: { cause?: string; age?: string; address?: str
         d.cause?.trim() ?? '',
         age ? (recordedWords ? strings.fields.ageRecorded(age) : age) : '',
         d.address?.trim() ?? '',
+    ].filter(Boolean).join(' · ');
+}
+
+/**
+ * eventDetailLine as HTML, its parts escaped: `addressHtml` may draw the address its own way (a house of the
+ * tree as a link to it, spec 030 §5); null keeps it as text.
+ */
+export function eventDetailLineHtml(d: { cause?: string; age?: string; address?: string } | undefined,
+    recordedWords = false, addressHtml?: (address: string) => string | null): string {
+    if (!d) return '';
+    const age = d.age?.trim();
+    const address = d.address?.trim() ?? '';
+    return [
+        escapeHtml(d.cause?.trim() ?? ''),
+        age ? escapeHtml(recordedWords ? strings.fields.ageRecorded(age) : age) : '',
+        address ? (addressHtml?.(address) ?? escapeHtml(address)) : '',
     ].filter(Boolean).join(' · ');
 }
 

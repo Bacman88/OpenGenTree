@@ -3,7 +3,7 @@ import { openApp, seedTree } from './helpers.js';
 
 /**
  * The kinds of a card's tabs (GitHub #4, round 2): the look says what a
- * click does — in place (▸/▾, round), focus (◎, squarer, a toast with ↩
+ * click does — in place (▸/▾, rounded corners), focus (◎, square corners, a toast with ↩
  * after it), jump (↗ after the word, no shadow). A sister's husband (married
  * in) whose parents and brother are out of view carries one "◎ family" tab;
  * the menu marks its rows the same way. (An ancestor of the line at the edge
@@ -15,7 +15,12 @@ const cardOf = (page: Page, id: string) => page.locator(`#tree-canvas .person-ca
 const rowOf = (page: Page, id: string) => cardOf(page, id).locator(':scope > .edge-top-right');
 const focusOf = (page: Page) => page.evaluate(() => window.Strom.TreeRenderer.getFocusPersonId());
 
+/**
+ * The page runs on Playwright's clock (it ticks as ever): the times of the toasts (a message's,
+ * the focus toast's 5 s, the 3 s a toast to be read stands) pass by `runFor`.
+ */
 async function setup(page: Page): Promise<void> {
+    await page.clock.install();
     await page.setViewportSize({ width: 1440, height: 900 });
     await openApp(page);
     await seedTree(page, {
@@ -38,7 +43,7 @@ async function startView(page: Page): Promise<void> {
     await expect(cardOf(page, 'g1')).toBeVisible();
     await expect(cardOf(page, 'gg1')).toHaveCount(0);
     await page.evaluate(() => window.Strom.ZoomPan.centerOnPerson('g1' as never));
-    await page.waitForTimeout(400);
+    await page.clock.runFor(400);
 }
 
 test('parents and a brother out of view: one "◎ family" tab in the focus look, its bubble by group and what a click does', async ({ page }) => {
@@ -51,8 +56,8 @@ test('parents and a brother out of view: one "◎ family" tab in the focus look,
     await expect(family).toHaveAttribute('aria-label', 'Focus on Wolfbrecht Zwolbrack and show the family');
     // No separate parents or siblings tab beside it
     await expect(rowOf(page, 'g1').locator('.branch-tab')).toHaveCount(1);
-    // The squarer shape of a focus
-    expect(await family.evaluate(el => getComputedStyle(el).borderTopLeftRadius)).toBe('4px');
+    // The square corners of a focus (an in-place tab's are rounded: below)
+    expect(await family.evaluate(el => getComputedStyle(el).borderTopLeftRadius)).toBe('0px');
     await family.hover();
     const bubble = family.locator('.badge-tooltip');
     await expect(bubble).toBeVisible();
@@ -60,7 +65,7 @@ test('parents and a brother out of view: one "◎ family" tab in the focus look,
     await expect(bubble.locator('.badge-tooltip-group')).toHaveText(['Parents', 'Siblings']);
     await expect(bubble.locator('.badge-tooltip-name')).toHaveText(['Arbogast Zwolbrack', 'Adelgunde Zwolbrack', 'Sigwulf Zwolbrack']);
     await expect(bubble.locator('.badge-tooltip-body')).toHaveText('Family of origin: outside this view.');
-    await expect(bubble.locator('.badge-tooltip-action')).toHaveText('A click rebuilds the tree around Wolfbrecht Zwolbrack; ↩ returns to the previous view.');
+    await expect(bubble.locator('.badge-tooltip-action')).toHaveText('A click rebuilds the tree around Wolfbrecht Zwolbrack; ↩\uFE0E returns to the previous view.');
 });
 
 test('a click on "◎ family" focuses with a toast; "↩ Back" returns to the previous focus and view', async ({ page }) => {
@@ -74,7 +79,7 @@ test('a click on "◎ family" focuses with a toast; "↩ Back" returns to the pr
     await expect(toast.locator('.focus-toast-name')).toHaveText('Wolfbrecht Zwolbrack');
     await expect(page.locator('#focus-toast')).toHaveAttribute('aria-live', 'polite');
     const back = toast.getByRole('button', { name: 'Return to the previous view' });
-    await expect(back).toHaveText('↩ Back');
+    await expect(back).toHaveText('Back');
     await back.click();
     await expect.poll(() => focusOf(page)).toBe('c');
     await expect(toast).toHaveCount(0);
@@ -93,9 +98,10 @@ test('the toast goes at the next click in the tree, and after 5 s', async ({ pag
     await rowOf(page, 'g1').locator('.branch-tab.kind-focus').click();
     await expect(toast).toBeVisible();
     await page.mouse.move(8, 450);
-    await page.waitForTimeout(3000);
+    await page.clock.runFor(3000);
     await expect(toast).toBeVisible();
-    await expect(toast).toHaveCount(0, { timeout: 5000 });
+    await page.clock.runFor(2500);
+    await expect(toast).toHaveCount(0);
 });
 
 test('"Focus" in the menu focuses without the toast; the menu marks its rows by kind', async ({ page }) => {
@@ -108,7 +114,7 @@ test('"Focus" in the menu focuses without the toast; the menu marks its rows by 
     await expect(focusRow).toHaveText('Focus');
     await focusRow.click();
     await expect.poll(() => focusOf(page)).toBe('g1');
-    await page.waitForTimeout(300);
+    await page.clock.runFor(300);
     await expect(page.locator('#focus-toast .focus-toast-box')).toHaveCount(0);
 });
 
@@ -141,6 +147,15 @@ test('a married-in husband with children out of view: "◎ family" before "▸ c
     await expect(tabs.nth(1)).toHaveClass(/children-tab/);
     await expect(tabs.nth(1)).toHaveClass(/kind-place/);
     await expect(tabs.nth(1).locator('.pill-glyph')).toHaveText('▸');
+    // The corners tell the kind: square for a focus, rounded (no pill) in place
+    const corner = (i: number) => tabs.nth(i).evaluate(el => {
+        const cs = getComputedStyle(el);
+        return { r: parseFloat(cs.borderTopLeftRadius), h: el.getBoundingClientRect().height };
+    });
+    expect((await corner(0)).r).toBe(0);
+    const place = await corner(1);
+    expect(place.r).toBeGreaterThan(0);
+    expect(place.r).toBeLessThan(place.h / 2);
 });
 
 /**
@@ -189,8 +204,11 @@ test.describe('a toast over a bubble', () => {
 
     test('a toast coming while a bubble is open where it stands: above the bubble, 8 px over its top edge; the bubble open; back at its place when the bubble closes (round 6 §44)', async ({ page }) => {
         await setup(page);
-        await page.evaluate(() => window.Strom.UI.showToast('Saved', 800));
+        // Its place, read while it stands: the clock also runs in real time, and a loaded machine let a
+        // toast of 800 ms go before it was read. Gone on the clock afterwards.
+        await page.evaluate(() => window.Strom.UI.showToast('Saved', 10000));
         const own = await settledRect(page, '.toast.show');
+        await page.clock.runFor(10400);
         await expect(page.locator('.toast')).toHaveCount(0, { timeout: 3000 });
         const family = rowOf(page, 'g1').locator('.branch-tab.kind-focus');
         await family.hover();
@@ -214,8 +232,11 @@ test.describe('a toast over a bubble', () => {
     test('reduced motion: the toast stands over the bubble and back at once, no glide (round 6 §44)', async ({ page }) => {
         await page.emulateMedia({ reducedMotion: 'reduce' });
         await setup(page);
-        await page.evaluate(() => window.Strom.UI.showToast('Saved', 800));
+        // Its place, read while it stands: the clock also runs in real time, and a loaded machine let a
+        // toast of 800 ms go before it was read. Gone on the clock afterwards.
+        await page.evaluate(() => window.Strom.UI.showToast('Saved', 10000));
         const own = await settledRect(page, '.toast.show');
+        await page.clock.runFor(10400);
         await expect(page.locator('.toast')).toHaveCount(0, { timeout: 3000 });
         const family = rowOf(page, 'g1').locator('.branch-tab.kind-focus');
         await family.hover();
@@ -302,6 +323,7 @@ test.describe('a toast over a bubble', () => {
         await family.hover();
         await expect(bubble).toBeVisible();
         await expect.poll(() => seen(page, 'body > .toast')).toBe(false);
+        await page.clock.runFor(3000);
         await expect(page.locator('body > .toast')).toHaveCount(0, { timeout: 4000 });
         await page.mouse.move(8, 450);
         await expect(bubble).toBeHidden();
@@ -310,8 +332,11 @@ test.describe('a toast over a bubble', () => {
 
     test('a press on the toast over the bubble leaves the bubble open: the toast stays under the finger', async ({ page }) => {
         await setup(page);
-        await page.evaluate(() => window.Strom.UI.showToast('Saved', 800));
+        // Its place, read while it stands: the clock also runs in real time, and a loaded machine let a
+        // toast of 800 ms go before it was read. Gone on the clock afterwards.
+        await page.evaluate(() => window.Strom.UI.showToast('Saved', 10000));
         const own = await settledRect(page, '.toast.show');
+        await page.clock.runFor(10400);
         await expect(page.locator('.toast')).toHaveCount(0, { timeout: 3000 });
         const family = rowOf(page, 'g1').locator('.branch-tab.kind-focus');
         await family.hover();
@@ -330,7 +355,7 @@ test.describe('a toast over a bubble', () => {
         /** A long press on the element (a tab: its bubble). */
         async function hold(page: Page, el: ReturnType<Page['locator']>): Promise<void> {
             for (const type of ['touchstart', 'touchend'] as const) {
-                if (type === 'touchend') await page.waitForTimeout(700);
+                if (type === 'touchend') await page.clock.runFor(700);
                 await el.evaluate((e: HTMLElement, kind) => {
                     const r = e.getBoundingClientRect();
                     const t = new Touch({ identifier: 1, target: e, clientX: r.x + r.width / 2, clientY: r.y + r.height / 2 });
@@ -344,9 +369,12 @@ test.describe('a toast over a bubble', () => {
             await setup(page);
             await page.setViewportSize({ width: 390, height: 844 });
             await page.evaluate(() => window.Strom.ZoomPan.centerOnPerson('g1' as never));
-            await page.waitForTimeout(400);
-            await page.evaluate(() => window.Strom.UI.showToast('Saved', 800));
+            await page.clock.runFor(400);
+            // Its place, read while it stands: the clock also runs in real time, and a loaded machine let a
+            // toast of 800 ms go before it was read. Gone on the clock afterwards.
+            await page.evaluate(() => window.Strom.UI.showToast('Saved', 10000));
             const own = await settledRect(page, '.toast.show');
+            await page.clock.runFor(10400);
             await expect(page.locator('.toast')).toHaveCount(0, { timeout: 3000 });
             const family = rowOf(page, 'g1').locator('.branch-tab.kind-focus');
             await hold(page, family);
@@ -429,7 +457,7 @@ test.describe('a toast over a bubble', () => {
         await setup(page);
         await page.setViewportSize({ width: 844, height: 390 });
         await page.evaluate(() => window.Strom.ZoomPan.centerOnPerson('g1' as never));
-        await page.waitForTimeout(400);
+        await page.clock.runFor(400);
         await rowOf(page, 'g1').locator('.branch-tab.kind-focus').click();
         await expect.poll(() => focusOf(page)).toBe('g1');
         const toast = page.locator('#focus-toast .focus-toast-box');
@@ -479,12 +507,13 @@ test.describe('one toast at a time', () => {
         const box = page.locator('#focus-toast .focus-toast-box');
         const boxRect = (await box.boundingBox())!;
         await page.evaluate(() => window.Strom.UI.showToast('Saved', 10000));
+        await page.clock.runFor(3000); // the focus toast stands its 3 s to be read, then the message comes
         const message = page.locator('body > .toast');
         await expect(message).toBeVisible();
         await expect(box).toBeHidden();
         await expect(message).toContainText('Saved');
         const back = message.getByRole('button', { name: 'Return to the previous view' });
-        await expect(back).toHaveText('↩ Back');
+        await expect(back).toHaveText('Back');
         await expect.poll(() => toastsOnScreen(page)).toBe(1);
         // At the focus toast's place (its bottom edge)
         await expect.poll(async () => {
@@ -500,8 +529,9 @@ test.describe('one toast at a time', () => {
     test('the undo pill takes the focus toast\'s place as well', async ({ page }) => {
         await focusWithToast(page);
         await page.evaluate(() => window.Strom.UI.showUndoToast('adding Wolfbrecht'));
+        await page.clock.runFor(3000); // the focus toast stands its 3 s to be read, then the pill comes
         const pill = page.locator('body > .undo-toast');
-        await expect(pill.locator('.focus-toast-back')).toHaveText('↩ Back');
+        await expect(pill.locator('.focus-toast-back')).toHaveText('Back');
         await expect(page.locator('#focus-toast .focus-toast-box')).toBeHidden();
         await expect.poll(() => toastsOnScreen(page)).toBe(1);
     });
@@ -510,8 +540,9 @@ test.describe('one toast at a time', () => {
         await focusWithToast(page);
         await page.evaluate(() => window.Strom.UI.showUndoToast('adding Wolfbrecht'));
         await page.evaluate(() => window.Strom.UI.showToast('Saved', 10000));
+        await page.clock.runFor(3000); // the focus toast stands its 3 s to be read, then the message comes
         const message = page.locator('body > .toast');
-        await expect(message.locator('.undo-toast-btn, .focus-toast-back')).toHaveText(['Undo', '↩ Back']);
+        await expect(message.locator('.undo-toast-btn, .focus-toast-back')).toHaveText(['Undo', 'Back']);
         await expect(page.locator('body > .undo-toast')).toBeHidden();
         await expect.poll(() => toastsOnScreen(page)).toBe(1);
     });
@@ -519,9 +550,12 @@ test.describe('one toast at a time', () => {
     test('"↩ Back" leaves the message when the focus toast\'s time runs out; the message runs its own time', async ({ page }) => {
         await focusWithToast(page);
         await page.evaluate(() => window.Strom.UI.showToast('Saved', 9000));
+        await page.clock.runFor(3000); // the focus toast stands its 3 s to be read, then the message comes
         const message = page.locator('body > .toast');
         await expect(message.locator('.focus-toast-back')).toHaveCount(1);
-        await expect(message.locator('.focus-toast-back')).toHaveCount(0, { timeout: 6000 });
+        // The focus toast's 5 s run out (the message's own 9 s not)
+        await page.clock.runFor(5000);
+        await expect(message.locator('.focus-toast-back')).toHaveCount(0);
         await expect(message).toBeVisible();
         await expect(message).toHaveText('Saved');
         await expect(page.locator('#focus-toast .focus-toast-box')).toHaveCount(0);
@@ -530,10 +564,12 @@ test.describe('one toast at a time', () => {
     test('a message gone before the focus toast\'s time gives the focus toast back with "↩ Back"', async ({ page }) => {
         await focusWithToast(page);
         await page.evaluate(() => window.Strom.UI.showToast('Saved', 800));
+        await page.clock.runFor(3000); // the focus toast stands its 3 s to be read, then the message comes
         await expect(page.locator('body > .toast .focus-toast-back')).toHaveCount(1);
+        await page.clock.runFor(1000); // the message's 800 ms
         const box = page.locator('#focus-toast .focus-toast-box');
         await expect(box).toBeVisible({ timeout: 3000 });
-        await expect(box.locator('.focus-toast-back')).toHaveText('↩ Back');
+        await expect(box.locator('.focus-toast-back')).toHaveText('Back');
         await expect.poll(() => toastsOnScreen(page)).toBe(1);
     });
 
@@ -541,7 +577,7 @@ test.describe('one toast at a time', () => {
         await setup(page);
         await page.setViewportSize({ width: 844, height: 390 });
         await page.evaluate(() => window.Strom.ZoomPan.centerOnPerson('g1' as never));
-        await page.waitForTimeout(400);
+        await page.clock.runFor(400);
         await rowOf(page, 'g1').locator('.branch-tab.kind-focus').click();
         await expect.poll(() => focusOf(page)).toBe('g1');
         await page.mouse.move(400, 200);
@@ -549,6 +585,7 @@ test.describe('one toast at a time', () => {
         await expect(box).toBeVisible();
         const b = (await box.boundingBox())!;
         await page.evaluate(() => window.Strom.UI.showToast('Saved', 10000));
+        await page.clock.runFor(3000); // the focus toast stands its 3 s to be read, then the message comes
         const message = page.locator('body > .toast');
         await expect(message.locator('.focus-toast-back')).toHaveCount(1);
         await expect(message).toHaveClass(/at-focus-toast/);

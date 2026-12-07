@@ -19,7 +19,8 @@ import { displayYear, formatFlexDate } from '../dates.js';
 import { gedcomTagEventType } from '../ged-parser.js';
 import { excerptFromDataUrl } from '../excerpts.js';
 import { cropToJpeg } from './crop-editor.js';
-import { ReadEntry, ReadPerson, ReadResult, ReadPage, ReadRegion, readDocYear } from '../research-read.js';
+import { ReadEntry, ReadPerson, ReadResult, ReadPage, ReadRegion, readDocYear, unmarkedText } from '../research-read.js';
+import { lineMarksHtml } from './read-result-view.js';
 import { entryName } from '../read-result.js';
 import {
     ProposeState, ProposeChoice, ProposeItem, initialPropose, carryPropose, proposeItems, proposeCounts, linkAdditions,
@@ -28,6 +29,7 @@ import {
 import { researchSendMode } from './research-sync-ui.js';
 import { readDialogState, readCropHtml, regionStyle } from './read-document-ui.js';
 import { uiModule } from './module.js';
+import { barHtml } from './prog-bar.js';
 
 const SECOND_KEY = 'read.secondBeforeApply';
 
@@ -221,7 +223,8 @@ export const readProposeMethods = uiModule({
         const t = strings.read;
         const data = DataManager.getData();
         const entry = sel.entry;
-        const parts: string[] = [];
+        // The readers read different kinds of entry (`read.kinds`): said over the suggestion, before anything is written.
+        const parts: string[] = [this.readKindsNoteHtml(sel.result)];
         if (s.second) {
             const live = this.readLiveOf(s.readId);
             // The second reader makes two (a bridge may still say one before it starts).
@@ -231,11 +234,11 @@ export const readProposeMethods = uiModule({
             const sub = [step, t.readersDone(done, readers)].filter(Boolean).join(' · ');
             parts.push(`<div class="read-p-progress" role="status">
                     <span class="read-p-progress-text">${esc(t.secondReading)}<span class="read-p-progress-sub">${esc(sub)}</span></span>
-                    <span class="batch-bar read-bar" role="progressbar" aria-valuemin="0" aria-valuemax="${readers}" aria-valuenow="${done}" aria-label="${esc(t.readersDone(done, readers))}"><span style="width:${Math.round(done / readers * 100)}%"></span></span>
+                    ${barHtml(done / readers, { cls: 'read-bar', attrs: `role="progressbar" aria-valuemin="0" aria-valuemax="${readers}" aria-valuenow="${done}" aria-label="${esc(t.readersDone(done, readers))}"` })}
                     <button type="button" class="secondary read-cancel" data-act="cancel"${s.busy ? ' disabled' : ''}>${esc(t.cancel)}</button>
                 </div>`);
         } else if (this.readSecondOffered()) {
-            parts.push(`<label class="read-p-second${secondOn ? ' is-on' : ''}">
+            parts.push(`<label class="read-p-second sel-opt${secondOn ? ' is-on' : ''}">
                     <input type="checkbox" id="read-p-second" data-act="p-second"${secondOn ? ' checked' : ''}>
                     <span class="read-p-second-text"><strong>${esc(t.second)}</strong><span>${esc(t.secondSub)}</span></span>
                 </label>`);
@@ -265,7 +268,7 @@ export const readProposeMethods = uiModule({
         const said = variantsText(variants, { word: t.variantRole, name: code => t.roles[code] || code });
         let main = '';
         if (c.choice === 'skip') {
-            main = `<span class="read-p-line"><span class="read-p-name">${esc(readName(p) || p.written)}</span> <span class="read-p-muted">· ${esc(t.skipped)}</span></span>`;
+            main = `<span class="read-p-line"><span class="read-p-name">${esc(readName(p) || unmarkedText(p.written))}</span> <span class="read-p-muted">· ${esc(t.skipped)}</span></span>`;
         } else if (c.choice === 'new') {
             const field = (key: 'given' | 'surname', label: string): string => {
                 const unsure = p.uncertain.includes(key) && !c.edited[key];
@@ -306,17 +309,17 @@ export const readProposeMethods = uiModule({
             main += `<span class="read-p-variants${fresh ? ' is-fresh' : ''}">${esc(t.readersSay(said))}</span>`;
         }
         const seg = (choice: ProposeChoice, label: string): string =>
-            `<button type="button" role="radio" class="read-p-seg-btn${c.choice === choice ? ' is-on' : ''}" aria-checked="${c.choice === choice}"`
+            `<button type="button" role="radio" class="read-p-seg-btn sel-opt${c.choice === choice ? ' is-on' : ''}" data-sel-form="seg" aria-checked="${c.choice === choice}"`
             + ` data-act="p-choice" data-ref="${esc(p.ref)}" data-choice="${choice}">${esc(label)}</button>`;
         const linkLabel = c.choice !== 'link' && !c.candidate ? `${t.choiceLink}…` : t.choiceLink;
         const who = readName(p) || role;
         return `<div class="read-p-card is-${c.choice}${fresh ? ' has-fresh' : ''}" data-ref="${esc(p.ref)}">
                     <span class="read-p-crop" aria-hidden="true">${crop}</span>
                     <div class="read-p-main">
-                        <span class="read-p-head"><span class="read-p-role">${esc(role)}</span>${p.written ? `<span class="read-p-written">${esc(p.written)}</span>` : ''}</span>
+                        <span class="read-p-head"><span class="read-p-role">${esc(role)}</span>${p.written ? `<span class="read-p-written">${lineMarksHtml(p.written, 0, [], '')}</span>` : ''}</span>
                         ${main}
                     </div>
-                    <div class="read-p-seg" role="radiogroup" aria-label="${esc(t.choiceGroup(who))}">${seg('new', t.choiceNew)}${seg('link', linkLabel)}${seg('skip', t.choiceSkip)}</div>
+                    <div class="read-p-seg sel-seg" role="radiogroup" aria-label="${esc(t.choiceGroup(who))}">${seg('new', t.choiceNew)}${seg('link', linkLabel)}${seg('skip', t.choiceSkip)}</div>
                 </div>`;
     },
 
@@ -360,7 +363,7 @@ export const readProposeMethods = uiModule({
             if (tree) return shownName(tree);
         }
         if (c.choice === 'new') return [c.given, c.surname].filter(Boolean).join(' ') || readName(p);
-        return readName(p) || p.written;
+        return readName(p) || unmarkedText(p.written);
     },
 
     /** An event or relationship row. */

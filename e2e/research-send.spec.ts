@@ -91,8 +91,9 @@ test.describe('send changes back to the research', () => {
         await expect(dialog(page)).toContainText('Send the changes of the tree “Fíškovi” to the research “Fíškovi”?');
         expect(posts).toHaveLength(0);   // nothing goes before the confirmation
         await dialog(page).getByRole('button', { name: 'Send' }).click();
-        await expect(dialog(page)).toContainText('Sent. Confirm the changes in the research');
-        await dialog(page).getByRole('button', { name: 'OK' }).click();
+        // The result in the send's progress toast, no dialog to dismiss (waiting buttons §2.3).
+        await expect(page.locator('.toast--progress')).toContainText('Sent. Confirm the changes in the research');
+        await expect(dialog(page)).not.toHaveClass(/active/);
         await done;
 
         expect(posts).toHaveLength(1);
@@ -129,26 +130,27 @@ test.describe('send changes back to the research', () => {
         await expect.poll(() => cancels).toEqual(['unchanged', 'cancelled']);
     });
 
-    test('several tied trees: the user picks one (the open tree suggested); only that one is sent', async ({ page }) => {
+    test('a copy of the tree is no tree of the research: the send link sends the original, never the copy', async ({ page }) => {
         await openResearch(page, true);
         const firstId = await page.evaluate(() => window.Strom.TreeManager.getActiveTreeId());
-        await page.evaluate((id) => window.Strom.TreeManager.duplicateTree(id, 'Fíškovi – pokus'), firstId);
-        const trees = await page.evaluate(() => window.Strom.TreeManager.getTrees());
-        expect(trees.find((t: any) => t.name === 'Fíškovi – pokus').research.copy).toBe(true);
+        const copyId = await page.evaluate((id) => window.Strom.TreeManager.duplicateTree(id, 'Fíškovi – pokus'), firstId);
+        const copy = await page.evaluate((id) => window.Strom.TreeManager.getTreeMetadata(id), copyId);
+        expect(copy.research).toBeUndefined();
+        expect(copy.copyOf).toEqual({ treeId: firstId, name: 'Fíškovi' });
+        // Even with the copy open, the link offers no pick: the tree that takes the research's updates is sent.
+        await page.evaluate((id) => window.Strom.UI.switchToTree(id), copyId);
+        await expect(page.locator('.tree-switcher-btn .tree-name')).toHaveText('Fíškovi – pokus');
         const { posts } = await bridge(page);
 
         const done = send(page);
-        await expect(dialog(page)).toContainText('Several trees in the app come from the research');
-        const buttons = dialog(page).locator('#confirm-buttons button');
-        await expect(buttons.last()).toContainText('Fíškovi (changed');   // the open tree, primary
-        await dialog(page).getByRole('button', { name: /Fíškovi – pokus/ }).click();
-        await expect(dialog(page)).toContainText('the tree “Fíškovi – pokus”');
-        // The tree being sent is the one on screen behind the dialog.
-        await expect(page.locator('.tree-switcher-btn .tree-name')).toHaveText('Fíškovi – pokus');
+        await expect(dialog(page)).toContainText('the tree “Fíškovi”');
+        await expect(dialog(page)).not.toContainText('Fíškovi – pokus');
         await dialog(page).getByRole('button', { name: 'Send' }).click();
-        await dialog(page).getByRole('button', { name: 'OK' }).click();
+        await expect(page.locator('.toast--progress')).toContainText('Sent.');
         await done;
         expect(posts).toHaveLength(1);
+        expect(posts[0].body).toContain(`1 _STROM_APP_TREE ${firstId}`);
+        expect(posts[0].body).not.toContain(copyId);
     });
 
     test('no tree of this research; a refusal shows the reason; a foreign address is refused', async ({ page }) => {
@@ -165,14 +167,15 @@ test.describe('send changes back to the research', () => {
         await bridge(page, { status: 409, body: { error: 'Výzkum mezitím změnil jiný agent' } });
         const refused = send(page);
         await dialog(page).getByRole('button', { name: 'Send' }).click();
-        await expect(dialog(page)).toContainText('The research did not accept the changes: Výzkum mezitím změnil jiný agent');
-        await dialog(page).getByRole('button', { name: 'OK' }).click();
+        await expect(page.locator('.toast--progress')).toContainText('The research did not accept the changes: Výzkum mezitím změnil jiný agent');
+        await expect(page.locator('.toast--progress').getByRole('button', { name: 'Export GEDCOM' })).toBeVisible();
         await refused;
 
         let requested = false;
         await page.route('**/evil.com/**', (route) => { requested = true; return route.abort(); });
         await page.evaluate(() => window.Strom.UI.sendChangesToResearch('https://evil.com/steal'));
-        await expect(page.locator('.toast')).toContainText('on this computer');
+        // The message (the refused send's toast stands beside it until this one takes its place).
+        await expect(page.locator('.toast:not(.toast--progress)')).toContainText('on this computer');
         expect(requested).toBe(false);
     });
 
@@ -183,7 +186,7 @@ test.describe('send changes back to the research', () => {
         await expect(dialog(page)).toContainText('Send the changes of the tree “Fíškovi”');
         expect(page.url()).not.toContain('send=');
         await dialog(page).getByRole('button', { name: 'Send' }).click();
-        await expect(dialog(page)).toContainText('Sent.');
+        await expect(page.locator('.toast--progress')).toContainText('Sent.');
         expect(posts).toHaveLength(1);
     });
 
@@ -208,7 +211,7 @@ test.describe('send changes back to the research', () => {
             .__launch({ targetURL: `${location.origin}/strom.html?send=${encodeURIComponent(b)}`, files: [] }), BRIDGE);
         await expect(dialog(page)).toContainText('Send the changes of the tree “Fíškovi”');
         await dialog(page).getByRole('button', { name: 'Send' }).click();
-        await expect(dialog(page)).toContainText('Sent.');
+        await expect(page.locator('.toast--progress')).toContainText('Sent.');
         expect(posts).toHaveLength(1);
     });
 
@@ -248,14 +251,15 @@ test.describe('send changes back to the research', () => {
         ]);
         expect(JSON.parse(readFileSync(await redacted.path(), 'utf-8')).research).toBeUndefined();
 
-        // Importing the faithful file makes a tree tied as a copy (the original still takes updates).
+        // Importing the faithful file while the original is here makes a copy of it without research (one research, one tree).
         await page.locator('#file-input').setInputFiles({ name: 'back.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(json)) });
         const imp = page.locator('#import-tree-modal');
         await imp.locator('#import-tree-name').fill('Z jiného počítače');
         await imp.getByRole('button', { name: 'Import' }).click();
         await expect(imp).toBeHidden();
-        const tied = await page.evaluate(() => window.Strom.TreeManager.getActiveTreeMetadata().research);
-        expect(tied).toMatchObject({ id: UUID, head: HEAD, copy: true });
+        const meta = await page.evaluate(() => window.Strom.TreeManager.getActiveTreeMetadata());
+        expect(meta.research).toBeUndefined();
+        expect(meta.copyOf).toMatchObject({ name: 'Fíškovi' });
         // Stored tree data never carries the field.
         const stored = await page.evaluate(() => (window.Strom.DataManager.getData() as any).research);
         expect(stored).toBeUndefined();
@@ -308,8 +312,9 @@ test.describe('where the tree menu offers it', () => {
         await expect(page.locator('#research-menu-row')).toBeHidden();
         await page.locator('#research-menu-btn').click();
         const items = page.locator('#research-menu .tree-switcher-action:not(.research-item-more)');
-        // The tree came from a research: it can be started (the research not known here: the way to install it too, under "Other actions").
-        await expect(items).toHaveText(['Start the research', 'Send changes', 'Connect phone…', 'Not installed? Install…']);
+        // The overview first (spec 057 §7.1); the tree came from a research: it can be started (the research not known here:
+        // the way to install it too, under "Other actions").
+        await expect(items).toHaveText(['Research overview', 'Start the research', 'Send changes', 'Connect phone…', 'Not installed? Install…']);
         await expect(page.locator('#research-menu-more #research-item-install')).toBeHidden();
         await expect(page.locator('#research-menu-foot')).toBeVisible();
         await page.locator('#research-item-send').click();

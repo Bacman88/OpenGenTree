@@ -39,3 +39,47 @@ describe('a cited fact: person and fact joined by the language\'s dash', () => {
         }
     });
 });
+
+describe('the help mark of "Awaiting action" (1105)', () => {
+    it('pl names the section as the overview\'s heading does', () => {
+        const pl = getStringsForLang('pl');
+        expect(pl.help.topics.waiting).toBe(pl.research.waiting);
+        expect(pl.help.topics.waiting).toBe('Czeka na załatwienie');
+    });
+
+    it('every language names the section as the overview\'s heading does', () => {
+        for (const lang of ['cs', 'en', 'de', 'pl'] as const) {
+            const t = getStringsForLang(lang);
+            expect(t.help.topics.waiting, lang).toBe(t.research.waiting);
+        }
+        expect(getStringsForLang('en').help.topics.waiting).toBe('Awaiting action');
+        expect(getStringsForLang('de').help.topics.waiting).toBe('Wartet auf Bearbeitung');
+    });
+});
+
+describe('the Table names the research as the rest of the app does (spec 073)', () => {
+    /** Every text of a branch of strings, the functions called with sample arguments. */
+    const textsOf = (v: unknown, out: string[] = []): string[] => {
+        if (typeof v === 'string') out.push(v);
+        else if (typeof v === 'function') {
+            try { textsOf((v as (...a: unknown[]) => unknown)(2, 'X', 'Y', 'Z'), out); } catch { /* a text that wants other arguments */ }
+        } else if (v && typeof v === 'object') for (const x of Object.values(v)) textsOf(x, out);
+        return out;
+    };
+
+    it('pl: "Badanie" in the singular; the Table\'s group "Czeka na decyzję" (en "Awaiting decision"), not the panel\'s name', () => {
+        const pl = getStringsForLang('pl');
+        const t = pl.table;
+        expect(t.group.research).toBe('Badanie');
+        expect(t.res.block).toBe('Badanie');
+        expect(t.res.view.research).toBe('Badanie');
+        expect(t.views.research).toBe('Badanie');
+        expect(t.col.rSum).toBe('Badanie');
+        expect(t.col.rWait).toBe('Czeka na decyzję');
+        expect(t.chip.rWait).toBe('Czeka na decyzję');
+        expect(t.res.bub.waitTitle(3)).toBe('Czeka na decyzję · 3');
+        expect(t.res.bub.waitingPanel).toBe(`${pl.research.waiting} ›`);
+        const plural = textsOf(t).filter(x => /Badania\b|badań|badaniach|badaniami|czekają/u.test(x));
+        expect(plural).toEqual([]);
+    });
+});

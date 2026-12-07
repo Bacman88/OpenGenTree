@@ -12,22 +12,29 @@
  * are `data-sp-open` buttons in the app's window (pageSetSectionHtml).
  */
 
+import { unionSign } from './union-sign.js';
 import { Partnership, PartnershipId, Person, PersonId, PlaceGeo, StromData } from './types.js';
-import { getStringsForLang, Language } from './strings.js';
-import { formatFlexDate, yearOf } from './dates.js';
-import { Rod, RodId, rods as allRods, ancestorSlots, marriedInto, rodGenerations, rodNameForms, sortByBirth } from './lineage.js';
+import { getStringsForLang, Language, type StringsType } from './strings.js';
+import { sourceEntryText } from './source-location.js';
+import { formatAge } from './card-fields.js';
+import { formatFlexDate, joinYearSpans, shownYear, widenYearSpan, yearOf, yearSpanOf, yearSpanText, type YearSpan } from './dates.js';
+import { marriageOrderFrom, unionsInOrder } from './marriage-order.js';
+import { Rod, RodId, rods as allRods, ancestorSlots, byLatestMarriage, marriedInto, rodGenerations, rodNameForms, sortByBirth } from './lineage.js';
 import { sortCoupleEvents } from './events.js';
-import { shownNameOrEmpty, shownNameParts, shownSurnameIsBirth } from './person-name.js';
+import { surnameKey } from './surnames.js';
+import { shownCitationsOn } from './citation-order.js';
+import { shownNameOrEmpty, shownNameParts } from './person-name.js';
 import { buildBookModel, BookModel } from './book-model.js';
 import { BOOK_PART_KEYS, BookParts } from './book-options.js';
 import {
     BookCtx, BookLinkTarget, BookSourceNumbers, bookName, bookYears, birthRodNamed, diedYoung, founderNote, branchPageLine,
     occupationOf, PageLine, pageLineGenerationsHtml, pageLineHeadHtml, pageLinePeriod, pairFirstNames, rodLabelOf, rodLineageHtml, rodOverviewHtml,
-    rodPageLine, roman,
+    rodPageLine, roman, childRelation,
 } from './book-blocks.js';
 import {
     PERSON_PAGE_ALL_GROUPS, PersonPageContext, PersonPageGroups, buildPersonPageBody, coupleChapterData, coupleChapterHtml, createdWithStromHtml,
-    personPageDocumentShell, prefixPageIds, preparePersonPageData, PersonPageOptions, safeImage, shownExcerpt,
+    personPageDocumentShell, prefixPageIds, preparePersonPageData, PersonPageOptions, protectedHouseIndex, protectedHouseOutputs, safeImage, shownExcerpt,
+    stripResearchIds,
 } from './person-page.js';
 import {
     PageSet, PageSetIndexKind, SetPage, SetPlaceRow, familyFirstNames, familyIndexLetter, familyIndexSort, familyTitle, indexLetter, indexPageOf,
@@ -35,6 +42,12 @@ import {
     personIndexSort, surnameFirst, ZIP_PICK_LINES,
 } from './family-pages.js';
 import { FAMILY_PAGES_CSS, PAGE_SET_SCRIPT } from './family-pages-css.js';
+import { HOUSE_PAGE_CSS, HOUSE_PAGE_FILE_TOKENS } from './house-page-css.js';
+import { buildHousePage } from './house-page.js';
+import { houseOutputFilter, housePrivacyContext, houseStoryForOutput, type HousePrivacyContext } from './house-privacy.js';
+import { houseOfAddress } from './person-houses.js';
+import { houseLabel, houseTitle } from './houses.js';
+import { FamilyTogetherEvent, familyTogetherEvents, familyTogetherLineHtml, familyTogetherNote, sharedIndexOf } from './shared-with-line.js';
 import { RodPickerItem, rodPickKey, rodPickerHtml, rodPickerItems } from './rod-picker.js';
 import { pluralTemplates, searchPageSetIndex } from './family-pages-search.js';
 import {
@@ -46,16 +59,23 @@ import { ZipEntry, dataUrlBytes } from './zip.js';
 
 export { indexLetter };
 import { safeHttpUrl } from './validation.js';
+import { isPendingImageUrl } from './research-image-refs.js';
+import { imgGlyphHtml, imgStateAttr } from './ui/image-slot.js';
 import {
-    ROD_TIMELINE_CHIPS, ROD_TIMELINE_SYMBOLS, RodTimelineEvent, RodTimelineKind, buildRodTimeline, rodTimelineAxis, rodTimelineChip, rodTimelineMainCentury, rodTimelineTicks,
+    ROD_TIMELINE_CHIPS, ROD_TIMELINE_SYMBOLS, RodTimelineEvent, RodTimelineHistory, RodTimelineKind, buildRodTimeline, rodTimelineAxis, rodTimelineChip,
+    rodTimelineHistKinds, rodTimelineMainCentury, rodTimelineTicks,
 } from './rod-timeline.js';
+import { historyKindSvg } from './history-symbols.js';
 
 export interface PageSetHtmlOptions {
     /** The embedded @font-face rules (the app supplies personPageFontCss()); none = fallback fonts. */
     fontCss?: string;
     /** The person pages' groups (default: all but the researchers' section, which never goes into a file). */
     groups?: Partial<PersonPageGroups>;
-    /** What the app knows about a person besides the tree (history layer…); the protected tree is the set's. */
+    /**
+     * What the app knows about a person besides the tree (history layer…); the protected tree is the set's.
+     * Given: its `history` alone is the person page's (none: no history); missing: the set's history for all.
+     */
     personContext?: (id: PersonId) => Omit<PersonPageContext, 'protected'>;
 }
 
@@ -131,12 +151,130 @@ function targetSlug(set: PageSet, target: BookLinkTarget): string {
 }
 
 /** A link to a page of the set: `<a href="#slug">` in the file, a `data-sp-open` button in the window. */
-function pageLink(r: Render, slug: string, html: string, cls = 'pp-link'): string {
+function pageLink(r: Render, slug: string, html: string, cls = 'pp-link', attrs = ''): string {
     const page = r.set.bySlug.get(slug);
     if (!page) return html;
     return r.mode === 'file'
-        ? `<a class="${cls}" href="#${esc(slug)}">${html}</a>`
-        : `<button type="button" class="${cls}" data-sp-open="${esc(pageSetAppTarget(page))}">${html}</button>`;
+        ? `<a class="${cls}"${attrs} href="#${esc(slug)}">${html}</a>`
+        : `<button type="button" class="${cls}"${attrs} data-sp-open="${esc(pageSetAppTarget(page))}">${html}</button>`;
+}
+
+/**
+ * A house of the tree (spec 030 §13): a link to its page when the set has one
+ * (an anchor in the file, a button in the window), else the text alone.
+ */
+function houseLinkHtml(r: Render, id: string, html: string, title = ''): string {
+    const slug = r.set.houseSlug?.get(id);
+    return slug ? pageLink(r, slug, html, 'pp-link sp-house-link', title ? ` title="${esc(title)}"` : '') : html;
+}
+
+/** The house with a page in the set an address is (null: none). */
+function setHouseOf(r: Render, place: string | undefined, address: string | undefined): string | null {
+    if (!r.set.houseSlug?.size || !address?.trim()) return null;
+    const id = houseOfAddress(protectedHouseIndex(r.set.protectedTree), place, address);
+    return id && r.set.houseSlug.has(id) ? id : null;
+}
+
+/** A set's judge of the living and of the research's people on the whole tree (spec 145 T6), once per set. */
+const housePrivacyOfSet = new WeakMap<PageSet, HousePrivacyContext>();
+
+function setHousePrivacy(set: PageSet): HousePrivacyContext {
+    let privacy = housePrivacyOfSet.get(set);
+    // Who is living judged on the whole tree, also when the set leaves them out.
+    const data = (set.protectedTree.omit?.whole ?? set.protectedTree.lineages).data;
+    if (!privacy) housePrivacyOfSet.set(set, privacy = housePrivacyContext(data, set.options.now));
+    return privacy;
+}
+
+/** The houses whose page in the set shows their story (spec 145 T4; a draft too, T8), once per set. */
+const storyHousesOfSet = new WeakMap<PageSet, ReadonlySet<string>>();
+
+function setStoryHouses(set: PageSet): ReadonlySet<string> {
+    const got = storyHousesOfSet.get(set);
+    if (got) return got;
+    const ids = new Set<string>();
+    if (set.houseSlug?.size && set.houseResearch?.size) {
+        const prot = set.protectedTree;
+        const privacy = setHousePrivacy(set);
+        for (const { house } of protectedHouseOutputs(prot, set.options.now).houses) {
+            const research = set.houseResearch.get(house.id) ?? null;
+            if (!set.houseSlug.has(house.id) || !research?.story?.status) continue;
+            if (houseStoryForOutput(research, set.houseStoriesLiving === false ? privacy : null)) ids.add(house.id);
+        }
+    }
+    storyHousesOfSet.set(set, ids);
+    return ids;
+}
+
+/**
+ * A house's page in the set (spec 030 §13): the house page of a saved file
+ * (houseOutputFilter) with the research's result read before the set (spec
+ * 145 T6), the people by the set's privacy, a person with a page in the set
+ * its link; its ids under the page's slug.
+ */
+function housePageHtml(r: Render, page: SetPage): string {
+    const set = r.set;
+    const prot = set.protectedTree;
+    const shown = protectedHouseOutputs(prot, set.options.now).houses.find(h => h.house.id === page.id);
+    if (!shown) return '';
+    const privacy = setHousePrivacy(set);
+    const body = buildHousePage(prot.tree, shown.house, set.houseResearch?.get(shown.house.id) ?? null, 'file', {
+        lang: set.options.lang, now: set.options.now, names: prot.tree, privacy,
+        ...(set.options.privacy === 'omit' ? { privacyMode: 'omit' as const } : {}),
+        mapShots: set.houseMapShots?.get(shown.house.id) ?? null,
+        webPhotos: set.webPhotos !== false,
+        ...(set.houseStoriesLiving === false ? { storyLiving: false } : {}),
+        ...(set.houseLocations === false ? { location: false } : {}),
+        personLink: (id, html) => {
+            const slug = isProtectedPerson(prot, id) ? undefined : set.personSlug.get(id);
+            return slug ? pageLink(r, slug, html) : null;
+        },
+    });
+    return prefixPageIds(body, page.slug, new Set(set.bySlug.keys()));
+}
+
+/**
+ * The houses of a line (spec 030 §13): the houses with a page in the set its
+ * people lived at, as outputs show them — house | period | generations.
+ */
+function housesSectionHtml(r: Render, rod: Rod): string {
+    // Only a mention of the houses (spec 145 T6): the rows without links; without houses none.
+    const ids = r.set.houseIds;
+    if (!ids?.size || r.set.options.houses === 'none') return '';
+    const I = r.S.houses.integration;
+    const people = new Set<PersonId>([...rod.memberIds, ...rod.spouses.map(s => s.personId)]);
+    const rows = protectedHouseOutputs(r.set.protectedTree, r.set.options.now).houses
+        .filter(h => ids.has(h.house.id) && h.facts.some(f => people.has(f.personId)));
+    if (!rows.length) return '';
+    const body = rows.map(h => `<tr><td>${houseLinkHtml(r, h.house.id, esc(houseTitle(h.house)))}</td>`
+        + `<td>${h.period ? (h.period.from === h.period.to ? h.period.from : `${h.period.from}–${h.period.to}`) : ''}</td>`
+        + `<td>${h.generations}</td></tr>`).join('');
+    return `<section class="sp-block sp-houses"><h2 class="sp-h2">${esc(I.sectionTitle)} <span class="sp-houses-note">${esc(I.sectionNote)}</span></h2>`
+        + `<table class="sp-houses-t"><thead><tr><th>${esc(I.colHouse)}</th><th>${esc(I.colPeriod)}</th><th>${esc(I.colGens)}</th></tr></thead>`
+        + `<tbody>${body}</tbody></table></section>`;
+}
+
+/** The index of houses (spec 030 §13): the houses with a page in the set by town — house | period | generations. */
+function housesIndexHtml(r: Render): string {
+    const I = r.S.houses.integration;
+    const lang = r.set.options.lang;
+    const rows = protectedHouseOutputs(r.set.protectedTree, r.set.options.now).houses.filter(h => r.set.houseSlug?.has(h.house.id));
+    if (!rows.length) return emptyIndex(r);
+    const towns = new Map<string, typeof rows>();
+    for (const h of [...rows].sort((a, b) => a.house.ref.town.localeCompare(b.house.ref.town, lang))) {
+        const list = towns.get(h.house.ref.town) ?? towns.set(h.house.ref.town, []).get(h.house.ref.town)!;
+        list.push(h);
+    }
+    return [...towns].map(([town, list]) => `<div class="sp-ix-group"><h2 class="sp-ix-letter">${esc(town)}</h2><ul class="sp-ix-list">`
+        + list.map(h => `<li class="sp-ix-row">${houseLinkHtml(r, h.house.id, esc(houseLabel(h.house.text)), `${town} ${h.house.text}`)}`
+            + `${h.period ? ` <span class="sp-ix-y">${h.period.from === h.period.to ? h.period.from : `${h.period.from}–${h.period.to}`}</span>` : ''}`
+            + ` <span class="sp-ix-t">${esc(r.S.houses.integration.colGens)} ${h.generations}</span></li>`).join('')
+        + '</ul></div>').join('');
+}
+
+/** A tab's label holding the width of its bold cut (the one selection indicator, src/ui/sel-css.ts). */
+function selLabel(text: string): string {
+    return `<span class="sel-l" data-label="${esc(text)}">${esc(text)}</span>`;
 }
 
 function localDay(d: Date): string {
@@ -147,7 +285,10 @@ function makeRender(set: PageSet, mode: 'file' | 'app', opts: PageSetHtmlOptions
     const prot = set.protectedTree;
     const lang = set.options.lang;
     const S = getStringsForLang(lang);
-    const model = buildBookModel(prot.lineages.data, set.spec, prot.lineages);
+    // "Leave out the living": the model of the tree without them (a choice through a person made on the whole tree, kept to it).
+    const model = prot.omit
+        ? buildBookModel(prot.omit.whole.data, set.spec, prot.omit.whole, { data: prot.lineages.data, index: prot.lineages })
+        : buildBookModel(prot.lineages.data, set.spec, prot.lineages);
     const parts = Object.fromEntries(BOOK_PART_KEYS.map(k => [k, true])) as BookParts;
     const linkTo = (target: BookLinkTarget): string | null => {
         const slug = targetSlug(set, target);
@@ -165,7 +306,8 @@ function makeRender(set: PageSet, mode: 'file' | 'app', opts: PageSetHtmlOptions
         } : {}),
     };
     const lines = [`<p>${createdWithStromHtml(lang, formatFlexDate(localDay(set.options.now), lang))}</p>`];
-    if (pageSetLivingNames(set).length) lines.push(`<p>${esc(S.familyPages.privacyNote[set.options.privacy])}</p>`);
+    const livingNote = pageSetLivingNote(set, S);
+    if (livingNote) lines.push(`<p>${esc(livingNote)}</p>`);
     const r: Render = { set, mode, S, model, base, opts, foot: `<footer class="sp-foot">${lines.join('')}</footer>`, gens: new Map() };
     // A place of a lineage's header leads to the map with the place selected (§3.7), else to its row of the index of places (§3.5).
     base.placeLink = (key: string): string | null => {
@@ -209,7 +351,7 @@ function drawnSlug(r: Render, slug: string): string {
 /** "Index of this line" (§1.7): People · Families · Surnames · Places · Map of places. */
 function teaserHtml(r: Render, branch: boolean): string {
     const F = r.S.familyPages;
-    const links = (['persons', 'families', 'surnames', 'places'] as const)
+    const links = (['persons', 'families', 'surnames', 'places', 'houses'] as const)
         .map(k => [drawnSlug(r, r.set.indexSlug[k]), F.idxTabs[k]] as const)
         .concat([[drawnSlug(r, r.set.mapSlug), F.map] as const])
         .filter(([slug]) => !!slug)
@@ -222,12 +364,12 @@ function teaserHtml(r: Render, branch: boolean): string {
 function rodPageHtml(r: Render, page: SetPage, ctx: BookCtx): string {
     const rod = rodOf(r, page.id);
     if (!rod) return '';
-    return `${rodOverviewHtml(rod, ctx, { title: page.title })}${rodLineageHtml(rod, ctx)}${teaserHtml(r, false)}`;
+    return `${rodOverviewHtml(rod, ctx, { title: page.title })}${rodLineageHtml(rod, ctx)}${housesSectionHtml(r, rod)}${teaserHtml(r, false)}`;
 }
 
 function branchPageHtml(r: Render, page: SetPage, ctx: BookCtx): string {
-    const sel = r.set.selection;
-    const line = branchPageLine(ctx, page.id as PersonId, sel.memberIds, sel.spouseIds, page.title);
+    const sel = r.set.wholeSelection ?? r.set.selection;
+    const line = branchPageLine(ctx, page.id as PersonId, sel.memberIds, sel.spouseIds, page.title, r.set.protectedTree.omit?.whole.data);
     return `${pageLineHeadHtml(line, ctx)}${pageLineGenerationsHtml(line, ctx)}${teaserHtml(r, true)}`;
 }
 
@@ -274,7 +416,8 @@ function hubPageHtml(r: Render, page: SetPage, ctx: BookCtx): string {
 function selPersonNote(r: Render, ctx: BookCtx, p: Person): string {
     const F = r.S.familyPages;
     const index = r.set.protectedTree.lineages;
-    const into = marriedInto(index, p.id).find(m => !index.rods.get(m.rodId)?.small);
+    // The last marriage (byLatestMarriage), as the person's own row names it.
+    const into = byLatestMarriage(index.data, p.id, marriedInto(index, p.id)).find(m => !index.rods.get(m.rodId)?.small);
     if (into) {
         const label = rodLabel(r, ctx, into.rodId);
         if (label) return F.spouseIn[gKey(p)](label);
@@ -300,13 +443,10 @@ function personsHubHtml(r: Render, page: SetPage, ctx: BookCtx): string {
         groups.set(key, list);
     }
     const keys: (RodId | 'other')[] = [...order.filter(id => groups.has(id)), ...(groups.has('other') ? ['other' as const] : [])];
-    const years: number[] = [];
-    for (const id of people) {
-        const p = tree.persons[id];
-        for (const y of [yearOf(p.birthDate), yearOf(p.deathDate)]) if (y !== null) years.push(y);
-    }
+    // The chosen people's period, each end as its record shows it (spec 166 C19).
+    const years = yearSpanOf(people.flatMap(id => [tree.persons[id]?.birthDate, tree.persons[id]?.deathDate]));
     const fams = set.selection.familyIds.filter(fid => set.familySlug.has(fid));
-    const sub = [F.selSub(people.length, set.treeName), years.length ? `${Math.min(...years)}–${Math.max(...years)}` : '', F.nFams(fams.length)]
+    const sub = [F.selSub(people.length, set.treeName), years ? yearSpanText(years) : '', F.nFams(fams.length)]
         .filter(Boolean).join(' · ');
     const groupHtml = keys.map(key => {
         const ids = groups.get(key)!;
@@ -322,14 +462,17 @@ function personsHubHtml(r: Render, page: SetPage, ctx: BookCtx): string {
     }).join('');
     const famRows = fams.map(fid => {
         const u = tree.partnerships[fid];
-        const year = isWedding(u) ? yearOf(u.startDate) : null;
+        const year = isWedding(u) ? shownYear(u.startDate) : '';
         return `<div class="sp-cross-row">${familyLinkHtml(r, fid, esc(familyTitle(tree, u, set.options.lang)))}`
-            + `${year !== null ? `<span class="sp-cross-rods">${year}</span>` : ''}</div>`;
+            + `${year ? `<span class="sp-cross-rods">${esc(year)}</span>` : ''}</div>`;
     }).join('');
     const famHtml = fams.length
         ? `<section class="sp-cross"><h2 class="sp-h2">${esc(F.families)}</h2><p class="sp-row-sub">${esc(F.selFamsNote)}</p>${famRows}</section>`
         : '';
-    return `<header class="sp-head"><div class="sp-kicker">${esc(F.selKicker)}</div><h1 class="sp-h1">${esc(page.title)}</h1><p class="sp-sub">${esc(sub)}</p></header>`
+    // Chosen people under protection get no page: the introduction says so (spec 166 B, Milan 4 Dec 2026).
+    const living = set.selection.personIds.some(id => isProtectedPerson(prot, id))
+        ? `<p class="sp-sub sp-sel-living">${esc(F.selLivingNote)}</p>` : '';
+    return `<header class="sp-head"><div class="sp-kicker">${esc(F.selKicker)}</div><h1 class="sp-h1">${esc(page.title)}</h1><p class="sp-sub">${esc(sub)}</p>${living}</header>`
         + `<div class="sp-sel">${groupHtml}</div>${famHtml}${teaserHtml(r, false)}`;
 }
 
@@ -352,17 +495,18 @@ function ancestorsPageHtml(r: Render, page: SetPage, ctx: BookCtx): string {
     const rootId = page.id as PersonId;
     const spec = set.spec;
     const depth = spec.kind === 'ancestors' && typeof spec.generations === 'number' ? spec.generations : undefined;
-    const gens = ancestorSlots(tree, rootId, depth);
+    // "Leave out the living" (spec 151 P2, story 4): the pedigree of the whole tree, its ancestors the page's tree
+    // keeps; a place is "unknown" only where the whole tree has nobody, a generation without anyone kept left out.
+    const whole = prot.omit ? ancestorSlots(prot.omit.whole.data, rootId, depth) : null;
+    const gens = whole ? whole.map(g => g.filter(a => !!tree.persons[a.id] && !tree.persons[a.id].isPlaceholder)) : ancestorSlots(tree, rootId, depth);
+    const wholeK = whole ? new Set(whole.flat().map(a => a.k)) : null;
     const n = depth ?? Math.max(0, gens.length - 1);
     let last = 0;
     gens.forEach((g, i) => { if (g.length) last = i; });
     const known = gens.slice(1).reduce((sum, g) => sum + g.length, 0);
-    let oldest: number | null = null;
-    for (const g of gens.slice(1)) for (const a of g) {
-        const y = yearOf(tree.persons[a.id]?.birthDate);
-        if (y !== null && (oldest === null || y < oldest)) oldest = y;
-    }
-    const meta = F.ancMeta(n, known, Math.pow(2, n + 1) - 2, oldest);
+    // The oldest birth as shown, "~1775" (spec 166 C19).
+    const oldest = yearSpanOf(gens.slice(1).flatMap(g => g.map(a => tree.persons[a.id]?.birthDate)));
+    const meta = F.ancMeta(n, known, Math.pow(2, n + 1) - 2, oldest ? oldest.fromLabel ?? String(oldest.from) : '');
     const rodOfAnc = (id: PersonId): string => {
         const rodId = index.rodByPerson.get(id);
         const rod = rodId ? index.rods.get(rodId) : undefined;
@@ -382,7 +526,7 @@ function ancestorsPageHtml(r: Render, page: SetPage, ctx: BookCtx): string {
             const rel = g === 0 ? '' : esc(F.ancRel(kekulePath(k)));
             if (!id) {
                 // A missing ancestor only where the child is known (§4.3).
-                if (!prevK.has(k >> 1)) continue;
+                if (!prevK.has(k >> 1) || wholeK?.has(k)) continue;
                 const gk: 'm' | 'f' = k % 2 === 0 ? 'm' : 'f';
                 rows.push(`<div class="sp-anc-row sp-anc-row--none"><span class="sp-anc-rel">${rel}</span>`
                     + `<span class="sp-anc-main"><span class="sp-anc-unk">${esc(F.ancUnknown[gk])}</span></span></div>`);
@@ -391,13 +535,14 @@ function ancestorsPageHtml(r: Render, page: SetPage, ctx: BookCtx): string {
             const p = tree.persons[id];
             const shielded = isProtectedPerson(prot, id);
             const yrs = g === 0 && !shielded
-                ? [yearOf(p.birthDate) !== null ? `* ${yearOf(p.birthDate)}` : '', p.birthPlace?.trim() ?? ''].filter(Boolean).join(', ')
+                ? [shownYear(p.birthDate) ? `* ${shownYear(p.birthDate)}` : '', p.birthPlace?.trim() ?? ''].filter(Boolean).join(', ')
                 : bookYears(p);
             rows.push(`<div class="sp-anc-row"><span class="sp-anc-rel">${rel}</span><span class="sp-anc-main">`
                 + `<span class="sp-anc-n">${personLinkHtml(r, ctx, id)}</span>${yearsTagHtml(r, id, yrs, 'sp-yrs')}`
                 + `<span class="sp-anc-rod">${esc(rodOfAnc(id))}</span></span></div>`);
         }
         const places = first;
+        if (whole && !rows.length) continue;
         const head = `<h2 class="sp-gen-h sp-anc-h"><span class="sp-roman">${roman(g + 1)}</span><span class="sp-anc-gt">${esc(F.ancGen(g + 1))}</span>`
             + `${g > 0 ? `<span class="sp-gen-meta">${esc(F.ancOf(slots.length, places))}</span>` : ''}</h2>`;
         const list = `<div class="sp-anc-list">${rows.join('')}</div>`;
@@ -410,13 +555,13 @@ function ancestorsPageHtml(r: Render, page: SetPage, ctx: BookCtx): string {
 }
 
 /** A line's card (§1.5; the whole tree's §1.3): the name, the founder, the period on the axis, the counts. */
-function rodCardInner(r: Render, ctx: BookCtx, rod: Rod, line: PageLine, period: { from: number; to: number } | null, lo: number, span: number): string {
+function rodCardInner(r: Render, ctx: BookCtx, rod: Rod, line: PageLine, period: YearSpan | null, lo: number, span: number): string {
     const F = r.S.familyPages;
     const founder = r.set.protectedTree.tree.persons[rod.founderId];
     const g = founder?.gender === 'female' ? 'f' : founder?.gender === 'male' ? 'm' : 'u';
     const founderLine = founder && !founder.isPlaceholder
         ? `${esc(F.founder[g])} ${bookName(ctx, rod.founderId)}${founderNote(ctx, rod.founderId)}` : '';
-    const meta = [period ? `${period.from}–${period.to}` : '', F.nMembers(rod.realMemberCount), F.nFams(rod.familyIds.length)].filter(Boolean).join(' · ');
+    const meta = [period ? yearSpanText(period) : '', F.nMembers(rod.realMemberCount), F.nFams(rod.familyIds.length)].filter(Boolean).join(' · ');
     return `<span class="sp-card-t">${esc(line.title)}</span>${founderLine ? `<span class="sp-card-f">${founderLine}</span>` : ''}`
         + `${barOnAxis(period, lo, span)}<span class="sp-card-m">${esc(meta)}</span><span class="sp-card-go">${esc(F.openRod)}</span>`;
 }
@@ -518,9 +663,9 @@ function pairsHtml(r: Render, pairs: readonly LinePair[], foldFrom: number): str
     return pairs.map((p, i) => {
         const rows = p.fams.map(fid => {
             const u = tree.partnerships[fid];
-            const y = isWedding(u) ? yearOf(u.startDate) : null;
+            const y = isWedding(u) ? shownYear(u.startDate) : '';
             const slug = set.familySlug.get(fid);
-            return `<li class="sp-pair-r"><span class="sp-sym">⚭</span>${y !== null ? ` <span class="sp-nw">${y}</span>` : ''} ${esc(familyTitle(tree, u, set.options.lang))}`
+            return `<li class="sp-pair-r"><span class="sp-sym">${unionSign(u)}</span>${y ? ` <span class="sp-nw">${esc(y)}</span>` : ''} ${esc(familyTitle(tree, u, set.options.lang))}`
                 + `${slug ? ` · ${pageLink(r, slug, esc(F.famLink))}` : ''}</li>`;
         }).join('');
         return `<details class="sp-pair" open${i >= foldFrom ? ' data-sp-fold' : ''}><summary class="sp-pair-s"><span class="sp-pair-n">${esc(p.label)}</span>`
@@ -551,13 +696,9 @@ function treeHubHtml(r: Render, page: SetPage, ctx: BookCtx): string {
     const span = Math.max(1, hi - lo);
 
     // The counts (§1.2): the period up to the last unprotected record, the people with the living, lines, families, generations.
-    let from = Infinity, to = -Infinity;
-    const note = (date: string | undefined): void => {
-        const y = yearOf(date);
-        if (y === null) return;
-        from = Math.min(from, y);
-        to = Math.max(to, y);
-    };
+    // Each end of the period as its record shows it, "~1775–1930" (spec 166 C19).
+    let period: YearSpan | null = null;
+    const note = (date: string | undefined): void => { period = widenYearSpan(period, date); };
     let persons = 0;
     for (const id of set.selection.personIds) {
         const p = realIn(tree, id);
@@ -573,7 +714,7 @@ function treeHubHtml(r: Render, page: SetPage, ctx: BookCtx): string {
     }
     const gens = Math.max(0, ...lines.map(l => l.rod.generations));
     const counts = [
-        from <= to ? (from === to ? String(from) : `${from}–${to}`) : '', F.nPersons(persons), F.nRods(lines.length),
+        period ? yearSpanText(period) : '', F.nPersons(persons), F.nRods(lines.length),
         F.nFams(set.selection.familyIds.length), gens ? F.nGens(gens) : '',
     ].filter(Boolean).map(x => `<span>${esc(x)}</span>`).join('');
     const places = [...placeRows(r)].sort((a, b) => b.personIds.length - a.personIds.length || a.name.localeCompare(b.name, lang));
@@ -669,7 +810,7 @@ function treeHubHtml(r: Render, page: SetPage, ctx: BookCtx): string {
     }
 
     // The indexes (§1.6).
-    const links = (['persons', 'families', 'surnames', 'places'] as const)
+    const links = (['persons', 'families', 'surnames', 'places', 'houses'] as const)
         .map(k => [drawnSlug(r, set.indexSlug[k]), F.idxTabs[k]] as const)
         .concat([[map, F.map] as const])
         .filter(([slug]) => !!slug)
@@ -707,22 +848,21 @@ function otherFamiliesHtml(r: Render, page: SetPage): string {
     const yearsOf = (p: Person): string => bookYears(p);
     const blocks = rods.map(({ rod, label }) => {
         const ids = sortByBirth(tree, rod.memberIds.filter(id => inSel.has(id) && realIn(tree, id)));
-        let from = Infinity, to = -Infinity;
+        // The line's period with the estimates of its ends, "~1775–<1850" (spec 166 C19).
+        let span: YearSpan | null = null;
         const rows = ids.map(id => {
             const p = tree.persons[id];
             const shielded = isProtectedPerson(prot, id);
-            if (!shielded) for (const d of [p.birthDate, p.deathDate]) {
-                const y = yearOf(d);
-                if (y !== null) { from = Math.min(from, y); to = Math.max(to, y); }
-            }
+            if (!shielded) for (const d of [p.birthDate, p.deathDate]) span = widenYearSpan(span, d);
             const y = yearsOf(p);
-            const unions = (p.partnerships ?? []).map(uid => tree.partnerships[uid]).filter((u): u is Partnership => !!u).map(u => {
+            // The person's families in the order of the marriages (spec 152), read before protection (spec 166 C16).
+            const unions = unionsInOrder(tree, id, prot.lineages.data).map(uid => tree.partnerships[uid]).filter((u): u is Partnership => !!u).map(u => {
                 const other = u.person1Id === id ? u.person2Id : u.person1Id;
                 const o = realIn(tree, other);
-                const yr = isWedding(u) ? yearOf(u.startDate) : null;
+                const yr = isWedding(u) ? shownYear(u.startDate) : '';
                 const fam = set.familySlug.get(u.id);
                 if (!o && !fam) return '';
-                return `<span class="sp-ofam-u"><span class="sp-sym">⚭</span>${yr !== null ? ` ${yr}` : ''}${o ? ` ${personNameLink(r, o.id, esc(shownNameOrEmpty(o) || '?'))}` : ''}`
+                return `<span class="sp-ofam-u"><span class="sp-sym">${unionSign(u)}</span>${yr ? ` ${esc(yr)}` : ''}${o ? ` ${personNameLink(r, o.id, esc(shownNameOrEmpty(o) || '?'))}` : ''}`
                     + `${fam ? ` · ${pageLink(r, fam, esc(F.famLink))}` : ''}</span>`;
             }).filter(Boolean).join('');
             const under = set.bySlug.get(set.personSlug.get(id) ?? '')?.under;
@@ -731,7 +871,7 @@ function otherFamiliesHtml(r: Render, page: SetPage): string {
             return `<li class="sp-ofam-p">${personNameLink(r, id, esc(shownNameOrEmpty(p) || '?'))}${y ? ` <span class="sp-ix-y">${esc(y)}</span>` : ''}${livingTagHtml(r, id)}`
                 + `${unions}${into}</li>`;
         }).join('');
-        const period = from <= to ? (from === to ? String(from) : `${from}–${to}`) : '';
+        const period = span ? yearSpanText(span) : '';
         const meta = [F.nPersons(ids.length), period].filter(Boolean).join(' · ');
         return `<section class="sp-ofam" id="${esc(set.otherAnchor.get(rod.id) ?? '')}"><h2 class="sp-ofam-h">${esc(label)}</h2>`
             + `<p class="sp-ofam-m">${esc(meta)}</p><ul class="sp-ofam-l">${rows}</ul></section>`;
@@ -842,22 +982,30 @@ function parentUnionOf(tree: StromData, p: Person): Partnership | undefined {
     return undefined;
 }
 
-/** A person's unions with both partners recorded, by date (undated last, as recorded). */
-function datedUnions(tree: StromData, p: Person): Partnership[] {
-    const list = p.partnerships.map(id => tree.partnerships[id]).filter((u): u is Partnership => !!u && coupleOf(tree, u).length === 2);
-    return list.map((u, i) => ({ u, i, y: yearOf(u.startDate) ?? Infinity })).sort((a, b) => a.y - b.y || a.i - b.i).map(x => x.u);
+/**
+ * A person's unions with both partners recorded, in the valid order of the
+ * marriages (marriageOrder, spec 152: set by hand, else by dates): "2nd
+ * marriage" is the place in it. The order is read on `source`, the tree
+ * before protection (spec 166 C16): privacy takes wedding dates the order
+ * reads, the number stays the one of the poster's pill.
+ */
+function datedUnions(tree: StromData, p: Person, source: StromData): Partnership[] {
+    return marriageOrderFrom(source, tree, p.id).map(id => tree.partnerships[id])
+        .filter((u): u is Partnership => !!u && coupleOf(tree, u).length === 2);
 }
 
 function dateAndPlace(r: Render, date: string | undefined, place: string | undefined): string {
     return [date ? formatFlexDate(date, r.set.options.lang) : '', place?.trim() ?? ''].filter(Boolean).join(', ');
 }
 
-/** The note after a married-in name: "née Kvapilová" ('' when the shown surname is the birth one). */
+/**
+ * The note after a married-in name: "née Kvapilová", as every name says it
+ * (person-name.ts: only with Settings' "both", spec 166 C20); '' when the
+ * shown surname is the birth one or the setting shows the married one alone.
+ */
 function birthSurnameNote(r: Render, p: Person): string {
-    const birth = p.lastName?.trim() ?? '';
-    const parts = shownNameParts(p);
-    if (!birth || !p.marriedSurname?.trim() || shownSurnameIsBirth(p) || parts.surname.trim() === birth) return '';
-    return `${r.S.name.birthAbbr} ${birth}`;
+    const { birthNote } = shownNameParts(p);
+    return birthNote ? `${r.S.name.birthAbbr} ${birthNote}` : '';
 }
 
 /** A portrait 64×80: the set's image in the file, an <img> in the window ('' without one). */
@@ -868,7 +1016,45 @@ function portraitHtml(r: Render, p: Person): string {
         const cls = r.set.images.add(src, 'photo');
         return cls ? `<span class="pp-img sp-portrait ${cls}" aria-hidden="true"></span>` : '';
     }
+    const tile = waitTile(r, src, 'sp-portrait', 18);
+    if (tile) return tile;
     return `<img class="sp-portrait" src="${esc(src)}" alt="" loading="lazy">`;
+}
+
+/**
+ * The window's tile in the place of an image still on its way, or that did
+ * not come (spec 116 §5): the glyph (crossed out when it did not come), the
+ * image's ratio when known; '' for an image that is there and in a file.
+ */
+function waitTile(r: Render, src: string, cls: string, size: number, note = false): string {
+    if (r.mode !== 'app' || !isPendingImageUrl(src)) return '';
+    const w = r.set.options.imageWait?.(src);
+    const state = w?.state === 'loading' ? 'loading' : 'failed';
+    const ph = r.S.photos;
+    const ar = w?.w && w.h ? ` style="--pp-ar:${Math.round(w.w)} / ${Math.round(w.h)}"` : '';
+    const glyph = state === 'loading' ? imgGlyphHtml('image', undefined, size) : imgGlyphHtml('image-off', note ? ph.tileFailed : undefined, size);
+    return `<span class="${cls} sp-img-wait"${imgStateAttr(state)}${ar} role="img" aria-label="${esc(state === 'loading' ? ph.ariaLoading : ph.ariaFailed)}">${glyph}</span>`;
+}
+
+/**
+ * The couple's photo (spec 107 §8) under the partners, as the book's chapter of the family has it (spec 166
+ * B-N4): captioned by the union's kind and the wedding's date; none without the set's photos, nor for a
+ * couple with a protected living partner (the privacy took it; checked here too).
+ */
+function couplePhotoHtml(r: Render, u: Partnership, ps: readonly Person[]): string {
+    const src = r.set.options.photos === 'none' ? null : safeImage(u.photo);
+    if (!src || ps.some(p => isProtectedPerson(r.set.protectedTree, p.id))) return '';
+    const kind = u.status === 'partners' ? r.S.book.partners : r.S.fields.marriageRow;
+    const caption = [kind, u.startDate ? formatFlexDate(u.startDate, r.set.options.lang) : ''].filter(Boolean).join(', ');
+    let img: string;
+    if (r.mode === 'file') {
+        const cls = r.set.images.add(src, 'photo');
+        if (!cls) return '';
+        img = `<span class="pp-img sp-couple-img ${cls}" role="img" aria-label="${esc(caption)}"></span>`;
+    } else {
+        img = waitTile(r, src, 'sp-couple-img', 24) || `<img class="sp-couple-img" src="${esc(src)}" alt="${esc(caption)}" loading="lazy">`;
+    }
+    return `<figure class="sp-couple-photo">${img}<figcaption>${esc(caption)}</figcaption></figure>`;
 }
 
 function partnerCardHtml(r: Render, ctx: BookCtx, u: Partnership, p: Person, famRod: RodId | null): string {
@@ -882,7 +1068,8 @@ function partnerCardHtml(r: Render, ctx: BookCtx, u: Partnership, p: Person, fam
     const fact = (k: string, v: string): void => { if (v) facts.push(`<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`); };
     if (!prot) {
         fact(P.born, dateAndPlace(r, p.birthDate, p.birthPlace));
-        fact(P.died, dateAndPlace(r, p.deathDate, p.deathPlace));
+        // The cause of death after the date and the place, as the person page's row of the death (spec 166 C26).
+        fact(P.died, [dateAndPlace(r, p.deathDate, p.deathPlace), p.deathCause?.trim() ?? ''].filter(Boolean).join(' · '));
         fact(P.occupation, occupationOf(p));
         const note = birthSurnameNote(r, p);
         if (note) facts.push(`<dt></dt><dd>${esc(note)}</dd>`);
@@ -905,9 +1092,12 @@ function partnerCardHtml(r: Render, ctx: BookCtx, u: Partnership, p: Person, fam
     const slug = prot ? '' : r.set.personSlug.get(p.id) ?? '';
     const go = slug ? pageLink(r, slug, esc(P.personPage), 'sp-go') : '';
     const portrait = prot ? '' : portraitHtml(r, p);
+    // Other spellings, an alias, the name after the farm, under the name as on the person page (spec 166 C21).
+    const aka = prot ? [] : (p.nameVariants ?? []).map(v => v.trim()).filter(Boolean);
     return `<div class="sp-partner">`
         + `<div class="sp-partner-top">${portrait}<div class="sp-partner-id"><span class="sp-role">${esc(role)}</span>`
-        + `<span class="sp-partner-name">${personLinkHtml(r, ctx, p.id)}</span>${yearsTagHtml(r, p.id, yrs, 'sp-yrs')}</div></div>`
+        + `<span class="sp-partner-name">${personLinkHtml(r, ctx, p.id)}</span>${yearsTagHtml(r, p.id, yrs, 'sp-yrs')}`
+        + `${aka.length ? `<span class="pp-aka sp-aka">${esc(r.S.personPage.alsoKnown)} ${esc(aka.join(', '))}</span>` : ''}</div></div>`
         + (facts.length ? `<dl class="sp-pfacts">${facts.join('')}</dl>` : '')
         + rows.map(x => `<span class="sp-prow">${x}</span>`).join('')
         + go + '</div>';
@@ -919,13 +1109,13 @@ function otherMarriagesHtml(r: Render, ctx: BookCtx, u: Partnership, ps: readonl
     const F = r.S.familyPages;
     const out: string[] = [];
     for (const p of ps) {
-        const all = datedUnions(tree, p);
+        const all = datedUnions(tree, p, r.set.protectedTree.lineages.data);
         if (all.length < 2) continue;
         all.forEach((o, k) => {
             if (o.id === u.id || !r.set.familySlug.has(o.id)) return;
             const other = coupleOf(tree, o).find(x => x.id !== p.id);
-            const y = isWedding(o) ? yearOf(o.startDate) : null;
-            const label = `${y !== null ? `⚭ ${y} ` : ''}${other ? bookName(ctx, other.id) : '?'}`;
+            const y = isWedding(o) ? shownYear(o.startDate) : '';
+            const label = `${y ? `⚭ ${esc(y)} ` : ''}${other ? bookName(ctx, other.id) : '?'}`;
             out.push(`<div class="sp-other"><span class="sp-other-pre">${bookName(ctx, p.id)} · ${esc(F.nth(k + 1))}:</span>${familyLinkHtml(r, o.id, label)}</div>`);
         });
     }
@@ -934,17 +1124,16 @@ function otherMarriagesHtml(r: Render, ctx: BookCtx, u: Partnership, ps: readonl
 
 /**
  * The marriage's record excerpt (§2.2, §9.9): first a source cited at the
- * wedding itself (the union's own citations, which GEDCOM writes under MARR;
- * a marriage register among them before the rest), then the first excerpt
- * of the union's other sources (its events'); none: no block.
+ * wedding itself (the union's own citations, which GEDCOM writes under MARR,
+ * in the order shown — spec 095 K1.1: the main citation, the marriage
+ * record), then the first excerpt of the union's other sources (its
+ * events', each in that order); none: no block.
  */
 function marriageClip(r: Render, u: Partnership): { src: string; caption: string; scan: string } | null {
-    const sources = r.set.protectedTree.tree.sources ?? {};
-    const own = u.sourceIds ?? [];
-    // A marriage register by its title, at a word's start ("Soupis poddaných" is not one).
-    const isRegister = (id: string) => /(?:^|[^\p{L}])(?:odda[cnč]|sňat|marriage|trau|heirat|ehe)/iu.test(sources[id]?.title ?? '');
-    const wedding = [...own.filter(isRegister), ...own];
-    const rest = sortCoupleEvents(u.events ?? []).flatMap(e => e.sourceIds ?? []);
+    const tree = r.set.protectedTree.tree;
+    const sources = tree.sources ?? {};
+    const wedding = shownCitationsOn(tree, u, { partnershipId: u.id }, u.sourceIds);
+    const rest = sortCoupleEvents(u.events ?? []).flatMap(e => shownCitationsOn(tree, u, { partnershipId: u.id, eventId: e.id }, e.sourceIds));
     for (const sid of new Set([...wedding, ...rest])) {
         const s = sources[sid];
         for (const e of s?.excerpts ?? []) {
@@ -955,7 +1144,7 @@ function marriageClip(r: Render, u: Partnership): { src: string; caption: string
             const page = safeHttpUrl(e.pageUrl);
             const href = page ?? safeHttpUrl(s.url);
             const scan = href ? `<a href="${esc(href)}" rel="noopener noreferrer" target="_blank">${esc(page ? P.archiveScan : P.archivePage)} ↗</a>` : '';
-            return { src, caption: [s.title?.trim(), s.reference?.trim()].filter(Boolean).join(', '), scan };
+            return { src, caption: [s.title?.trim(), sourceEntryText(s, ', ', r.set.options.lang)].filter(Boolean).join(', '), scan };
         }
     }
     return null;
@@ -968,13 +1157,18 @@ function marriageHtml(r: Render, ctx: BookCtx, u: Partnership, slug: string): st
     const fact = (k: string, v: string): void => { if (v) facts.push(`<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`); };
     if (isWedding(u)) {
         fact(P.date, u.startDate ? formatFlexDate(u.startDate, r.set.options.lang) : '');
-        fact(P.place, [u.startPlace?.trim(), u.address?.trim()].filter(Boolean).join(', '));
+        const place = [u.startPlace?.trim(), u.address?.trim()].filter(Boolean).join(', ');
+        // The address of a house with a page in the set leads to it (spec 030 §13).
+        const house = setHouseOf(r, u.startPlace, u.address);
+        if (place) facts.push(`<dt>${esc(P.place)}</dt><dd>${house ? houseLinkHtml(r, house, esc(place)) : esc(place)}</dd>`);
         const witnesses = (u.participants ?? []).filter(x => x.role === 'witness').map(x => {
             const linked = x.personId ? realIn(tree, x.personId) : undefined;
             const who = linked ? shownNameOrEmpty(linked) : (x.name ?? '').trim();
             return who ? (x.note?.trim() ? `${who}, ${x.note.trim()}` : who) : '';
         }).filter(Boolean);
         fact(P.witnesses, witnesses.join('; '));
+        // The couple's note, as the person page's row of the wedding (spec 166 C26).
+        fact(P.note, stripResearchIds(u.note?.trim() ?? '').text.trim());
     }
     const clip = r.set.options.clips === 'none' ? null : marriageClip(r, u);
     let clipHtml = '';
@@ -993,8 +1187,11 @@ function marriageHtml(r: Render, ctx: BookCtx, u: Partnership, slug: string): st
             }
         } else {
             // The window: the app's image viewer, as the person page's excerpts (src/ui/person-page-ui.ts).
-            clipHtml = `<button type="button" class="sp-clip" data-pp-zoom aria-label="${esc(`${r.S.personPage.zoom}: ${clip.caption || P.clip}`)}">`
-                + `<img class="sp-clip-img" src="${esc(clip.src)}" alt="${esc(clip.caption || P.clip)}" loading="lazy">${cap}</button>`;
+            const tile = waitTile(r, clip.src, 'sp-clip-img', 24, true);
+            clipHtml = tile
+                ? `<div class="sp-clip">${tile}${cap}</div>`
+                : `<button type="button" class="sp-clip" data-pp-zoom aria-label="${esc(`${r.S.personPage.zoom}: ${clip.caption || P.clip}`)}">`
+                    + `<img class="sp-clip-img" src="${esc(clip.src)}" alt="${esc(clip.caption || P.clip)}" loading="lazy">${cap}</button>`;
         }
         if (clipHtml) clipHtml = `<div class="sp-clipbox">${clipHtml}${clip.scan ? `<p class="sp-clip-scan">${clip.scan}</p>` : ''}</div>`;
     }
@@ -1007,13 +1204,15 @@ function residenceHtml(r: Render, u: Partnership): string {
     const rows = sortCoupleEvents(u.events ?? []).filter(e => e.type === 'residence').map(e => {
         const where = [e.place?.trim(), e.address?.trim()].filter(Boolean).join(' ');
         const when = e.date ? formatFlexDate(e.date, r.set.options.lang) : '';
-        return [where, when].filter(Boolean).join(' · ');
+        // The address of a house with a page in the set leads to it (spec 030 §13).
+        const house = where ? setHouseOf(r, e.place, e.address) : null;
+        return [where ? (house ? houseLinkHtml(r, house, esc(where)) : esc(where)) : '', esc(when)].filter(Boolean).join(' · ');
     }).filter(Boolean);
     if (!rows.length) return '';
-    return `<section class="sp-block"><h2 class="sp-h2">${esc(r.S.familyPages.fam.residence)}</h2>${rows.map(x => `<p class="sp-res">${esc(x)}</p>`).join('')}</section>`;
+    return `<section class="sp-block"><h2 class="sp-h2">${esc(r.S.familyPages.fam.residence)}</h2>${rows.map(x => `<p class="sp-res">${x}</p>`).join('')}</section>`;
 }
 
-function childCardHtml(r: Render, ctx: BookCtx, c: Person): string {
+function childCardHtml(r: Render, ctx: BookCtx, c: Person, u: Partnership): string {
     const F = r.S.familyPages;
     const tree = r.set.protectedTree.tree;
     const prot = isProtectedPerson(r.set.protectedTree, c.id);
@@ -1021,7 +1220,7 @@ function childCardHtml(r: Render, ctx: BookCtx, c: Person): string {
     let note = '';
     if (young) note = esc(F.diedChild[gKey(c)]);
     else if (!prot) {
-        const first = datedUnions(tree, c)[0];
+        const first = datedUnions(tree, c, r.set.protectedTree.lineages.data)[0];
         const into = marriedInto(r.model.index, c.id)[0];
         if (first && r.set.familySlug.has(first.id)) {
             note = familyLinkHtml(r, first.id, `→ ${esc(F.familyRef(familyFirstNames(tree, first, r.set.options.lang)))}`);
@@ -1031,19 +1230,51 @@ function childCardHtml(r: Render, ctx: BookCtx, c: Person): string {
         // Nothing else (§9.2): a marriage missing from the data is no fact, so no "unmarried".
     }
     const yrs = bookYears(c);
+    // Not the couple's own child: "adopted", "stepchild of …", as the book's list of children (spec 166 C26).
+    const rel = childRelation(ctx, c, u);
     return `<div class="sp-kidcard${young ? ' sp-kidcard--young' : ''}"><span class="sp-kid-name">${personLinkHtml(r, ctx, c.id)}</span>`
         + yearsTagHtml(r, c.id, yrs, 'sp-yrs')
+        + (rel ? `<span class="sp-kid-rel">${esc(rel)}</span>` : '')
         + (note ? `<span class="sp-kid-note">${note}</span>` : '') + '</div>';
 }
 
-/** The union's sources (its own and its events'), as the book lists a chapter's. */
-function familySourcesHtml(r: Render, u: Partnership): string {
+/**
+ * The family's shared events most of whose persons are on this page (spec
+ * 085 §2h, K-D3): the couple and the children the reader may see, one line
+ * each with the ages, the names leading to their pages (a person outside the
+ * family by the whole name).
+ */
+function familyTogetherOf(r: Render, u: Partnership, members: readonly PersonId[]): FamilyTogetherEvent[] {
+    const tree = r.set.protectedTree.tree;
+    return familyTogetherEvents(tree, sharedIndexOf(tree), members, { hidden: id => isProtectedPerson(r.set.protectedTree, id) });
+}
+
+function familyTogetherHtml(r: Render, list: readonly FamilyTogetherEvent[]): string {
+    if (!list.length) return '';
+    const nameHtml = (n: FamilyTogetherEvent['persons'][number]): string => {
+        const slug = r.set.personSlug.get(n.personId);
+        return slug ? pageLink(r, slug, esc(n.text)) : esc(n.text);
+    };
+    const rows = list.map(ft => {
+        // The event's note (the household's description) after it, as on the person page (spec 166 N2).
+        const note = familyTogetherNote(ft, t => stripResearchIds(t).text);
+        return `<p class="sp-res sp-together">${familyTogetherLineHtml(ft, r.S, r.set.options.lang, esc, nameHtml)}.`
+            + `${note ? ` <span class="sp-together-note">${esc(note)}</span>` : ''}</p>`;
+    });
+    return `<section class="sp-block"><h2 class="sp-h2">${esc(r.S.book.familyTogether)}</h2>${rows.join('')}</section>`;
+}
+
+/** The union's sources (its own, its events' and those of the family's shared events), as the book lists a chapter's. */
+function familySourcesHtml(r: Render, u: Partnership, together: readonly FamilyTogetherEvent[] = []): string {
     if (!r.set.options.sources) return '';
     const sources = r.set.protectedTree.tree.sources ?? {};
-    const ids = [...new Set([...(u.sourceIds ?? []), ...(u.events ?? []).flatMap(e => e.sourceIds ?? [])])].filter(id => !!sources[id]);
+    const ids = [...new Set([
+        ...(u.sourceIds ?? []), ...(u.events ?? []).flatMap(e => e.sourceIds ?? []), ...together.flatMap(ft => ft.event.sourceIds ?? []),
+    ])].filter(id => !!sources[id]);
     const rows = ids.map(id => {
         const s = sources[id];
-        return [s.title, s.reference].filter(x => !!x?.trim()).map(x => esc(x!.trim())).join(', ');
+        // The entry's place without the book (an older source: its location as it is).
+        return [s.title, sourceEntryText(s, ', ', r.set.options.lang)].filter(x => !!x?.trim()).map(x => esc(x!.trim())).join(', ');
     }).filter(Boolean);
     if (!rows.length) return '';
     return `<section class="sp-block"><h2 class="sp-h2">${esc(r.S.familyPages.fam.sources)}</h2>${rows.map(x => `<p class="sp-src">${x}</p>`).join('')}</section>`;
@@ -1079,10 +1310,11 @@ function familyPageHtml(r: Render, page: SetPage, ctx: BookCtx): string {
         + `<p class="sp-sub">${esc(sub)}</p>${otherMarriagesHtml(r, ctx, u, ps)}</header>`;
     const partners = `<div class="sp-partners">${ps.map(p => partnerCardHtml(r, ctx, u, p, famRod)).join('')}</div>`;
     const children = kids.length
-        ? `<section class="sp-block"><h2 class="sp-h2">${esc(F.fam.kidsOf(kids.length))}</h2><div class="sp-kids-grid">${kids.map(c => childCardHtml(r, ctx, c)).join('')}</div></section>`
+        ? `<section class="sp-block"><h2 class="sp-h2">${esc(F.fam.kidsOf(kids.length))}</h2><div class="sp-kids-grid">${kids.map(c => childCardHtml(r, ctx, c, u)).join('')}</div></section>`
         : '';
-    return `<div class="sp-fam-page">${head}${partners}${marriageHtml(r, ctx, u, page.slug)}${residenceHtml(r, u)}${children}`
-        + `${familyStoryHtml(r, u, ps, page.slug)}${familySourcesHtml(r, u)}</div>`;
+    const together = familyTogetherOf(r, u, [...ps.map(p => p.id), ...kids.map(c => c.id)]);
+    return `<div class="sp-fam-page">${head}${partners}${couplePhotoHtml(r, u, ps)}${marriageHtml(r, ctx, u, page.slug)}${residenceHtml(r, u)}${familyTogetherHtml(r, together)}${children}`
+        + `${familyStoryHtml(r, u, ps, page.slug)}${familySourcesHtml(r, u, together)}</div>`;
 }
 
 // ─── The bar and the search (§3.1, §3.4) ───────────────────────────────────
@@ -1106,17 +1338,17 @@ function barHtml(r: Render, page: SetPage | null): string {
     const cur = barCurrent(page);
     const mark = (html: string, on: boolean): string => on ? html.replace(/^<(a|button) /, '<$1 aria-current="page" ') : html;
     const navLink = (slug: string, label: string, kind: 'index' | 'map'): string =>
-        slug ? mark(pageLink(r, slug, esc(label), 'sp-fbar-a').replace(/^<(a|button) /, `<$1 data-sp-nav="${kind}" `), cur === kind) : '';
+        slug ? mark(pageLink(r, slug, selLabel(label), 'sp-fbar-a sel-tab', ' data-sel-dir="down"').replace(/^<(a|button) /, `<$1 data-sp-nav="${kind}" `), cur === kind) : '';
     const idx = drawnSlug(r, set.indexSlug.persons);
     const map = drawnSlug(r, set.mapSlug);
     const home = intro ? pageLink(r, intro.slug, esc(intro.title), 'sp-fbar-home') : '';
     const menuItems: [string, string][] = [
         [set.introSlug, F.start],
-        ...(['persons', 'families', 'surnames', 'places'] as const).map(k => [drawnSlug(r, set.indexSlug[k]), F.idxTabs[k]] as [string, string]),
+        ...(['persons', 'families', 'surnames', 'places', 'houses'] as const).map(k => [drawnSlug(r, set.indexSlug[k]), F.idxTabs[k]] as [string, string]),
         [map, F.map],
     ];
     const menu = menuItems.filter(([slug]) => !!slug)
-        .map(([slug, label]) => mark(pageLink(r, slug, esc(label), 'sp-menu-a'), page?.slug === slug)).join('');
+        .map(([slug, label]) => mark(pageLink(r, slug, selLabel(label), 'sp-menu-a sel-tab', ' data-sel-dir="side"'), page?.slug === slug)).join('');
     const whole = set.spec.kind === 'tree';
     const pick = whole ? rodPickHtml(r, page) : '';
     // On a phone the choice replaces the name on the pages of a line (§2.3); the file's script marks it per page.
@@ -1242,8 +1474,8 @@ function personsIndexHtml(r: Render, page: SetPage): string {
         const val = n === null ? '' : String(n);
         const t = title ? ` title="${esc(title)}" aria-label="${esc(title)}"` : '';
         return r.mode === 'file'
-            ? `<a class="sp-letter" href="#${esc(n === null ? slug : `${slug}--pis-${n}`)}" data-sp-letter="${val}"${cur}${t}>${esc(text)}</a>`
-            : `<button type="button" class="sp-letter" data-sp-letter="${val}"${cur}${t}>${esc(text)}</button>`;
+            ? `<a class="sp-letter sel-tab" data-sel-dir="down" href="#${esc(n === null ? slug : `${slug}--pis-${n}`)}" data-sp-letter="${val}"${cur}${t}>${selLabel(text)}</a>`
+            : `<button type="button" class="sp-letter sel-tab" data-sel-dir="down" data-sp-letter="${val}"${cur}${t}>${selLabel(text)}</button>`;
     };
     // The uncertain readings' button is "?", named in full (1102).
     const letters = `<nav class="sp-letters" aria-label="${esc(F.idxLetters)}">${letter(slug, null, F.idxAll)}`
@@ -1268,14 +1500,14 @@ function familiesIndexHtml(r: Render, page: SetPage): string {
         && (!split || familyIndexLetter(tree, tree.partnerships[fid], lang) === page.letter)).map(fid => {
         const u = tree.partnerships[fid];
         const ps = coupleOf(tree, u);
-        return { u, ps, sort: familyIndexSort(tree, u), year: isWedding(u) ? yearOf(u.startDate) : null };
+        return { u, ps, sort: familyIndexSort(tree, u), year: isWedding(u) ? yearOf(u.startDate) : null, shown: isWedding(u) ? shownYear(u.startDate) : '' };
     }).sort((a, b) => a.sort.localeCompare(b.sort, lang) || (a.year ?? 9999) - (b.year ?? 9999));
     if (!fams.length) return emptyIndex(r);
-    const rows = fams.map(({ u, ps, year }) => {
+    const rows = fams.map(({ u, ps, year, shown }) => {
         const names = ps.map(p => esc(shownNameOrEmpty(p) || '?')).join(year !== null || isWedding(u) ? ' ⚭ ' : ` ${esc(S.book.and)} `);
         const kids = (u.childIds ?? []).filter(id => realIn(tree, id)).length;
         return `<li class="sp-ix-row">${pageLink(r, set.familySlug.get(u.id)!, names, 'pp-link sp-ix-n')}`
-            + `${year !== null ? ` <span class="sp-ix-y">${year}</span>` : ''} <span class="sp-ix-t">${esc(kids ? F.nKids(kids) : F.noKids)}</span></li>`;
+            + `${shown ? ` <span class="sp-ix-y">${esc(shown)}</span>` : ''} <span class="sp-ix-t">${esc(kids ? F.nKids(kids) : F.noKids)}</span></li>`;
     }).join('');
     // The whole tree: all the marriages between lines by pairs (the introduction shows six, §1.5); a split index on its first page.
     const pairs = set.spec.kind === 'tree' && page.slug === set.indexSlug.families ? linePairs(r) : [];
@@ -1296,6 +1528,21 @@ function foldRowHtml(r: Render, id: string, head: string, people: readonly Perso
     return `<details class="sp-ix-more"${id ? ` id="${esc(id)}"` : ''} open><summary class="sp-ix-sum">${head}</summary><ul class="sp-ix-sub">${sub}</ul></details>`;
 }
 
+/**
+ * A spelling of a lineage's name only protected living people carry (spec 166 K1.5): the forms come from the
+ * lineages worked out on the tree before protection, so such a form would name them where their surname is
+ * hidden ("Initials", "Hide names"). A form of the tree's spelling groups or one another member carries stays.
+ */
+function protectedOnlyForm(r: Render, rod: Rod, form: string): boolean {
+    const prot = r.set.protectedTree;
+    if (prot.privacy === 'full' || prot.privacy === 'minimal') return false;
+    const key = surnameKey(form);
+    const whole = prot.lineages.data;
+    if ((whole.surnameVariants ?? []).some(g => g.some(n => surnameKey(n) === key))) return false;
+    const carriers = rod.memberIds.filter(id => surnameKey(whole.persons[id]?.lastName ?? '') === key);
+    return carriers.length > 0 && carriers.every(id => isProtectedPerson(prot, id));
+}
+
 /** Surnames: a row per lineage with its forms, then the birth surnames of those who married in. */
 function surnamesIndexHtml(r: Render): string {
     const { set, S } = r;
@@ -1312,7 +1559,8 @@ function surnamesIndexHtml(r: Render): string {
         const n = rod.memberIds.filter(id => inSel.has(id) && realIn(tree, id) && !(whole && isProtectedPerson(set.protectedTree, id))).length;
         if (!n) return '';
         const nf = label ? rodNameForms(rod, tree) : { forms: [], feminine: [] };
-        const forms = nf.forms.length ? nf.forms.join(' · ') : label || F.rodGeneric;
+        const shownForms = nf.forms.filter((f, i) => i === 0 || !protectedOnlyForm(r, rod, f));
+        const forms = shownForms.length ? shownForms.join(' · ') : label || F.rodGeneric;
         const fem = nf.feminine.length ? ` <span class="sp-ix-y">${esc(F.feminine(nf.feminine.join(', ')))}</span>` : '';
         return `<li class="sp-ix-row">${rodLinkHtml(r, rid, `<span class="sp-ix-n">${esc(forms)}</span>`)}${fem}`
             + ` <span class="sp-ix-t">${esc(`${F.rodRef(label || F.rodGeneric)} · ${F.nPersons(n)}`)}</span></li>`;
@@ -1345,7 +1593,7 @@ function placesIndexHtml(r: Render, page: SetPage): string {
     // A split index (1102 §7.4): the letter's places, their anchors by their place in the whole index.
     const rows = all.map((p, i) => ({ p, i })).filter(x => page.letter === undefined || indexLetter(x.p.name, lang) === page.letter);
     const folds = `<div class="sp-ix-folds">${rows.map(({ p, i }) => foldRowHtml(r, placeAnchor(slug, i),
-        `<span class="sp-ix-n">${esc(p.name)}</span> <span class="sp-ix-dot" aria-hidden="true">·</span> <span class="sp-ix-y">${p.from === p.to ? p.from : `${p.from}–${p.to}`}</span>`
+        `<span class="sp-ix-n">${esc(p.name)}</span> <span class="sp-ix-dot" aria-hidden="true">·</span> <span class="sp-ix-y">${esc(yearSpanText(p))}</span>`
         + ` <span class="sp-ix-dot" aria-hidden="true">·</span> <span class="sp-ix-t">${esc(F.nPersons(p.personIds.length))}</span>`, p.personIds)).join('')}</div>`;
     return page.letter === undefined ? folds : letterPageHtml(r, page, folds, null);
 }
@@ -1378,11 +1626,12 @@ function letterPageHtml(r: Render, page: SetPage, body: string, meta: string | n
         // The uncertain readings' cell is "?", named in full (1102).
         const text = k === INDEX_UNCERTAIN ? k : label(k);
         if (k === INDEX_UNCERTAIN && slug && k !== page.letter) {
-            return pageLink(r, slug, esc(text), 'sp-abc-l').replace(/^<(a|button)\b/, `<$1 title="${esc(label(k))}" aria-label="${esc(label(k))}"`);
+            return pageLink(r, slug, selLabel(text), 'sp-abc-l sel-tab', ' data-sel-dir="down"').replace(/^<(a|button)\b/, `<$1 title="${esc(label(k))}" aria-label="${esc(label(k))}"`);
         }
         const named = k === INDEX_UNCERTAIN ? ` title="${esc(label(k))}" aria-label="${esc(label(k))}"` : '';
-        if (k === page.letter) return `<span class="sp-abc-l" aria-current="page"${named}>${esc(text)}</span>`;
-        return slug ? pageLink(r, slug, esc(text), 'sp-abc-l') : `<span class="sp-abc-l sp-abc-off" aria-disabled="true">${esc(text)}</span>`;
+        if (k === page.letter) return `<span class="sp-abc-l sel-tab" data-sel-dir="down" aria-current="page"${named}>${selLabel(text)}</span>`;
+        return slug ? pageLink(r, slug, selLabel(text), 'sp-abc-l sel-tab', ' data-sel-dir="down"')
+            : `<span class="sp-abc-l sp-abc-off sel-tab" data-sel-dir="down" aria-disabled="true">${selLabel(text)}</span>`;
     }).join('');
     const at = letters.findIndex(l => l.key === page.letter);
     const prev = at > 0 ? letters[at - 1] : null;
@@ -1442,15 +1691,19 @@ function personsLetterHtml(r: Render, page: SetPage, items: { id: PersonId; e: {
 function indexPageHtml(r: Render, page: SetPage): string {
     const F = r.S.familyPages;
     const kind = page.id as PageSetIndexKind;
-    const tabs = (['persons', 'families', 'surnames', 'places'] as const).map(k => {
+    const tabs = (['persons', 'families', 'surnames', 'places', 'houses'] as const).map(k => {
         const slug = drawnSlug(r, r.set.indexSlug[k]);
         if (!slug) return '';
-        return k === kind ? `<span class="sp-tab" aria-current="page">${esc(F.idxTabs[k])}</span>` : pageLink(r, slug, esc(F.idxTabs[k]), 'sp-tab');
+        // The selection indicator's tab (src/ui/sel-css.ts), its label holding the bold cut's width.
+        const label = `<span class="sel-l" data-label="${esc(F.idxTabs[k])}">${esc(F.idxTabs[k])}</span>`;
+        return k === kind ? `<span class="sp-tab sel-tab" data-sel-dir="down" aria-current="page">${label}</span>`
+            : pageLink(r, slug, label, 'sp-tab sel-tab', ' data-sel-dir="down"');
     }).join('');
     let body = '';
     if (kind === 'persons') body = personsIndexHtml(r, page);
     else if (kind === 'families') body = familiesIndexHtml(r, page);
     else if (kind === 'surnames') body = surnamesIndexHtml(r);
+    else if (kind === 'houses') body = housesIndexHtml(r);
     else body = placesIndexHtml(r, page);
     // A page of a split index carries its letter in the heading (1102 §7.4).
     return `<header class="sp-head"><h1 class="sp-h1">${esc(page.letter !== undefined ? page.title : F.index)}</h1></header>`
@@ -1506,7 +1759,7 @@ function mapPageHtml(r: Render, page: SetPage): string {
             const y = x ? bookYears(x) : '';
             return `<span class="sp-map-who">${personNameLink(r, pid, esc(x ? shownNameOrEmpty(x) || '?' : '?'))}${y ? ` <span class="sp-ix-y">${esc(y)}</span>` : ''}${livingTagHtml(r, pid)}</span>`;
         }).join('');
-        const period = p.from === p.to ? String(p.from) : `${p.from}–${p.to}`;
+        const period = yearSpanText(p);
         return ` · <span class="pp-map-ev">${esc(period)} · ${esc(F.nPersons(p.personIds.length))}</span><span class="sp-map-people">${people}</span>`;
     };
     const map = placesMapHtml(m.points, m.geo, {
@@ -1519,16 +1772,27 @@ function mapPageHtml(r: Render, page: SetPage): string {
 // ─── The timeline of a line (1102 §5) ────────────────────────────────────────
 
 /** A span of years for a bar's title: one year alone when it starts and ends in it. */
-function yearSpan(from: number, to: number): string {
-    return from === to ? String(from) : `${from}–${to}`;
-}
-
 /** A bar or band of the overview, placed on the whole axis (the script moves it on a zoom). */
 function tlBarHtml(cls: string, from: number, to: number, a: number, b: number, title: string): string {
     const span = b - a;
     const x = Math.max(from, a), y = Math.min(to, b);
     const left = ((x - a) / span * 100).toFixed(2), width = (Math.max(y - x, 0.5) / span * 100).toFixed(2);
     return `<span class="${cls}" data-f="${from}" data-t="${to}" style="left:${left}%;width:${width}%" title="${esc(title)}"></span>`;
+}
+
+/**
+ * A history symbol of the overview (121 §9): at the middle of its first year, moved by the script on a zoom as the
+ * bars are (`data-pt`: a point, no width); its kind in `data-hk` for the filter of kinds.
+ */
+function tlSymHtml(cls: string, h: RodTimelineHistory, a: number, b: number, title: string, size: number): string {
+    const x = Math.min(Math.max(h.from, a), b - 1) + 0.5;
+    const left = ((x - a) / (b - a) * 100).toFixed(2);
+    return `<span class="${cls}" data-hk="${h.kind}" data-f="${h.from}" data-t="${h.from + 1}" data-pt="" style="left:${left}%" title="${esc(title)}" aria-hidden="true">${historyKindSvg(h.kind, size)}</span>`;
+}
+
+/** Where a history row comes from, for its colour (121 §9): the region, the place's history, a research finding. */
+function tlScopeClass(h: RodTimelineHistory): string {
+    return h.scope === 'region' ? 'is-region' : h.scope === 'local' ? 'is-local' : 'is-place';
 }
 
 function tlTicksHtml(a: number, b: number): string {
@@ -1544,11 +1808,24 @@ function tlRowHtml(r: Render, ctx: BookCtx, e: RodTimelineEvent): string {
         const kind = r.S.history.kinds[h.kind] ?? h.kind;
         const years = h.to ? ` (${h.from}–${h.to})` : '';
         const lang = h.textLang && h.textLang !== r.set.options.lang ? ` lang="${esc(h.textLang)}"` : '';
-        const where = h.place ? ` <span class="sp-tl-pl">· ${esc(h.place)}</span>` : '';
-        return `<li class="sp-tl-row sp-tl-row--hist" data-k="hist"><span class="sp-tl-y">${e.year}</span>`
-            + `<div class="sp-tl-b"><span class="sp-tl-k">${esc(F.tlHist(kind))}</span><span class="sp-tl-t"><span${lang}>${esc(h.text)}</span>${esc(years)}${where}</span></div></li>`;
+        // After the text: the place, or the region when the line's history has two regions or more.
+        const at = h.place ?? h.region;
+        const where = at ? ` <span class="sp-tl-pl">· ${esc(at)}</span>` : '';
+        return `<li class="sp-tl-row sp-tl-row--hist ${tlScopeClass(h)}" data-k="hist" data-hk="${h.kind}"><span class="sp-tl-y">${esc(e.yearLabel ?? String(e.year))}</span>`
+            + `<div class="sp-tl-b"><span class="sp-tl-k">${historyKindSvg(h.kind, 12)}${esc(F.tlHist(kind))}</span><span class="sp-tl-t"><span${lang}>${esc(h.text)}</span>${esc(years)}${where}</span></div></li>`;
     }
     const who = e.personId ? personLinkHtml(r, ctx, e.personId) : '';
+    if (e.kind === 'house' && e.house) {
+        // A house's event (spec 030 §13): one sentence, the person and the house linked.
+        const h = e.house;
+        const I = r.S.houses.integration;
+        const text = h.kind === 'marriedIn' ? I.marriedIn('\u0000', '\u0001', h.sex)
+            : h.kind === 'left' ? I.left('\u0000', '\u0001', h.to ?? '', h.sex) : I.last('\u0000', '\u0001', h.sex);
+        const sentence = esc(text).replace('\u0000', () => who || '?')
+            .replace('\u0001', () => houseLinkHtml(r, h.houseId, esc(houseLabel(h.house)), `${h.town} ${h.house}`));
+        return `<li class="sp-tl-row sp-tl-row--house" data-k="${chip}"><span class="sp-tl-y">${esc(e.yearLabel ?? String(e.year))}</span>`
+            + `<div class="sp-tl-b"><span class="sp-tl-k">${esc(F.tlEv.house)}</span><span class="sp-tl-t">${sentence}</span></div></li>`;
+    }
     const parts: string[] = [];
     if (e.kind === 'marriage') {
         let t = `${ROD_TIMELINE_SYMBOLS.marriage} ${e.partnerId ? personLinkHtml(r, ctx, e.partnerId) : '?'}`;
@@ -1563,11 +1840,11 @@ function tlRowHtml(r: Render, ctx: BookCtx, e: RodTimelineEvent): string {
         const to = ROD_TIMELINE_SYMBOLS.move;
         parts.push(e.from && e.place ? `${esc(e.from)} ${to} ${esc(e.place)}` : e.from ? esc(F.tlLeft(e.from)) : `${to} ${esc(e.place ?? '')}`);
     } else {
-        const t = [e.place ? esc(e.place) : '', e.kind === 'death' && e.age !== undefined ? esc(r.S.history.age(String(e.age))) : ''].filter(Boolean).join(', ');
+        const t = [e.place ? esc(e.place) : '', e.kind === 'death' && e.age ? esc(r.S.history.age(formatAge(e.age, r.S.card))) : ''].filter(Boolean).join(', ');
         if (t) parts.push(t);
     }
     const text = parts.join(' · ');
-    return `<li class="sp-tl-row" data-k="${chip}"><span class="sp-tl-y">${e.year}</span>`
+    return `<li class="sp-tl-row" data-k="${chip}"><span class="sp-tl-y">${esc(e.yearLabel ?? String(e.year))}</span>`
         + `<div class="sp-tl-b"><span class="sp-tl-k">${esc(F.tlEv[e.kind as Exclude<RodTimelineKind, 'history'>])}</span>`
         + `<span class="sp-tl-t">${who}${who && text ? (e.kind === 'marriage' ? ' ' : ', ') : ''}${text}</span></div></li>`;
 }
@@ -1580,12 +1857,12 @@ function rodTimelinePageHtml(r: Render, page: SetPage, ctx: BookCtx): string {
     if (!rod) return '';
     const tl = buildRodTimeline({
         prot: set.protectedTree, rodId: rod.id, lang: set.options.lang, now: set.options.now,
-        history: set.history, historyOn: set.options.groups.history,
+        history: set.history, historyOn: set.options.groups.history, houses: set.options.houses !== 'none',
     });
     if (!tl) return '';
     const hist = tl.events.filter(e => e.kind === 'history' && e.history);
     const meta = [
-        tl.period ? (tl.period.from === tl.period.to ? String(tl.period.from) : `${tl.period.from}–${tl.period.to}`) : '',
+        tl.period ? yearSpanText(tl.period) : '',
         tl.generations.length ? F.nGens(tl.generations.length) : '', F.tlCount(tl.events.length), F.nMembers(rod.realMemberCount),
     ].filter(Boolean).join(' · ');
     const head = `<header class="sp-head"><div class="sp-kicker">${esc(F.tlKicker)}</div><h1 class="sp-h1">${esc(page.title)}</h1><p class="sp-sub">${esc(meta)}</p></header>`;
@@ -1598,16 +1875,25 @@ function rodTimelinePageHtml(r: Render, page: SetPage, ctx: BookCtx): string {
             + `<button type="button" role="radio" data-tl-c="" aria-checked="true">${esc(F.tlAll)}</button>`
             + tl.centuries.map(c => `<button type="button" role="radio" data-tl-c="${c.c}" aria-checked="false">${esc(F.tlCenturyShort(c.c))}</button>`).join('')
             + `</div>` : '';
-    const kinds = ROD_TIMELINE_CHIPS.filter(k => k !== 'hist' || tl.history);
+    const kinds = ROD_TIMELINE_CHIPS.filter(k => (k !== 'hist' || tl.history) && (k !== 'houses' || tl.events.some(e => e.kind === 'house')));
     const chips = `<div class="sp-tl-chips" role="group" aria-label="${esc(F.tlKindsLabel)}">`
         + kinds.map(k => {
-            // The kind's symbol (a dot for history); decorative, the chip's name is its text.
+            // The kind's symbol (history: the symbol of "other"); decorative, the chip's name is its text.
             const sym = ROD_TIMELINE_SYMBOLS[k];
-            const mark = sym ? `<span class="sp-tl-sym" aria-hidden="true">${sym}</span>` : '<span class="sp-tl-dot" aria-hidden="true"></span>';
-            return `<button type="button" class="sp-tl-chip" data-tl-k="${k}" aria-pressed="true">${mark}${esc(F.tlKinds[k])}</button>`;
+            const mark = sym ? `<span class="sp-tl-sym" aria-hidden="true">${sym}</span>` : historyKindSvg('other', 14);
+            return `<button type="button" class="sp-tl-chip sel-opt" data-tl-k="${k}" aria-pressed="true">${mark}${esc(F.tlKinds[k])}</button>`;
         }).join('')
         + `</div>`;
-    const controls = `<div class="sp-tl-ctl js-only">${seg}${chips}</div>`;
+    // The kinds of history on the page (121 §9), two or more: "All" and each kind with its symbol; the script's.
+    const histKinds = rodTimelineHistKinds(tl);
+    const capital = (t: string): string => t.charAt(0).toLocaleUpperCase(set.options.lang) + t.slice(1);
+    const histChips = histKinds.length > 1
+        ? `<div class="sp-tl-chips sp-tl-hkrow" role="group" aria-label="${esc(F.tlHistKindsLabel)}">`
+            + `<span class="sp-tl-chips-lab" aria-hidden="true">${esc(F.tlHistKindsLabel)}:</span>`
+            + `<button type="button" class="sp-tl-chip sel-opt" data-tl-hk="" aria-pressed="true">${esc(S.history.filterAll)}</button>`
+            + histKinds.map(k => `<button type="button" class="sp-tl-chip sel-opt" data-tl-hk="${k}" aria-pressed="false">${historyKindSvg(k, 14)}${esc(capital(S.history.kinds[k] ?? k))}</button>`).join('')
+            + `</div>` : '';
+    const controls = `<div class="sp-tl-ctl js-only">${seg}${chips}${histChips}</div>`;
 
     // The overview (§5.2): generations, places, history as vertical bands; no bars of single people.
     const ends: number[] = [];
@@ -1619,19 +1905,28 @@ function rodTimelinePageHtml(r: Render, page: SetPage, ctx: BookCtx): string {
     const rows: string[] = [];
     for (const g of tl.generations) {
         labels.push(`<span class="sp-tl-lab sp-tl-lab--gen">${roman(g.gen)}<span class="sp-tl-lab-n"> · ${g.count}</span></span>`);
-        rows.push(`<span class="sp-tl-r">${tlBarHtml('sp-tl-bar sp-tl-bar--gen', g.from, g.to, a, b, `${roman(g.gen)} · ${yearSpan(g.from, g.to)}`)}</span>`);
+        rows.push(`<span class="sp-tl-r">${tlBarHtml('sp-tl-bar sp-tl-bar--gen', g.from, g.to, a, b, `${roman(g.gen)} · ${yearSpanText(g)}`)}</span>`);
     }
+    // History (121 §9): a place's own history on the place's row as a symbol in a frame of its origin's colour; the
+    // rest (the region's events, a place without a row) as vertical bands with the kind's symbol on top.
+    const rowOf = new Set(tl.places.map(p => p.name));
+    const onRow = (h: RodTimelineHistory): boolean => h.scope !== 'region' && !!h.place && rowOf.has(h.place);
+    const yearsOf = (h: RodTimelineHistory): string => h.to ? `${h.from}–${h.to}` : String(h.from);
     tl.places.forEach((p, i) => {
         const first = i === 0 ? ' sp-tl-first' : '';
         labels.push(`<span class="sp-tl-lab sp-tl-lab--pl${first}" title="${esc(p.name)}"><span class="sp-tl-pln">${esc(p.name)}</span></span>`);
-        rows.push(`<span class="sp-tl-r sp-tl-r--pl${first}">${tlBarHtml('sp-tl-bar sp-tl-bar--pl', p.from, p.to, a, b, `${p.name} · ${yearSpan(p.from, p.to)}`)}</span>`);
+        const syms = hist.filter(e => onRow(e.history!) && e.history!.place === p.name)
+            .map(e => tlSymHtml(`sp-tl-locsym ${tlScopeClass(e.history!)}`, e.history!, a, b, `${yearsOf(e.history!)} · ${e.history!.text}`, 11)).join('');
+        rows.push(`<span class="sp-tl-r sp-tl-r--pl${first}">${tlBarHtml('sp-tl-bar sp-tl-bar--pl', p.from, p.to, a, b, `${p.name} · ${yearSpanText(p)}`)}${syms}</span>`);
     });
-    const bands = hist.map(e => {
+    const bands = hist.filter(e => !onRow(e.history!)).map(e => {
         const h = e.history!;
-        return tlBarHtml('sp-tl-band', h.from, (h.to ?? h.from) + 1, a, b, `${h.text} (${h.to ? `${h.from}–${h.to}` : h.from})`);
+        const title = `${h.text} (${yearsOf(h)})`;
+        return tlBarHtml('sp-tl-band', h.from, (h.to ?? h.from) + 1, a, b, title).replace('<span class="sp-tl-band"', `<span class="sp-tl-band" data-hk="${h.kind}"`)
+            + tlSymHtml('sp-tl-bandsym', h, a, b, title, 11);
     }).join('');
     const more = tl.morePlaces ? `<p class="sp-faint sp-more">${esc(F.morePlaces(tl.morePlaces))}</p>` : '';
-    const note = bands ? `<p class="sp-tl-note">${esc(F.tlHistNote)}</p>` : '';
+    const note = hist.length ? `<p class="sp-tl-note">${esc(F.tlHistNote)}</p>` : '';
     const overview = `<section class="sp-block sp-tl-over"><h2 class="sp-h2">${esc(F.tlOverview)}</h2>`
         + `<div class="sp-tl-chart"><div class="sp-tl-labs">${labels.join('')}</div>`
         + `<div class="sp-tl-plot">${bands}<span class="sp-tl-ticks" aria-hidden="true">${tlTicksHtml(a, b)}</span>${rows.join('')}</div></div>${more}${note}</section>`;
@@ -1662,39 +1957,66 @@ export function pageSetRenderedPages(set: PageSet): SetPage[] {
 
 function personPageOpts(r: Render, page: SetPage): PersonPageOptions {
     const set = r.set;
+    const groups: PersonPageGroups = {
+        ...PERSON_PAGE_ALL_GROUPS, research: false, sources: set.options.sources,
+        // The dialog's "Person pages" (1102 §4.4); stories are the protected copy's (buildPageSet).
+        history: set.options.groups.history, childEvents: set.options.groups.childEvents,
+        materials: set.options.groups.materials, pdf: set.options.groups.pdf,
+        ...(r.opts.groups ?? {}),
+    };
     return {
-        personId: page.id as PersonId, lang: set.options.lang, mode: r.mode,
-        groups: {
-            ...PERSON_PAGE_ALL_GROUPS, research: false, sources: set.options.sources,
-            // The dialog's "Person pages" (1102 §4.4); stories are the protected copy's (buildPageSet).
-            history: set.options.groups.history, childEvents: set.options.groups.childEvents,
-            materials: set.options.groups.materials, pdf: set.options.groups.pdf,
-            ...(r.opts.groups ?? {}),
-        },
-        privacy: set.options.privacy, toggles: { history: true, childEvents: true }, research: false,
+        personId: page.id as PersonId, lang: set.options.lang, mode: r.mode, groups,
+        // The history during a life is no part of the research's workshop (spec 166 N1): on with the dialog's
+        // "History", as the book has it; the researchers' section stays out (its group is off).
+        privacy: set.options.privacy, toggles: { history: true, childEvents: true }, research: groups.history,
+        ...(set.options.houses === 'none' ? { noHouses: true } : {}),
+        // Under a person's story, the houses whose page here shows their story (spec 145 T4).
+        ...(setStoryHouses(set).size ? { houseStory: (id: string) => setStoryHouses(set).has(id) } : {}),
         now: set.options.now, toc: false,
         links: {
             mode: 'set', personSlug: set.personSlug, familySlug: set.familySlug, rodSlug: set.rodSlug,
+            ...(set.houseSlug?.size ? { houseSlug: set.houseSlug } : {}),
             // The whole tree: a small line's row leads to its block on "Other families" (spec 026 P3 §2.2).
             ...(set.otherAnchor.size && drawnSlug(r, set.otherSlug) ? { rodAnchor: set.otherAnchor, rodAnchorLabel: r.S.familyPages.otherRow } : {}),
         },
         idPrefix: page.slug,
         ...(r.mode === 'file' ? { images: set.images } : {}),
+        ...(r.mode === 'app' && set.options.imageWait ? { imageWait: set.options.imageWait } : {}),
+        // A fact's main citation ★ as the person page has it (spec 166 B-N5).
+        ...(set.options.citationMain ? { citationMain: true } : {}),
     };
+}
+
+/** "Leave out the living" left nobody of the set's choice (spec 151 P2, story 4). */
+function nothingLeft(set: PageSet): boolean {
+    if (!set.protectedTree.omit) return false;
+    const tree = set.protectedTree.tree;
+    return !set.selection.personIds.some(id => tree.persons[id] && !tree.persons[id].isPlaceholder);
+}
+
+/** The introduction of a set with nobody left: its title and a sentence, not empty counts. */
+function nothingLeftHtml(r: Render, page: SetPage): string {
+    return `<header class="sp-head"><h1 class="sp-h1">${esc(page.title)}</h1><p class="sp-sub">${esc(r.S.book.omitNothing)}</p></header>`;
 }
 
 /** One page's content inside its section (the breadcrumbs, the blocks, the footer). */
 function pageInnerHtml(r: Render, page: SetPage): string {
     const crumbs = crumbsHtml(r, page);
+    if (page.kind === 'house') return `${crumbs}${housePageHtml(r, page)}`;
     if (page.kind === 'person') {
         const o = personPageOpts(r, page);
-        const ctx = { ...(r.opts.personContext?.(o.personId) ?? {}), protected: r.set.protectedTree };
+        // The set's history (the lines' timelines') for every person page (spec 166 N1), unless the caller
+        // says per person (the gift: none for a protected living person, O3).
+        const own = r.opts.personContext?.(o.personId);
+        const history = own ? own.history : r.set.history ?? undefined;
+        const ctx = { ...(own ?? {}), ...(history ? { history } : {}), protected: r.set.protectedTree };
         const data = r.set.protectedTree.lineages.data;
         return `${crumbs}${buildPersonPageBody(preparePersonPageData(data, o, ctx), o)}`;
     }
     const ctx: BookCtx = { ...r.base, idPrefix: page.slug };
     let body = '';
-    if (page.kind === 'rod') body = rodPageHtml(r, page, ctx);
+    if (nothingLeft(r.set) && page.slug === r.set.pages[0]?.slug) body = nothingLeftHtml(r, page);
+    else if (page.kind === 'rod') body = rodPageHtml(r, page, ctx);
     else if (page.kind === 'branch') body = branchPageHtml(r, page, ctx);
     else if (page.kind === 'hub') body = hubPageHtml(r, page, ctx);
     else if (page.kind === 'persons') body = personsHubHtml(r, page, ctx);
@@ -1729,6 +2051,7 @@ function fileTocHtml(r: Render, pages: readonly SetPage[]): string {
     row(F.tocRods, pages.filter(p => (p.kind === 'rod' || p.kind === 'other' || p.kind === 'rodTimeline') && p.slug !== r.set.introSlug));
     row(F.tocFams, pages.filter(p => p.kind === 'family'));
     row(F.tocPers, pages.filter(p => p.kind === 'person'));
+    row(r.S.houses.integration.index, pages.filter(p => p.kind === 'house'));
     row(F.tocIdx, pages.filter(p => p.kind === 'index' || p.kind === 'map'));
     return `<nav class="sp-toc-file" aria-label="${esc(F.tocTitle)}"><h2 class="sp-toc-h">${esc(F.tocTitle)}</h2>${rows.join('')}</nav>`;
 }
@@ -1736,6 +2059,11 @@ function fileTocHtml(r: Render, pages: readonly SetPage[]): string {
 /** The search index for the file's script (§0.7): JSON that never closes its <script> early. */
 function searchIndexJson(set: PageSet): string {
     return jsonForScript(set.searchIndex);
+}
+
+/** The set's rules: the house page's too when it has a house page (spec 030 §13). */
+function setCss(set: PageSet): string {
+    return set.houseSlug?.size ? FAMILY_PAGES_CSS + HOUSE_PAGE_FILE_TOKENS + HOUSE_PAGE_CSS : FAMILY_PAGES_CSS;
 }
 
 function assemble(r: Render, pages: readonly SetPage[], sections: readonly string[]): string {
@@ -1747,7 +2075,7 @@ function assemble(r: Render, pages: readonly SetPage[], sections: readonly strin
         + `<div class="sp-results" id="sp-results" aria-live="polite" hidden></div>${sections.join('')}`
         + `<p class="sp-print-foot">${esc(r.S.familyPages.printFoot(fileName))}</p>`;
     return personPageDocumentShell(set.options.lang, intro?.title ?? fileName, body, r.opts.fontCss ?? '', '', {
-        css: FAMILY_PAGES_CSS,
+        css: setCss(set),
         mainClass: 'pp-file sp-file',
         beforeMain: barHtml(r, null),
         afterMain: `<script type="application/json" id="sp-index">${searchIndexJson(set)}</script>`
@@ -1822,6 +2150,11 @@ export function renderPage(set: PageSet, slug: string): string {
     return html;
 }
 
+/** Draw a page of the window again at its next opening (a house's research came, spec 145 T6). */
+export function forgetRenderedPage(set: PageSet, slug: string): void {
+    windowPages.get(set)?.html.delete(slug);
+}
+
 /** The window's bar of a page (the window's renderer). */
 export function renderPageBar(set: PageSet, slug: string): string {
     return barHtml(windowRender(set).r, set.bySlug.get(slug) ?? null);
@@ -1891,6 +2224,8 @@ export async function buildPageSetFilesAsync(set: PageSet, opts: PageSetHtmlOpti
     pause?: () => Promise<void>;
     progress?: (done: number, total: number) => void;
     emit?: (entry: ZipEntry) => void | Promise<void>;
+    /** An image's bytes for its file (default: the data URL decoded); the gift package reads a stand-in's from the pool. */
+    imageBytes?: (src: string) => Promise<{ mime: string; bytes: Uint8Array } | null>;
 } = {}): Promise<ZipEntry[]> {
     const r = makeRender(set, 'file', opts);
     r.zip = true;
@@ -1916,14 +2251,14 @@ export async function buildPageSetFilesAsync(set: PageSet, opts: PageSetHtmlOpti
     // Last: every image of every page is in the registry by now.
     const files = new Map<number, string>();
     for (const e of set.images.entries()) {
-        const img = dataUrlBytes(e.src);
+        const img = opts.imageBytes ? await opts.imageBytes(e.src) : dataUrlBytes(e.src);
         if (!img) continue;
         const path = `${folders.images}/img-${e.n}.${IMAGE_EXT[img.mime] ?? 'bin'}`;
         files.set(e.n, path);
         await emit({ path, data: img.bytes });
     }
     // The styles live in the files' folder: an image is one folder up.
-    const css = `${personPageFileCss(opts.fontCss ?? '')}${FAMILY_PAGES_CSS}\n`
+    const css = `${personPageFileCss(opts.fontCss ?? '', setCss(set))}\n`
         + set.images.css(n => files.has(n) ? `../${files.get(n)}` : '');
     await emit({ path: `${folders.files}/styl.css`, data: css });
     await emit({ path: `${folders.files}/skript.js`, data: [PERSON_PAGE_SCRIPT, PERSON_PAGE_STORY_SCRIPT, PLACES_MAP_SCRIPT, fanZoomInlineScript(), PAGE_SET_SCRIPT].join(';\n') });
@@ -1934,4 +2269,18 @@ export async function buildPageSetFilesAsync(set: PageSet, opts: PageSetHtmlOpti
 /** The name of the set of files: the file's name with .zip (`Rod-Fisek.zip`). */
 export function pageSetZipName(set: PageSet): string {
     return pageSetFileName(set).replace(/\.html$/, '') + '.zip';
+}
+
+/**
+ * The footer's sentence about the living (spec 026 §9.3): the set's mode when it names living people; a gift's
+ * pages say how the package shows them, those in full and the others by its mode (spec 166 D4), never "full
+ * details" while some are protected.
+ */
+export function pageSetLivingNote(set: PageSet, S: StringsType = getStringsForLang(set.options.lang)): string {
+    const g = set.options.livingShown;
+    const F = S.familyPages;
+    if (!g) return pageSetLivingNames(set).length ? F.privacyNote[set.options.privacy] : '';
+    if (g.mode === 'full' || g.others <= 0) return g.full + Math.max(0, g.others) > 0 ? F.privacyNote.full : '';
+    if (g.full <= 0) return F.privacyNote[g.mode];
+    return F.privacyNoteSplit(g.full, F.privacyNoteRest[g.mode](g.others));
 }

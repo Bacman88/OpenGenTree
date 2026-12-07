@@ -36,6 +36,8 @@
  */
 
 import type { CardHeightMode, CardLine, CardLineStyle, CardValueLines } from './card-fields.js';
+import type { CardDensity, CardPhotoSize } from './types.js';
+import { NORMAL_PHOTO_BOX } from './layout-config.js';
 
 export const CUSTOM_CARD_MIN_WIDTH = 200;
 /** The medium width's cap: the card before the width choice, and the default. */
@@ -76,9 +78,11 @@ export function cardPlaceOffset(dateColumn: number): number {
 /**
  * The card's text styles: the name, a date, a place, a label (labels style),
  * the years under the name, the "+1" after the marriage's place (with its
- * space; the place's font at 600).
+ * space; the place's font at 600), the Normal card's name on its rows
+ * (12.5px, index.html .name-fit-2lines); and the image export's footer: the
+ * tree name and the rest (src/export-image.ts posterFooterLayout).
  */
-export type CardTextKind = 'name' | 'date' | 'place' | 'label' | 'years' | 'more';
+export type CardTextKind = 'name' | 'date' | 'place' | 'label' | 'years' | 'more' | 'nameSmall' | 'posterTitle' | 'posterNote';
 
 /** Widths of texts in one style; returns a width for every text asked for. */
 export type MeasureTexts = (kind: CardTextKind, texts: Iterable<string>) => Map<string, number>;
@@ -100,13 +104,21 @@ export interface CustomCardEntry<L extends CardLineText = CardLine> {
      */
     birth?: string;
     /**
-     * The room (px) the last line keeps free beside the pills on the bottom
-     * edge of a card of one height for the view: the ⇄ pill on the right
-     * (CARD_EDGE_PILL_RIGHT), the ∞ pill on the left (CARD_EDGE_PILL_LEFT).
+     * The room (px) the last line keeps free beside the status mark in the
+     * bottom-right corner (CARD_STATUS_MARK_ROOM) on a card without pills on
+     * its bottom edge (those keep their room below the text, CARD_EDGE_PILL_ROOM).
      * Its rows are wrapped that much narrower, so a text either fits beside
-     * the pills or ends in "…".
+     * the mark or ends in "…".
      */
     lastLineReserve?: number;
+    /** The room (px) the name's rows keep free at their right (the lock on a locked card, index.html). */
+    nameReserve?: number;
+    /**
+     * The size of the photo the card shows (spec 096 §3, cardAvatarSize):
+     * a medium or large one makes the avatar beside the name 44 / 72px;
+     * absent (initials, the small photo) 30px.
+     */
+    photo?: CardPhotoSize;
 }
 
 export interface CustomCardMetrics {
@@ -229,7 +241,7 @@ export function customCardMetrics<L extends CardLineText>(entries: Iterable<Cust
     let content = 0;
     for (const e of list) {
         const head = Math.max(w(nameW, e.name), e.years ? w(yearsW, e.years) : 0);
-        content = Math.max(content, (e.avatar ? CARD_AVATAR_WIDTH + CARD_HEAD_GAP : 0) + head);
+        content = Math.max(content, (e.avatar ? cardAvatarSize(e.photo) + CARD_HEAD_GAP : 0) + head);
         for (const l of e.lines) {
             // Unwrapped: each piece of the place column on one row.
             // The place and its "+1" (set at 600) side by side.
@@ -521,14 +533,47 @@ export interface CardHead {
 
 /** The avatar: the header's content is at least this tall. */
 export const CARD_AVATAR_SIZE = 30;
+
+/**
+ * The avatar of a card of details by the view's photo size (spec 096 §3,
+ * D5; a photo or the initials alike, spec 103 K2.1): 30px (small, or none:
+ * null), 44px medium, 72px large. MUST match index.html body[data-card-fields][data-card-photo].
+ */
+export function cardAvatarSize(photo?: CardPhotoSize | null): number {
+    return photo === 'large' ? 72 : photo === 'medium' ? 44 : CARD_AVATAR_SIZE;
+}
+
+/**
+ * The initials' font size in an avatar of `avatar` px (spec 103 K2.1): in
+ * proportion to it, 12px in the Normal card's 34px avatar and 11px in the
+ * 30px one of a card of details as before; 17 / 29px in the Normal card's
+ * medium and large avatar, 16 / 26px in a card of details'. MUST match
+ * index.html .avatar-initials under body[data-card-photo].
+ */
+export function avatarInitialsSize(avatar: number): number {
+    return Math.round(avatar * 0.36);
+}
 /** A row of the name (15px text). */
 export const CARD_NAME_ROW_HEIGHT = 19;
 /** The years under the name (11px text). */
 export const CARD_YEARS_ROW_HEIGHT = 14;
 /** The birth surname under the name ("roz. Dvořáková", 11px text). */
 export const CARD_BIRTH_ROW_HEIGHT = 14;
-/** A name wraps into at most this many rows (when details may wrap). */
+/** A name wraps into at most this many rows (when details may wrap) on the Register and Custom cards. */
 export const CARD_NAME_MAX_ROWS = 2;
+
+/**
+ * How many rows a card type's name may take: the Normal and the Detailed
+ * card show the whole name on as many rows as it needs (0, T40; the card
+ * grows), the Register and Custom cards at most CARD_NAME_MAX_ROWS (the last
+ * ends in "…"). The Compact card keeps one row (the screen shortens it).
+ * The one source for the screen and the image export.
+ */
+export function cardNameMaxRows(density: CardDensity): CardValueLines {
+    if (density === 'normal' || density === 'detailed') return 0;
+    if (density === 'compact') return 1;
+    return CARD_NAME_MAX_ROWS;
+}
 /** The card's header: 10px padding, the 30px name row, 10px padding. A card without lines is this tall. */
 export const CARD_HEAD_HEIGHT = 50;
 /** Between the header and the first line. */
@@ -540,23 +585,22 @@ export const CARD_ROW_HEIGHT = 17;
 /** Between two details when a detail may take more than one row (the rows of one stay apart from the next). */
 export const CARD_DETAIL_GAP = 3;
 /**
- * The room a card of details as tall as its content (the height "by
- * content") takes at its bottom for the pills on its bottom edge (∞ on the
- * left, ⇄ on the right): 18px tall, they reach 9px into the card, so the card
- * grows by 12px (padding 10 → 22) and the pills cover no text.
+ * The room a card of details takes at its bottom for the pills on its bottom
+ * edge (∞ on the left, ⇄ and the sibling order on the right): 18px tall, they
+ * reach 9px into the card, so the card grows by 12px (padding 10 → 22) and the
+ * pills cover no text. With the height "by content" that card grows; with one
+ * height for the view the view's height makes room for it (1113: its last line
+ * keeps the card's whole width, never wrapped narrow beside the pills).
  */
 export const CARD_EDGE_PILL_ROOM = 12;
 /**
- * The room the last line of a card of one height for the view keeps at its
- * right for the ⇄ pill on the bottom-right edge (index.html .has-edge-br,
- * the same 46px as the line's padding there: "⇄ N ↗").
+ * The room a line of a card of details keeps at its right where it may reach
+ * the height of the status mark in the bottom-right corner (index.html
+ * .has-status-room, spec 066 P4 §2: padding-right 22px).
  */
-export const CARD_EDGE_PILL_RIGHT = 46;
-/**
- * The same at the left for the ∞ pill on the bottom-left edge ("▸ ∞ 2",
- * index.html .edge-bl-room: the line's padding there).
- */
-export const CARD_EDGE_PILL_LEFT = 52;
+export const CARD_STATUS_MARK_ROOM = 22;
+/** The room a locked card of details keeps at the right of its name for the lock (index.html .locked .name: padding-right). */
+export const CARD_LOCK_NAME_ROOM = 5;
 /** The partner line on a card taller than one row a detail: the middle of its header. */
 export const CARD_HEAD_LINE_Y = 25;
 /** The same with the years under the name: the middle of the taller header (10 + 33 / 2). */
@@ -566,10 +610,13 @@ export const CARD_HEAD_LINE_Y_YEARS = 10 + (CARD_NAME_ROW_HEIGHT + CARD_YEARS_RO
  * The height of a header's content: the name's rows (19px each), the birth
  * surname (14px) and the years (14px) when there are any, at least the
  * avatar's 30px. One row: 30; with years 33; two rows 38; two rows and years
- * 52; one row, the birth surname and years 47.
+ * 52; one row, the birth surname and years 47. `avatar`: the avatar's size
+ * (cardAvatarSize, spec 096 §3): beside a 44 or 72px photo the name, the
+ * birth surname and the years fit without a taller header (three rows and
+ * the years beside the 72px one).
  */
-export function cardHeadBlock(nameRows: number, years: boolean, birth = false): number {
-    return Math.max(CARD_AVATAR_SIZE, CARD_NAME_ROW_HEIGHT * Math.max(1, nameRows)
+export function cardHeadBlock(nameRows: number, years: boolean, birth = false, avatar: number = CARD_AVATAR_SIZE): number {
+    return Math.max(avatar, CARD_NAME_ROW_HEIGHT * Math.max(1, nameRows)
         + (birth ? CARD_BIRTH_ROW_HEIGHT : 0) + (years ? CARD_YEARS_ROW_HEIGHT : 0));
 }
 
@@ -601,6 +648,7 @@ export function cardLinesTop(block: number = CARD_AVATAR_SIZE): number {
  */
 export function customCardRows<L extends CardLineText>(entries: Iterable<CustomCardEntry<L>>, metrics: CustomCardMetrics,
     measure: MeasureTexts, valueLines: CardValueLines, style: CardLineStyle = 'marks',
+    nameMaxRows: CardValueLines = CARD_NAME_MAX_ROWS,
 ): { rows: Map<L, CardLineRows>; heights: number[]; heads: CardHead[] } {
     const list = [...entries];
     const room = customCardContentWidth(metrics.cardWidth);
@@ -611,7 +659,7 @@ export function customCardRows<L extends CardLineText>(entries: Iterable<CustomC
 
     if (style === 'labels') {
         const fullWidth = Math.max(1, room - (metrics.labelColumn ?? 0) - CARD_LABEL_GAP);
-        // The last line beside the ⇄ pill is that much narrower.
+        // The last line beside the status mark is that much narrower.
         const valueWidthOf = (l: L): number => Math.max(1, fullWidth - (reserveOf.get(l) ?? 0));
         // The dates first: what is left of the date's last row is the place's first.
         const dated = list.flatMap(e => e.lines.filter(l => !!l.date));
@@ -675,7 +723,7 @@ export function customCardRows<L extends CardLineText>(entries: Iterable<CustomC
                 const long = isLongCardDate(l, date, metrics.dateColumn);
                 if (long) rows.get(l)!.longDate = true;
                 // One row with a long date: the place in the room 6px after the date;
-                // the last line beside the ⇄ pill that much narrower.
+                // the last line beside the status mark that much narrower.
                 const width = Math.max(1, room - (reserveOf.get(l) ?? 0) - (l.wide ? CARD_MARK_WIDTH + CARD_COLUMN_GAP
                     : long && valueLines === 1 ? CARD_MARK_WIDTH + CARD_COLUMN_GAP + date + CARD_COLUMN_GAP
                         : cardPlaceOffset(metrics.dateColumn)));
@@ -697,17 +745,20 @@ export function customCardRows<L extends CardLineText>(entries: Iterable<CustomC
         });
     }
 
-    // The name: two rows at most when details may wrap, else one (shrunk on screen when long).
+    // The name: when details may wrap, two rows at most (`nameMaxRows`, the
+    // Register and Custom cards) or the whole name (0: the Detailed card, T40);
+    // else one (shrunk on screen when long).
     const names = valueLines === 1 ? null : wrapCardTexts(list.map(e => ({
-        text: e.name, kind: 'name' as const, maxLines: CARD_NAME_MAX_ROWS as CardValueLines,
-        width: Math.max(1, room - (e.avatar ? CARD_AVATAR_WIDTH + CARD_HEAD_GAP : 0)),
+        text: e.name, kind: 'name' as const, maxLines: nameMaxRows,
+        width: Math.max(1, room - (e.avatar ? cardAvatarSize(e.photo) + CARD_HEAD_GAP : 0) - (e.nameReserve ?? 0)),
     })), measure);
     const heads: CardHead[] = list.map((e, i) => {
         const wrapped = names?.[i];
         const name = wrapped && wrapped.rows.length ? wrapped.rows.map(r => r.text) : [e.name];
         const years = e.years ?? '';
         const birth = e.birth ?? '';
-        return { name, cut: !!wrapped?.cut, years, birth, block: cardHeadBlock(name.length, !!years, !!birth) };
+        const avatar = e.avatar ? cardAvatarSize(e.photo) : CARD_AVATAR_SIZE;
+        return { name, cut: !!wrapped?.cut, years, birth, block: cardHeadBlock(name.length, !!years, !!birth, avatar) };
     });
     const detailGap = valueLines === 1 ? 0 : CARD_DETAIL_GAP;
     const heights = list.map((e, i) => customCardHeight(e.lines.map(l => valueLines === 1 ? 1 : rows.get(l)!.rows.length),
@@ -740,11 +791,13 @@ export function customCardHeight(rowCounts: readonly number[], headBlock: number
  * its own height (customCardRows heights, LayoutConfig.personHeights).
  */
 export function customCardViewHeight(detailsOn: number, valueLines: CardValueLines, heights: Iterable<number>,
-    years = false, birth = false): number {
+    years = false, birth = false, avatar: number = CARD_AVATAR_SIZE): number {
     if (valueLines === 1) {
         // `birth`: a card of the view has the birth surname under its name
         // (src/person-name.ts); the header of every card makes room for it.
-        return customCardHeight([], cardHeadBlock(1, years, birth)) + CARD_LINES_GAP + CARD_ROW_HEIGHT * Math.max(0, detailsOn);
+        // `avatar`: the view's largest avatar (a card with a medium or large
+        // photo, spec 096 §3); every card is as tall as that one.
+        return customCardHeight([], cardHeadBlock(1, years, birth, avatar)) + CARD_LINES_GAP + CARD_ROW_HEIGHT * Math.max(0, detailsOn);
     }
     let tallest = CARD_HEAD_HEIGHT;
     for (const h of heights) tallest = Math.max(tallest, h);
@@ -778,6 +831,136 @@ export function customCardCutLines<L extends CardLineText>(entries: Iterable<Cus
     return cut;
 }
 
+// ============= The Normal card's name on rows (T40) =============
+
+/** The Normal card's height with a name of at most two rows (layout-config.ts CARD_SIZE, index.html .person-card). */
+export const NORMAL_CARD_HEIGHT = 64;
+/**
+ * The Normal card's text column: 188 − 2 × 1 (border) − 2 × 9 (padding) − 34
+ * (avatar) − 8 (gap) = 126px; a card without an avatar (a placeholder) has
+ * the 34px and the gap back: 168px (index.html .person-card).
+ */
+export const NORMAL_CARD_NAME_WIDTH = 126;
+export const NORMAL_CARD_NAME_WIDTH_BARE = 168;
+/** A row of the Normal card's name on rows: 12.5px × 1.15 (index.html .name-fit-2lines). */
+export const NORMAL_CARD_NAME_ROW_HEIGHT = 14.375;
+
+/**
+ * One Normal card's name, as the card splits it: the given names, the
+ * surname, and whether the avatar stands beside it. `textWidth`: the card's
+ * text column when the view's cards are not the small ones (spec 096 §2,
+ * normalCardTextWidth); absent = by `avatar`, 126 or 168px. `photo`: the
+ * size of the avatar the card shows, a photo or the initials (absent: none,
+ * or the small one).
+ */
+export interface NormalCardName {
+    given: string;
+    surname: string;
+    avatar: boolean;
+    textWidth?: number;
+    photo?: CardPhotoSize;
+}
+
+/**
+ * The Normal card's text column in a view of a photo size (spec 096 §2,
+ * layout-config.ts NORMAL_PHOTO_BOX): beside the avatar 126px in every size (the box
+ * grows with the avatar, a photo or the initials alike, spec 103 K2.1); a
+ * card without an avatar (a placeholder) the card's width less its border
+ * and padding of 9.
+ */
+export function normalCardTextWidth(view: CardPhotoSize, avatar: boolean): number {
+    const box = NORMAL_PHOTO_BOX[view];
+    if (!avatar) return box.cardWidth - 2 - 2 * NORMAL_PHOTO_BOX.small.padX;
+    return box.cardWidth - 2 - 2 * box.padX - box.avatar - 8;
+}
+
+/** The rows of a Normal card's name: the given names' rows, then the surname's. */
+export interface NormalCardNameRows {
+    given: string[];
+    surname: string[];
+}
+
+/**
+ * The Normal card's name on rows (the step after the two-line one in the
+ * screen's name fitting, renderer.ts fitCardNames): the given names on rows
+ * of their own, the surname on the next, each wrapped at 12.5px into the text
+ * column (wrapCardTexts: after a space, "-", "–" or "/"; a word wider than the
+ * column between characters), never shortened. A name that fits its two rows
+ * has one row each (none for an empty part). All names in one batch.
+ */
+export function normalCardNameRows(names: readonly NormalCardName[], measure: MeasureTexts): NormalCardNameRows[] {
+    const requests: WrapRequest[] = [];
+    for (const n of names) {
+        const width = n.textWidth ?? (n.avatar ? NORMAL_CARD_NAME_WIDTH : NORMAL_CARD_NAME_WIDTH_BARE);
+        requests.push({ text: n.given, width, maxLines: 0, kind: 'nameSmall' });
+        requests.push({ text: n.surname, width, maxLines: 0, kind: 'nameSmall' });
+    }
+    const wrapped = wrapCardTexts(requests, measure);
+    return names.map((_, i) => ({
+        given: wrapped[2 * i].rows.map(r => r.text),
+        surname: wrapped[2 * i + 1].rows.map(r => r.text),
+    }));
+}
+
+/** The large Normal card with a photo (spec 096 §2): its height, and where its text block starts and ends below the rows. */
+export const NORMAL_LARGE_PHOTO_HEIGHT = 96;
+const LARGE_TEXT_TOP = 15;      // the first row of the name, as on the 64px card (D13)
+const LARGE_META_ROW = 14;      // the row of the dates
+const LARGE_BOTTOM = 9;         // the bottom margin and the border
+
+/**
+ * The Normal card's height for its name's rows: the card as it always was
+ * (64px) for two rows or fewer, 14.375px more for each row after the second,
+ * rounded up to whole pixels (the layout's card height, LayoutConfig.personHeights).
+ * With a large photo (spec 096 §2) 96px, the name's rows beside the photo
+ * from y = 15 and the dates under them; taller from the fifth row on.
+ * A medium photo fits the 64px card: as without one.
+ */
+export function normalCardHeight(nameRows: number, photo?: CardPhotoSize): number {
+    if (photo === 'large') {
+        return Math.max(NORMAL_LARGE_PHOTO_HEIGHT,
+            LARGE_TEXT_TOP + Math.ceil(nameRows * NORMAL_CARD_NAME_ROW_HEIGHT) + LARGE_META_ROW + LARGE_BOTTOM);
+    }
+    if (nameRows <= 2) return NORMAL_CARD_HEIGHT;
+    return NORMAL_CARD_HEIGHT + Math.ceil((nameRows - 2) * NORMAL_CARD_NAME_ROW_HEIGHT);
+}
+
+/**
+ * The cards of a view whose name takes more than two rows, or that show a
+ * large photo, and their height (normalCardHeight); null when every name fits
+ * its two rows and no card has a large photo (the layout then spaces every
+ * card by the one 64px height, as before).
+ */
+export function normalCardHeights<K>(names: ReadonlyMap<K, NormalCardName>, measure: MeasureTexts): Map<K, number> | null {
+    const keys = [...names.keys()];
+    const rows = normalCardNameRows(keys.map(k => names.get(k)!), measure);
+    let out: Map<K, number> | null = null;
+    rows.forEach((r, i) => {
+        const n = r.given.length + r.surname.length;
+        const photo = names.get(keys[i])!.photo;
+        if (n <= 2 && photo !== 'large') return;
+        (out ??= new Map()).set(keys[i], normalCardHeight(n, photo));
+    });
+    return out;
+}
+
+/**
+ * Where a text's rows were broken: the text between one row and the next (a
+ * space when the row broke after one, '' after "-" or inside a word). The
+ * screen puts it between the rows' elements, so the name reads whole as text.
+ */
+export function rowSeparators(text: string, rows: readonly string[]): string[] {
+    const out: string[] = [];
+    let at = 0;
+    rows.forEach((row, i) => {
+        const found = text.indexOf(row, at);
+        const end = found < 0 ? at : found + row.length;
+        if (i > 0) out.push(found < 0 ? '' : text.slice(at, found));
+        at = end;
+    });
+    return out;
+}
+
 // ============= Browser: measuring in the card's fonts =============
 
 /** The CSS each kind is set in on the card (index.html, the custom density). */
@@ -788,6 +971,9 @@ const KIND_STYLE: Record<CardTextKind, string> = {
     label: 'font: 600 12px var(--font-sans); font-variant-numeric: tabular-nums;',
     more: 'font: 600 12px var(--font-sans); font-variant-numeric: tabular-nums;',
     years: 'font: 400 11px var(--font-sans); font-variant-numeric: tabular-nums;',
+    nameSmall: 'font: 600 12.5px var(--font-serif);',
+    posterTitle: 'font: 600 16px var(--font-serif);',
+    posterNote: 'font: 400 12px var(--font-serif);',
 };
 /** The faces those styles use, to know whether they are loaded yet. */
 const KIND_FACES = ['600 15px "Strom Serif"', '500 12px "Instrument Sans"', '400 12px "Instrument Sans"', '600 12px "Instrument Sans"'];

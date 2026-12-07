@@ -1,5 +1,5 @@
 import { test, expect, Page } from '@playwright/test';
-import { openApp, card, createFirstPerson, AFTER_HAND_OVER } from './helpers.js';
+import { openApp, card, createFirstPerson, closeHandedOver } from './helpers.js';
 
 /**
  * A link from Strom Research (?live= / ?send= / ?adopt=) that cannot reach
@@ -94,6 +94,21 @@ test.describe('couldn\'t connect to the research', () => {
         // ("Undo" of the change before it may ride along: one toast at a time)
         await expect(page.locator('.toast[data-kind="research-connect"]')).toHaveText(
             /^Connecting to Strom Research… If the browser asks about “Access other apps and services on this device”, choose Allow\.(Undo)?$/);
+    });
+
+    test('the browser never shows its question (most8 on Windows): "Connecting…" ends in the dialog with the way to allow it, not for ever', async ({ page }) => {
+        await page.clock.install();
+        await setup(page, 'prompt');
+        await page.unroute(`${BRIDGE}/**`);
+        await page.route(`${BRIDGE}/**`, () => { /* held: the browser's question never comes */ });
+        void page.evaluate((b) => window.Strom.UI.openExternalRequest(new URLSearchParams({ live: b })), BRIDGE);
+        await expect(page.locator('.toast[data-kind="research-connect"]')).toBeVisible();
+        await page.clock.fastForward(61_000);
+        const d = dialog(page);
+        await expect(d).toBeVisible();
+        await expect(d.locator('.research-connect-failed')).toHaveAttribute('data-reason', 'prompt');
+        await expect(d.locator('.connect-reason')).toHaveText('The browser is waiting for permission');
+        await expect(page.locator('.toast[data-kind="research-connect"]')).toHaveCount(0);
     });
 
     test('allowed and still unreachable: the research is not responding, Try again asks again', async ({ page }) => {
@@ -233,7 +248,7 @@ test.describe('couldn\'t connect to the research', () => {
         });
         await expect(d).toHaveCount(0);
         await page.locator('#research-adopt-confirm').click();
-        await expect(page.locator('.toast')).toContainText('is now linked to the research', AFTER_HAND_OVER);
+        await closeHandedOver(page);
         expect(posted).toHaveLength(1);
         expect(await page.evaluate(() => sessionStorage.getItem('strom-pending-adopt'))).toBeNull();
     });

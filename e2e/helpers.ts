@@ -88,11 +88,13 @@ export async function stubPersistence(page: Page, granted: boolean): Promise<voi
  * "On this day" card is off unless `{ onThisDay: true }` — the fixtures and
  * the sample tree have anniversaries, and on those dates the card (shown once
  * the tree is idle) would cover the controls a suite taps, so a suite would
- * fail only on those days.
+ * fail only on those days. The one-time offer of Migration over time on the
+ * map counts as spent unless `{ mapTimeTip: true }` — it stands left of the
+ * map's controls over the points a suite presses.
  */
 export async function openApp(
     page: Page,
-    opts: { researchPromo?: boolean; fileCopyReminders?: boolean; tourOffer?: boolean; whatsNew?: boolean; onThisDay?: boolean } = {},
+    opts: { researchPromo?: boolean; fileCopyReminders?: boolean; tourOffer?: boolean; whatsNew?: boolean; onThisDay?: boolean; mapTimeTip?: boolean } = {},
 ): Promise<void> {
     if (!opts.researchPromo) await seedResearchPromoSeen(page);
     if (!opts.whatsNew) await seedWhatsNewSeen(page);
@@ -105,11 +107,40 @@ export async function openApp(
             } catch { /* no storage: nothing to seed */ }
         });
     }
+    if (!opts.mapTimeTip) {
+        await page.addInitScript(() => {
+            try {
+                if (localStorage.getItem('strom.map.timeTipSeen') === null) localStorage.setItem('strom.map.timeTipSeen', '1');
+            } catch { /* no storage: nothing to seed */ }
+        });
+    }
     await page.goto('/strom.html');
     await expect(page.locator('.toolbar')).toBeVisible();
     // The toolbar is static HTML: wait until the startup tree is read and
     // editing is allowed (html.app-loading, main.ts).
     await expect(page.locator('html')).not.toHaveClass(/app-loading/);
+}
+
+/**
+ * Reload the page and wait, as openApp does, until the startup tree is read
+ * (html.app-loading gone). The load event comes before it: a research menu
+ * opened or a bridge polled in between finds no tree yet and does nothing.
+ */
+export async function reloadApp(page: Page): Promise<void> {
+    await page.reload();
+    await expect(page.locator('html')).not.toHaveClass(/app-loading/);
+}
+
+/**
+ * A page opened beside the app's main window as a whole app of its own: a
+ * browser without Web Locks (no window roles, every tab loads and saves the
+ * trees; another tab's save is told over tab-sync). Without it, another tab
+ * of the app is "already open" and loads nothing. Call before its goto.
+ */
+export async function asWindowlessTab(page: Page): Promise<void> {
+    await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'locks', { configurable: true, value: undefined });
+    });
 }
 
 /**
@@ -124,6 +155,18 @@ export async function openApp(
  * loads at the first try; research-adopt-ids walks the tries.
  */
 export const AFTER_HAND_OVER = { timeout: 4_000 + 5_000 };
+
+/**
+ * The hand-over ended linked in its dialog (A175: the dialog stays with its steps): the sentence there,
+ * every step done, then the dialog closed (its Close).
+ */
+export async function closeHandedOver(page: Page, opts: { timeout?: number } = AFTER_HAND_OVER): Promise<void> {
+    const dialog = page.locator('#research-adopt-modal');
+    await expect(dialog.locator('.research-adopt-end')).toHaveText('The tree is linked with the research.', opts);
+    await expect(dialog.locator('ul.steps > li.done')).toHaveCount(4);
+    await dialog.locator('#research-adopt-close').click();
+    await expect(dialog).toHaveCount(0);
+}
 
 /** The visible person modal (add/edit). */
 export function personModal(page: Page): Locator {
@@ -170,6 +213,33 @@ export async function createFirstPerson(
     await fillPerson(page, firstName, lastName, opts);
 }
 
+/**
+ * Import `data` as a new tree in the page and wait until it is in. The import
+ * is started by one call and its end read by short calls that return at once:
+ * a page.evaluate that awaits a promise (the import's IndexedDB work) is
+ * sometimes answered "Promise was collected" by the DevTools protocol on a
+ * loaded runner, typically while the start's first render still runs, and
+ * Playwright reports that as "Execution context was destroyed, most likely
+ * because of a navigation", although nothing navigated and the import
+ * finishes (the only address change of that moment is the start's own
+ * `?tree=`, a history.replaceState).
+ */
+export async function importAsNewTree(page: Page, data: unknown, name: string): Promise<void> {
+    await page.evaluate(({ data, name }) => {
+        const w = window as unknown as { __e2eImport?: { done: boolean; error?: string } };
+        const state: { done: boolean; error?: string } = { done: false };
+        w.__e2eImport = state;
+        window.Strom.DataManager.importAsNewTree(data as never, name).then(
+            () => { state.done = true; },
+            (err: unknown) => { state.done = true; state.error = String(err); },
+        );
+    }, { data, name });
+    await expect.poll(() => page.evaluate(() => {
+        const state = (window as unknown as { __e2eImport?: { done: boolean; error?: string } }).__e2eImport;
+        return state?.done ? state.error ?? 'imported' : 'importing';
+    })).toBe('imported');
+}
+
 /** A person for seedTree: parents and partners by key; any other field goes on the person as it is. */
 export interface SeedPerson {
     firstName: string;
@@ -204,10 +274,8 @@ export async function seedTree(page: Page, people: Record<string, SeedPerson>, n
         }
     }
     const focusId = focus ?? Object.keys(people)[0];
-    await page.evaluate(async ({ persons, partnerships, name, focusId }) => {
-        await window.Strom.DataManager.importAsNewTree({ persons, partnerships } as never, name);
-        await window.Strom.TreeRenderer.setFocus(focusId as never);
-    }, { persons, partnerships, name, focusId });
+    await importAsNewTree(page, { persons, partnerships }, name);
+    await page.evaluate(async (focusId) => { await window.Strom.TreeRenderer.setFocus(focusId as never); }, focusId);
     await expect(card(page, people[focusId].firstName)).toBeVisible();
 }
 
@@ -357,6 +425,34 @@ export async function addRelation(
  * Export the active tree as JSON (no encryption) and return the download's
  * local file path. `privacy` picks the living-person privacy mode.
  */
+/**
+ * Pick the protection of the living in the export dialog (spec 151 §2: one radio
+ * block). An output without living people has no choice (one sentence): nothing to do.
+ */
+export async function chooseExportPrivacy(
+    pwd: Locator,
+    mode: 'full' | 'initials' | 'minimal' | 'anonymous' | string
+): Promise<void> {
+    // Another tree's block is drawn again once that tree is read.
+    await expect(pwd.locator('#export-privacy-section[data-pending]')).toHaveCount(0);
+    const radio = pwd.locator(`#export-privacy-section input[type="radio"][value="${mode}"]`);
+    if (await radio.count() > 0) await radio.check();
+}
+
+/**
+ * Pick the protection of the living in an output's block (spec 151 §3, §4:
+ * the share dialog's `#share-privacy-section`, the poster's
+ * `#poster-privacy-section`). Without living people there is no choice.
+ */
+export async function choosePrivacyIn(
+    root: Locator, host: string,
+    mode: 'full' | 'initials' | 'minimal' | 'anonymous' | string
+): Promise<void> {
+    const radio = root.locator(`${host} input[type="radio"][value="${mode}"]`);
+    await expect(root.locator(host)).toBeAttached();
+    if (await radio.count() > 0) await radio.check();
+}
+
 export async function exportTreeJson(
     page: Page,
     privacy: 'full' | 'initials' | 'minimal' | 'anonymous' = 'full'
@@ -365,7 +461,7 @@ export async function exportTreeJson(
     await page.evaluate(() => window.Strom.UI.exportTargetTreeJSON());
     const pwd = page.locator('#export-password-modal');
     await expect(pwd).toBeVisible();
-    await pwd.locator('#export-privacy-mode').selectOption(privacy);
+    await chooseExportPrivacy(pwd, privacy);
     const [download] = await Promise.all([
         page.waitForEvent('download'),
         pwd.locator('#export-submit-btn').click(),
@@ -396,8 +492,9 @@ export async function importJsonAsNewTree(page: Page, filePath: string, treeName
  */
 export async function controlCardComesBack(page: Page): Promise<void> {
     await openApp(page);
-    await page.getByRole('button', { name: 'Try a sample tree' }).click();
-    await expect(card(page, 'Johan')).toBeVisible();
+    await page.getByRole('button', { name: 'Try the small sample' }).click();
+    // WebKit on a loaded machine (the whole suite in parallel) takes longer than 5 s to draw the sample tree.
+    await expect(card(page, 'Johan')).toBeVisible({ timeout: 15000 });
     const block = page.locator('.control-block');
     const panel = page.locator('#minimap-panel');
     // A fit while a zoom or the opening view still glides is taken over by the
@@ -446,15 +543,392 @@ export async function openTreeActions(page: Page): Promise<Locator> {
 }
 
 /**
- * "Change structure ⌄" opened in the visible list of tree actions (the ⋯
- * flyout, the tree sheet, the tree manager's ⋯). Returns its group of rows.
+ * "Change structure…" chosen in the visible list of tree actions (the ⋯
+ * flyout, the tree sheet, the tree manager's ⋯; spec 139 §1). Returns the
+ * dialog, its options shown.
  */
-export async function openTreeStructure(page: Page, scope?: Locator): Promise<Locator> {
-    const toggle = (scope ?? page.locator('body')).locator('.tree-actions-structure-toggle').filter({ visible: true }).first();
-    await expect(toggle).toBeVisible();
-    if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
-    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
-    const group = page.locator(`[id="${await toggle.getAttribute('aria-controls')}"]`);
-    await expect(group).toBeVisible();
-    return group;
+export async function openStructureDialog(page: Page, scope?: Locator): Promise<Locator> {
+    const item = (scope ?? page.locator('body')).locator('[data-action="structure"]').filter({ visible: true }).first();
+    await expect(item).toBeVisible();
+    await item.click();
+    const dialog = page.locator('#structure-modal');
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toHaveAttribute('data-step', 'options');
+    return dialog;
+}
+
+/**
+ * The operations of Change structure… as the old rows named them: `makeTree`
+ * (a new tree from a selection: the step "who to take"), `duplicate` (the
+ * copy's summary), `splitFamilies`, `split`
+ * (separate parts), `mergeInto` (the whole tree into another, through the
+ * guide), `mergeView` (the open view into another: A selection, the current view).
+ */
+export type StructureRun = 'makeTree' | 'duplicate' | 'splitFamilies' | 'split' | 'mergeInto' | 'mergeView';
+
+const STRUCTURE_OPTION: Record<StructureRun, string> = {
+    makeTree: 'select', duplicate: 'copy', splitFamilies: 'families', split: 'parts', mergeInto: 'into', mergeView: 'into',
+};
+
+/** Run an operation through Change structure… (opened from `scope`, see openStructureDialog). */
+export async function runStructure(page: Page, run: StructureRun, scope?: Locator): Promise<void> {
+    const dialog = await openStructureDialog(page, scope);
+    await dialog.locator(`.menu-option[data-action="${STRUCTURE_OPTION[run]}"]`).click();
+    // A new tree from a selection: who to take (§3); a copy: its summary with the name (§4).
+    if (run === 'makeTree') { await expect(dialog).toHaveAttribute('data-step', 'who'); return; }
+    if (run === 'duplicate') { await expect(dialog).toHaveAttribute('data-step', 'summary'); return; }
+    if (run !== 'mergeInto' && run !== 'mergeView') return;
+    await expect(dialog).toHaveAttribute('data-step', 'join-what');
+    await dialog.locator(`[data-join="${run === 'mergeInto' ? 'whole' : 'selection'}"]`).click();
+    await dialog.locator('[data-action="continue"]').click();
+    if (run === 'mergeInto') return;
+    // A selection: who to take (§3, its 'join' mode), the current view; on to the guide.
+    await expect(dialog).toHaveAttribute('data-step', 'who');
+    const view = dialog.locator('#structure-who-tab-view');
+    await view.click();
+    await expect(view).toHaveAttribute('aria-selected', 'true');
+    const go = dialog.locator('#structure-footer [data-action="continue"]');
+    await expect(go).toBeEnabled();
+    await go.click();
+}
+
+/** A satellite's "Follow selection" mode (spec 079 K2.1): switch, mark or off. */
+export function followModeOf(page: Page): Promise<string | null> {
+    return page.locator('.sat-follow').getAttribute('data-mode');
+}
+
+/** Choose a satellite's "Follow selection" mode in its header's menu. */
+export async function setFollowMode(page: Page, mode: 'switch' | 'mark' | 'off'): Promise<void> {
+    if (await followModeOf(page) === mode) return;
+    await page.locator('.sat-follow').click();
+    await page.locator(`.sat-follow-menu [role="menuitemradio"][data-mode="${mode}"]`).click();
+    await expect(page.locator('.sat-follow')).toHaveAttribute('data-mode', mode);
+}
+
+// ---------------------------------------------------------------------------
+// The import guide (spec 134): steps, counts and the write of part A.
+
+/** The step the import guide stands on (its `aria-current` item in the step list). */
+export function mergeCurrentStep(wizard: Locator): Locator {
+    return wizard.locator('#merge-progress [aria-current="step"]');
+}
+
+/** One of the guide's four counts (joined, added = new, skipped = not added, pending = to decide). */
+export function mergeCount(wizard: Locator, kind: 'joined' | 'added' | 'skipped' | 'pending'): Locator {
+    return wizard.locator(`#merge-counts [data-count="${kind}"] .merge-stat-value`);
+}
+
+/** Step 1 → the primary button compares: the guide stands on step 2 with the list of pairs. */
+export async function mergeCompare(wizard: Locator): Promise<void> {
+    await expect(mergeCurrentStep(wizard)).toHaveAttribute('data-step', '1');
+    await wizard.locator('#merge-next').click();
+    await expect(mergeCurrentStep(wizard)).toHaveAttribute('data-step', '2');
+}
+
+/** Step 2's groups: Maybe the same, The same (score 80+), New. */
+export type MergeGroup = 'maybe' | 'same' | 'new';
+
+/** A row of step 2's list (the shown group only). */
+export function mergeRow(wizard: Locator, text: string | RegExp): Locator {
+    return wizard.locator('#merge-match-list .merge-item').filter({ hasText: text });
+}
+
+/**
+ * An import that is a copy of its tree (13b: everyone joined, the write would
+ * change nothing in the chosen scope) shows a sentence in step 2 instead of
+ * the list: Show the comparison brings the list.
+ */
+export async function mergeShowCopy(wizard: Locator): Promise<void> {
+    const show = wizard.locator('.merge-s2-show-copy');
+    if (!await show.isVisible()) return;
+    await show.click();
+    await expect(wizard.locator('#merge-match-list')).toBeAttached();
+}
+
+/**
+ * Step 2's list of pairs: past the sentence of a copy of the tree (13b), and on
+ * a phone (and a phone held sideways), where the list is a sheet over the
+ * pair, opened by "Pair i of n ▾".
+ */
+export async function mergeOpenList(wizard: Locator): Promise<void> {
+    await mergeShowCopy(wizard);
+    if (await wizard.locator('#merge-match-list').isVisible()) return;
+    const open = wizard.locator('.merge-pair-open');
+    await open.click();
+    await expect(open).toHaveAttribute('aria-expanded', 'true');
+    await expect(wizard.locator('#merge-match-list')).toBeVisible();
+}
+
+/** Show a group of step 2 (its tab). */
+export async function mergeGroup(wizard: Locator, group: MergeGroup): Promise<void> {
+    await mergeOpenList(wizard);
+    const tab = wizard.locator(`.merge-tab[data-group="${group}"]`);
+    await tab.click();
+    await expect(tab).toHaveAttribute('aria-selected', 'true');
+}
+
+/**
+ * Choose the pair (or new person) whose row says `text` in step 2, in
+ * whichever group it stands (`group` to look in one only): the pair shows on
+ * the right. Returns the chosen row.
+ */
+export async function mergePair(wizard: Locator, text: string | RegExp, group?: MergeGroup): Promise<Locator> {
+    const groups: MergeGroup[] = group ? [group] : ['maybe', 'same', 'new'];
+    await mergeOpenList(wizard);
+    for (const g of groups) {
+        const tab = wizard.locator(`.merge-tab[data-group="${g}"]`);
+        if (await tab.getAttribute('aria-selected') !== 'true') await mergeGroup(wizard, g);
+        const row = mergeRow(wizard, text);
+        if (await row.count() > 0) {
+            await row.first().click();
+            await expect(mergeRow(wizard, text).first()).toHaveAttribute('aria-selected', 'true');
+            await expect(wizard.locator('#merge-pair')).toBeVisible();
+            return mergeRow(wizard, text).first();
+        }
+    }
+    throw new Error(`No pair "${String(text)}" in step 2`);
+}
+
+/**
+ * Every pair of step 2 still to decide (a row with a person of the tree on
+ * its other side, in Maybe the same or The same) joined, one by one: the
+ * pending count ends at 0.
+ */
+export async function mergeJoinPending(wizard: Locator): Promise<void> {
+    for (const g of ['maybe', 'same'] as MergeGroup[]) {
+        await mergeGroup(wizard, g);
+        const open = wizard.locator('#merge-match-list .merge-item[data-fate="pending"]').filter({ has: wizard.page().locator('.merge-item-other') });
+        for (let n = await open.count(); n > 0; n--) {
+            await open.first().click();
+            await wizard.locator('#merge-pair .merge-dec[data-dec="same"]').click();
+            await expect(open).toHaveCount(n - 1);
+        }
+    }
+    await expect(mergeCount(wizard, 'pending')).toHaveText('0');
+}
+
+/**
+ * Every pair of step 2 still to decide goes as new: the rest at once ("Add as
+ * new (n)"), then the pairs the rest leaves out one by one (a pair of one
+ * family, 134 N2: its person has the same parents, child or partner as the
+ * tree's). The pending count ends at 0.
+ */
+export async function mergePendingAsNew(wizard: Locator): Promise<void> {
+    const rest = wizard.getByRole('button', { name: /^Add as new \(\d+\)$/ });
+    if (await rest.count()) await rest.first().click();
+    const pending = mergeCount(wizard, 'pending');
+    for (let n = Number(await pending.textContent()); n > 0; n--) {
+        let row: Locator | null = null;
+        for (const g of ['maybe', 'same'] as MergeGroup[]) {
+            await mergeGroup(wizard, g);
+            const open = wizard.locator('#merge-match-list .merge-item[data-fate="pending"]');
+            if (await open.count()) { row = open.first(); break; }
+        }
+        if (!row) throw new Error('A pair left to decide is in no group of step 2');
+        await row.click();
+        await wizard.locator('#merge-pair .merge-dec[data-dec="new"]').click();
+        await expect(pending).toHaveText(String(n - 1));
+    }
+}
+
+/** A decision on the pair whose row says `text`: same, new, another person (its dialog opens) or not added. */
+export async function mergeDecide(wizard: Locator, text: string | RegExp, decision: 'same' | 'new' | 'other' | 'skip', group?: MergeGroup): Promise<void> {
+    await mergePair(wizard, text, group);
+    await wizard.locator(`#merge-pair .merge-dec[data-dec="${decision}"]`).click();
+}
+
+/**
+ * On to step 5 (What will happen; step 3 as it is, step 4 passed over)
+ * and press its primary button. Where to write: a new tree "{target} +
+ * {source}" without asking its name (default), or the tree itself.
+ */
+export async function mergeWrite(wizard: Locator, into: 'tree' | 'new' = 'new'): Promise<void> {
+    await mergeToStep5(wizard);
+    // Where to write (K6.3), shown when the import goes to a tree.
+    const seg = wizard.locator(`.merge-s5-into [data-into="${into}"]`);
+    if (await seg.isVisible()) {
+        await seg.click();
+        await expect(seg).toHaveAttribute('aria-checked', 'true');
+    }
+    await expect(wizard.locator('#merge-next')).toBeEnabled();
+    await wizard.locator('#merge-next').click();
+}
+
+/**
+ * Step 3's unlinked groups still to decide are added unlinked (§6), one by
+ * one in their tab; nothing when there are none.
+ */
+export async function mergeGroupsLoose(wizard: Locator): Promise<void> {
+    const tab = wizard.locator('#merge-s3-tab-groups');
+    if (!await tab.isVisible() || await wizard.locator('.merge-s3-undecided').isHidden()) return;
+    await tab.click();
+    const open = wizard.locator('#merge-s3-groups .merge-s3-grow:not(.is-decided)');
+    for (let n = await open.count(); n > 0; n--) {
+        await open.first().locator('[data-decide="loose"]').click();
+        await expect(open).toHaveCount(n - 1);
+    }
+    await expect(wizard.locator('.merge-s3-undecided')).toBeHidden();
+}
+
+/**
+ * On through the guide's steps (step 3 Whom to add as it is, its unlinked groups added unlinked, the steps
+ * passed over skipped) until step 5 What will happen.
+ */
+export async function mergeToStep5(wizard: Locator): Promise<void> {
+    const current = mergeCurrentStep(wizard);
+    for (let i = 0; i < 4 && await current.getAttribute('data-step') !== '5'; i++) {
+        const was = await current.getAttribute('data-step');
+        if (was === '3') await mergeGroupsLoose(wizard);
+        await wizard.locator('#merge-next').click();
+        await expect(current).not.toHaveAttribute('data-step', was ?? '');
+    }
+    await expect(current).toHaveAttribute('data-step', '5');
+}
+
+/**
+ * From step 2 or 3 of the guide to step 4 (Who is right), the unlinked
+ * groups of step 3 added unlinked on the way.
+ */
+export async function mergeToStep4(wizard: Locator): Promise<void> {
+    const current = mergeCurrentStep(wizard);
+    for (let i = 0; i < 3 && await current.getAttribute('data-step') !== '4'; i++) {
+        const was = await current.getAttribute('data-step');
+        if (was === '3') await mergeGroupsLoose(wizard);
+        await wizard.locator('#merge-next').click();
+        await expect(current).not.toHaveAttribute('data-step', was ?? '');
+    }
+    await expect(current).toHaveAttribute('data-step', '4');
+}
+
+/**
+ * Step 4 (Who is right), By person: one detail of one person (the tree's
+ * id) taken from the import or kept from the tree by a click on its value.
+ */
+export async function mergePickValue(wizard: Locator, person: string, field: string, pick: 'mine' | 'import'): Promise<void> {
+    const tab = wizard.locator('#merge-s4-tab-persons');
+    if (await tab.getAttribute('aria-selected') !== 'true') await tab.click();
+    const value = wizard.locator(`.merge-s4-row[data-person="${person}"][data-field="${field}"] .merge-s4-v[data-pick="${pick}"]`);
+    await value.click();
+    await expect(value).toHaveAttribute('aria-pressed', 'true');
+}
+
+/**
+ * Choose the guide's scope in step 1 (a: only add new people, b: also fill
+ * what the tree lacks, c: also the differences, d: only update existing
+ * people, §3): from a later step through step 1 and back to that step.
+ */
+export async function mergeSetScope(page: Page, scope: 'a' | 'b' | 'c' | 'd'): Promise<void> {
+    const wizard = page.locator('#merge-modal');
+    const current = mergeCurrentStep(wizard);
+    const was = await current.getAttribute('data-step');
+    if (was !== '1') {
+        await wizard.locator('#merge-progress button.merge-step[data-step="1"]').click();
+        await expect(current).toHaveAttribute('data-step', '1');
+    }
+    const more = wizard.locator('.merge-s1-more');
+    if (await more.isVisible() && (scope === 'c' || scope === 'd')) await more.click();
+    await wizard.locator(`.merge-s1-scope[data-scope="${scope}"]`).click();
+    await expect(wizard.locator(`.merge-s1-scope[data-scope="${scope}"] input`)).toBeChecked();
+    if (was && was !== '1') {
+        await wizard.locator(`#merge-progress button.merge-step[data-step="${was}"]`).click();
+        await expect(current).toHaveAttribute('data-step', was);
+    }
+}
+
+/** Choose the guide's mode in step 1: New tree, Add to a tree, Only compare or Save as JSON (§3). */
+export async function mergeSetMode(wizard: Locator, mode: 'new' | 'add' | 'compare' | 'json'): Promise<void> {
+    const option = wizard.locator(`.merge-s1-modes [data-mode="${mode}"]`);
+    await option.click();
+    await expect(option).toHaveAttribute('aria-checked', 'true');
+}
+
+/**
+ * Manage trees → ⋯ → Merge into another tree… (spec 134 §2, 2c): the guide
+ * with the tree `sourceId` as the import, Add to a tree and the tree
+ * `targetId` chosen in step 1. Resolves with the guide on step 1.
+ */
+export async function mergeTreeInto(page: Page, sourceId: string, targetId: string): Promise<Locator> {
+    await page.evaluate((id) => window.Strom.UI.showMergeTreesDialog(id), sourceId);
+    const wizard = page.locator('#merge-modal');
+    await expect(wizard).toBeVisible();
+    await expect(mergeCurrentStep(wizard)).toHaveAttribute('data-step', '1');
+    await mergeSetMode(wizard, 'add');
+    const tile = wizard.locator(`.merge-s1-target[data-tree="${targetId}"]`);
+    await tile.click();
+    await expect(tile.locator('input')).toBeChecked();
+    return wizard;
+}
+
+/**
+ * The guide on step 1 makes the import a new tree (spec 134 §3): New tree,
+ * on to step 5, its primary creates the tree (named after the file; `name`
+ * renames it afterwards). Resolves once the guide is closed and the new tree
+ * is the open one.
+ */
+export async function mergeCreateNewTree(page: Page, wizard: Locator, name?: string): Promise<string> {
+    const before: string[] = await page.evaluate(() => window.Strom.TreeManager.getTrees().map((t: { id: string }) => t.id));
+    await expect(mergeCurrentStep(wizard)).toHaveAttribute('data-step', '1');
+    await mergeSetMode(wizard, 'new');
+    await wizard.locator('#merge-next').click();
+    await expect(mergeCurrentStep(wizard)).toHaveAttribute('data-step', '5');
+    await wizard.locator('#merge-next').click();
+    // A whole GEDCOM file closes the guide at once; any other import ends on
+    // step 6, where Show in the tree opens the new tree.
+    const shown = wizard.locator('.merge-s6-act[data-act="show"]');
+    await expect.poll(async () => await wizard.isHidden() || await shown.isVisible()).toBe(true);
+    if (await wizard.isVisible()) await shown.click();
+    await expect(wizard).toBeHidden();
+    const id = await page.evaluate((before) =>
+        window.Strom.TreeManager.getTrees().find((t: { id: string }) => !before.includes(t.id))?.id, before);
+    expect(id, 'a new tree').toBeTruthy();
+    await expect.poll(() => page.evaluate(() => window.Strom.TreeManager.getActiveTreeId())).toBe(id);
+    if (name) {
+        await page.evaluate(({ id, name }) => {
+            window.Strom.TreeManager.renameTree(id as never, name);
+            window.Strom.UI.updateTreeSwitcher();
+        }, { id: id!, name });
+    }
+    return id!;
+}
+
+/**
+ * A GEDCOM file imported as a new tree through the import guide: the file
+ * read, then `mergeCreateNewTree`. `inStep1` runs on step 1 first (the
+ * file's summary is there: images, media, encoding).
+ */
+export async function importGedcomAsNewTree(page: Page, file: string,
+    opts: { name?: string; inStep1?: (wizard: Locator) => Promise<void> } = {}): Promise<string> {
+    await page.locator('#gedcom-input').setInputFiles(file);
+    const wizard = page.locator('#merge-modal');
+    await expect(wizard).toBeVisible();
+    if (opts.inStep1) await opts.inStep1(wizard);
+    return mergeCreateNewTree(page, wizard, opts.name);
+}
+
+/**
+ * After the write: step 6 What happened (spec 134 §9) with its Done; resolves
+ * once the guide is closed by Done.
+ */
+export async function mergeDone(wizard: Locator): Promise<void> {
+    await expect(mergeCurrentStep(wizard)).toHaveAttribute('data-step', '6');
+    await expect(wizard.locator('#merge-next')).toBeEnabled();
+    await wizard.locator('#merge-next').click();
+    await expect(wizard).toBeHidden();
+}
+
+/**
+ * Write (`mergeWrite`) into a new tree and open it with step 6's Show in
+ * the tree: resolves with the new tree's id and name once it is the active tree.
+ */
+export async function mergeWriteAndSwitch(page: Page, wizard: Locator): Promise<{ id: string; name: string }> {
+    const before: string[] = await page.evaluate(() => window.Strom.TreeManager.getTrees().map((t: { id: string }) => t.id));
+    await mergeWrite(wizard);
+    await expect(mergeCurrentStep(wizard)).toHaveAttribute('data-step', '6');
+    await wizard.locator('.merge-s6-act[data-act="show"]').click();
+    await expect(wizard).toBeHidden();
+    const tree = await page.evaluate((before) =>
+        window.Strom.TreeManager.getTrees().find((t: { id: string }) => !before.includes(t.id)) as { id: string; name: string } | undefined, before);
+    expect(tree, 'a new tree').toBeTruthy();
+    await expect.poll(() => page.evaluate(() => window.Strom.TreeManager.getActiveTreeId())).toBe(tree!.id);
+    return { id: tree!.id, name: tree!.name };
 }

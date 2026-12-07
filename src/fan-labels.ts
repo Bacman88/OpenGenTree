@@ -11,7 +11,7 @@
  */
 
 import type { Person } from './types.js';
-import { parseFlexDate, displayYear, formatFlexDate } from './dates.js';
+import { formatFlexDate, lifeYears } from './dates.js';
 import { shownNameParts, birthNoteText } from './person-name.js';
 import { strings } from './strings.js';
 
@@ -58,7 +58,11 @@ export type FanMeasure = (text: string, fs: number, bold: boolean) => number;
 /** A plain estimate (0.58 em per character) — tests and environments without a canvas. */
 export const estimateFanMeasure: FanMeasure = (text, fs) => 0.58 * fs * [...text].length;
 
-const FONT_STACK = '"Instrument Sans", -apple-system, "Segoe UI", sans-serif';
+/** The type faces of the fan's names: the app's sans, and Strom Serif of the antique style (spec 118 §4). */
+const FONT_STACKS = {
+    sans: '"Instrument Sans", -apple-system, "Segoe UI", sans-serif',
+    serif: '"Strom Serif", Georgia, serif',
+} as const;
 const widthCache = new Map<string, number>();
 let canvasCtx: CanvasRenderingContext2D | null | undefined;
 
@@ -72,22 +76,36 @@ function context(): CanvasRenderingContext2D | null {
     return canvasCtx;
 }
 
-/** Measures with the app font on a canvas at 100 px, cached by (weight, text). */
-export const defaultFanMeasure: FanMeasure = (text, fs, bold) => {
-    const key = (bold ? 'b' : 'n') + text;
-    let w = widthCache.get(key);
-    if (w == null) {
-        const ctx = context();
-        if (ctx) {
-            ctx.font = `${bold ? 600 : 400} 100px ${FONT_STACK}`;
-            w = ctx.measureText(text).width / 100;
-        } else {
-            w = 0.58 * [...text].length;
-        }
-        widthCache.set(key, w);
+const measurers = new Map<'sans' | 'serif', FanMeasure>();
+
+/** Measures with a face of the fan on a canvas at 100 px, cached by (face, weight, text). */
+export function fanMeasureFor(family: 'sans' | 'serif'): FanMeasure {
+    let m = measurers.get(family);
+    if (!m) {
+        const stack = FONT_STACKS[family];
+        const prefix = family === 'serif' ? 's' : '';
+        m = (text, fs, bold) => {
+            const key = prefix + (bold ? 'b' : 'n') + text;
+            let w = widthCache.get(key);
+            if (w == null) {
+                const ctx = context();
+                if (ctx) {
+                    ctx.font = `${bold ? 600 : 400} 100px ${stack}`;
+                    w = ctx.measureText(text).width / 100;
+                } else {
+                    w = 0.58 * [...text].length;
+                }
+                widthCache.set(key, w);
+            }
+            return w * fs;
+        };
+        measurers.set(family, m);
     }
-    return w * fs;
-};
+    return m;
+}
+
+/** Measures with the app font on a canvas at 100 px, cached by (weight, text). */
+export const defaultFanMeasure: FanMeasure = fanMeasureFor('sans');
 
 /** Forget measured widths (after the web fonts have loaded, `document.fonts.ready`). */
 export function clearFanMeasureCache(): void {
@@ -177,6 +195,45 @@ function orientedBox(s: FanSectorShape, ppu: number, curved: boolean, anchor: nu
     };
 }
 
+/** The box along the radius over the ring's whole width, 1 px off each end (FitFanLabelOptions.wholeRing). */
+export function fanLabelBoxWholeRing(s: FanSectorShape, ppu: number): FanLabelBox {
+    const box = orientedBox(s, ppu, false, (s.lo + s.hi) / 2, s.hi - s.lo);
+    return { ...box, len: (s.r2 - s.r1) * ppu - 2 };
+}
+
+/** Up to this many ancestor rings the fan keeps the fixed zoom limit (FAN_ZOOM_MAX). */
+export const FAN_ZOOM_FIXED_GENERATIONS = 6;
+
+/**
+ * The scale (screen px per fan unit) at which every sector of a person, the
+ * outermost ring's narrowest too, holds one row of its name at the minimum
+ * font `min`: across its box a row (`min` × line height) and along it a short
+ * name ("Jan D.", six characters at the estimate). The fan's zoom limit grows
+ * to it where the fixed limit leaves the outer rings bare strips (8–10
+ * generations on a phone, 1129). 0 for at most FAN_ZOOM_FIXED_GENERATIONS
+ * rings (the limit stays as it was). A box's sizes are linear in the scale and
+ * its direction does not depend on it, so two scales give each sector's need.
+ */
+export function fanNameZoomPpu(sectors: ReadonlyArray<FanSectorShape & { person: unknown; generation: number }>, min: number): number {
+    if (!(min > 0)) return 0;
+    let deepest = 0;
+    for (const s of sectors) if (s.person && s.generation > deepest) deepest = s.generation;
+    if (deepest <= FAN_ZOOM_FIXED_GENERATIONS) return 0;
+    const needCross = min * LINE_HEIGHT + 0.5;
+    const needLen = Math.max(min * 2.2, estimateFanMeasure('Jan D.', min, true)) + 0.5;
+    const need = (a: number, b: number, want: number): number => {
+        const k = b - a, c = a - k;
+        return k > 0 ? (want - c) / k : 0;
+    };
+    let ppu = 0;
+    for (const s of sectors) {
+        if (!s.person || !(s.hi > s.lo) || !(s.r2 > s.r1)) continue;
+        const b1 = fanLabelBox(s, 1), b2 = fanLabelBox(s, 2);
+        ppu = Math.max(ppu, need(b1.cross, b2.cross, needCross), need(b1.len, b2.len, needLen));
+    }
+    return Number.isFinite(ppu) ? ppu : 0;
+}
+
 /**
  * The sector's box in the other direction than fanLabelBox chose (a sector
  * under 120°): a wide short sector whose radial box holds no text at all may
@@ -192,6 +249,21 @@ export function fanLabelBoxTurned(s: FanSectorShape, ppu: number): FanLabelBox |
     return orientedBox(s, ppu, !chosen.curved, chosen.anchor, chosen.aspan);
 }
 
+/**
+ * The boxes a partner band of the two-way fan may write its one row in: along
+ * its arc first (whatever fanLabelBox chose: across a band of a few px no
+ * text goes), then along its radius (a sector under 120°). A narrow band, or
+ * one beside the horizontal, where fanLabelBox gives neither, still names the
+ * partner where a row fits: upright along the arc, or along the radius once
+ * zoomed in (1201: such a band beside a column of children stayed bare while
+ * the rings around it had their names).
+ */
+export function fanBandLabelBoxes(s: FanSectorShape, ppu: number): FanLabelBox[] {
+    const chosen = fanLabelBox(s, ppu);
+    const arc = chosen.curved ? chosen : orientedBox(s, ppu, true, chosen.anchor, chosen.aspan);
+    return s.hi - s.lo >= 120 ? [arc] : [arc, orientedBox(s, ppu, false, chosen.anchor, chosen.aspan)];
+}
+
 /** The rotation of a radial label: along the radius, never upside down — §4.3. */
 export function fanRadialRotation(mid: number): number {
     const m = normAngle(mid);
@@ -200,11 +272,12 @@ export function fanRadialRotation(mid: number): number {
 
 // ---------------------------------------------------------------- text
 
-/** A date as the fan writes it in full: "24. 8. 1762", an approximate year "asi 1712". */
+/**
+ * A date as the fan writes it in full: as the person's card does
+ * (formatFlexDate, spec 166 C18): "24. 8. 1762", an approximate year
+ * "kolem 1712".
+ */
 export function fanFullDate(value?: string): string {
-    const d = parseFlexDate(value);
-    if (!d) return value ?? '';
-    if (d.qualifier === '~' && d.day === undefined && d.month === undefined && !d.end) return `${strings.fan.about} ${d.year}`;
     return formatFlexDate(value);
 }
 
@@ -220,12 +293,7 @@ export function fanFullDates(p: Person): string {
 
 /** Years: "1762–1821", "~1712–1771", born only "* 1988", died only "† 1821"; '' without dates. */
 export function fanYears(p: Person): string {
-    const b = displayYear(p.birthDate);
-    const d = displayYear(p.deathDate);
-    if (b && d) return b.includes('–') || d.includes('–') ? `${b} – ${d}` : `${b}–${d}`;
-    if (b) return `* ${b}`;
-    if (d) return `† ${d}`;
-    return '';
+    return lifeYears(p.birthDate, p.deathDate);
 }
 
 /**
@@ -248,6 +316,38 @@ function initials(given: string): string {
     return given.split(/\s+/).filter(Boolean).map(w => `${[...w][0]}.`).join(' ');
 }
 
+// ---------------------------------------------------------------- content
+
+/**
+ * What a sector writes besides the name (spec 118 §5): the years (as
+ * always), the full dates with the places of birth and death where they
+ * fit, or the names alone (a pixel larger).
+ */
+export type FanContent = 'years' | 'places' | 'names';
+export const FAN_CONTENTS: readonly FanContent[] = ['years', 'places', 'names'];
+
+/** A place as the fan writes it: the part before the first comma ("Horní Vrbná, okres X" → "Horní Vrbná"). */
+export function fanShortPlace(place?: string): string {
+    return (place ?? '').split(',')[0].trim();
+}
+
+/**
+ * The rows of birth and death with their places (spec 118 §5):
+ * "* 22. 11. 1888 Kessenau", "† 25. 1. 1960 Tálov"; a place without a date
+ * stays ("* Horní Vrbná"), empty parts and rows are left out. [] without any
+ * place (the years say the rest). Only birth and death, as the dates: a
+ * baptism's place is not a birthplace.
+ */
+export function fanPlaceRows(p: Person): string[] {
+    const bp = fanShortPlace(p.birthPlace), dp = fanShortPlace(p.deathPlace);
+    if (!bp && !dp) return [];
+    const row = (mark: string, date: string | undefined, place: string) => {
+        const parts = [date ? fanFullDate(date) : '', place].filter(Boolean);
+        return parts.length ? `${mark} ${parts.join(' ')}` : '';
+    };
+    return [row('*', p.birthDate, bp), row('†', p.deathDate, dp)].filter(Boolean);
+}
+
 // ---------------------------------------------------------------- ladder
 
 export interface FanLabelRow {
@@ -260,7 +360,8 @@ export interface FanLabelRow {
 export interface FanLabel {
     rows: FanLabelRow[];
     /**
-     * Ladder step (§4.4): 1 full name + full dates, 2 name + years, 3 initials
+     * Ladder step (§4.4): 0 name + dates with places (spec 118 §5, content
+     * 'places' only), 1 full name + full dates, 2 name + years, 3 initials
      * + years, 4 name without years, 5 surname, 6 given name + the surname's
      * initial ("Jan D.", with the years where they fit), 7 cut surname, 8 the
      * initials alone (1101).
@@ -279,7 +380,24 @@ export interface FitFanLabelOptions {
     protect?: boolean;
     /** A repeated person (implex): the text starts with "↻ ". */
     repeat?: boolean;
+    /** What the label writes besides the name (spec 118 §5); default years. */
+    content?: FanContent;
     measure?: FanMeasure;
+    /**
+     * A drawing read by zooming in (an SVG file, 1129): where nothing fits at
+     * `min`, the sector label goes smaller, down to this size, rather than
+     * leave the sector without a name. Missing: `min` is the end (print, screen).
+     */
+    floor?: number;
+    /**
+     * A descendant's sector (the two-way fan): its ring is narrower than an
+     * ancestor ring (DESC_W against RING_W), so where neither of its boxes
+     * holds anything, the box along the radius over the ring's whole width
+     * (1 px off each end, not 4) still takes the short forms — the surname or
+     * the initials, as the ancestors' outer ring writes them at the same scale
+     * (157 P1: on a phone the outer descendants were colour only).
+     */
+    wholeRing?: boolean;
 }
 
 const LINE_HEIGHT = 1.18;
@@ -297,13 +415,15 @@ function labelChars(l: FanLabel): number {
 interface Candidate {
     lines: string[];
     sub: string | null;
+    /** A second row of dates (the death with its place, step 0). */
+    sub2?: string | null;
     note: string | null;
     level: number;
-    /** The full-dates step may shrink only 2 px under the base. */
+    /** The full-dates steps (0, 1) may shrink only 2 px under the base. */
     floor2: boolean;
 }
 
-function candidates(p: Person, repeat: boolean): Candidate[] {
+function candidates(p: Person, repeat: boolean, content: FanContent): Candidate[] {
     const parts = shownNameParts(p, '?');
     const given = parts.given.trim();
     const surname = parts.surname.trim();
@@ -324,6 +444,17 @@ function candidates(p: Person, repeat: boolean): Candidate[] {
         if (!lines || (level <= 3 && !sub)) return;
         out.push({ lines, sub, note: n, level, floor2: level === 1 });
     };
+    // Step 0 (spec 118 §5): the name with the dates and places of birth and death, two rows.
+    const places = content === 'places' ? fanPlaceRows(p) : [];
+    const placed = (n: string | null) => {
+        for (const lines of [[rep + full], two, three]) {
+            if (lines) out.push({ lines, sub: places[0], sub2: places[1] ?? null, note: n, level: 0, floor2: true });
+        }
+    };
+    if (places.length) {
+        if (note) placed(note);
+        placed(null);
+    }
     const named = (n: string | null) => {
         push([rep + full], fd, n, 1);
         push(two, fd, n, 1);
@@ -367,10 +498,11 @@ function candidates(p: Person, repeat: boolean): Candidate[] {
         if (yr) shortForms(yr);
         shortForms(null);
     }
-    // Only exact repeats go (same rows and the same font floor).
+    // Only exact repeats go (same rows and the same font floor); names only: no step with dates.
     const seen = new Set<string>();
     return out.filter(c => {
-        const k = JSON.stringify([c.lines, c.sub, c.note, c.floor2]);
+        if (content === 'names' && c.sub) return false;
+        const k = JSON.stringify([c.lines, c.sub, c.sub2 ?? null, c.note, c.floor2]);
         if (seen.has(k)) return false;
         seen.add(k);
         return true;
@@ -390,22 +522,24 @@ export function fitFanLabel(p: Person, box: FanLabelBox, opts: FitFanLabelOption
 
     const list: Candidate[] = opts.protect
         ? [{ lines: [strings.fan.living], sub: null, note: null, level: 4, floor2: false }]
-        : candidates(p, !!opts.repeat);
+        : candidates(p, !!opts.repeat, opts.content ?? 'years');
 
     for (const c of list) {
         const lo = c.floor2 ? Math.max(min, base - 2) : min;
         for (let fs = base; fs >= lo - 0.01; fs -= 0.5) {
             const sfs = Math.max(min, fs - drop);
-            const extra = (c.sub ? 1 : 0) + (c.note ? 1 : 0);
+            const extra = (c.sub ? 1 : 0) + (c.sub2 ? 1 : 0) + (c.note ? 1 : 0);
             if (c.lines.length * fs * LINE_HEIGHT + extra * sfs * LINE_HEIGHT > box.cross) continue;
             let w = 0;
             for (const l of c.lines) w = Math.max(w, measure(l, fs, true));
             if (c.note) w = Math.max(w, measure(c.note, sfs, false));
             if (c.sub) w = Math.max(w, measure(c.sub, sfs, false));
+            if (c.sub2) w = Math.max(w, measure(c.sub2, sfs, false));
             if (w <= box.len) {
                 const rows: FanLabelRow[] = c.lines.map(text => ({ text, fs, bold: true }));
                 if (c.note) rows.push({ text: c.note, fs: sfs, bold: false });
                 if (c.sub) rows.push({ text: c.sub, fs: sfs, bold: false });
+                if (c.sub2) rows.push({ text: c.sub2, fs: sfs, bold: false });
                 return { rows, level: c.level };
             }
         }
@@ -426,6 +560,53 @@ export function fitFanLabel(p: Person, box: FanLabelBox, opts: FitFanLabelOption
         if (mono && measure(mono, min, true) <= box.len) return { rows: [{ text: mono, fs: min, bold: true }], level: 8 };
     }
     return null;
+}
+
+/**
+ * The focus disc's text where the ladder gives nothing better (the given name,
+ * "Living person"): measured, never wider than the disc (P1b, 3.30.0: a long
+ * given name ran into the first sector on a phone). Its words wrap onto as
+ * many rows as the box holds; given names beyond them are left out (as step 6
+ * keeps only the first); a word too wide for a row is cut with "…". The full
+ * name stays in the disc's title.
+ */
+export function fanFocusFallbackRows(text: string, box: Pick<FanLabelBox, 'len' | 'cross'>, fs: number, measure: FanMeasure = defaultFanMeasure): FanLabelRow[] {
+    const words = text.trim().split(/\s+/).filter(Boolean);
+    if (!words.length) return [];
+    const maxRows = Math.max(1, Math.floor(box.cross / (fs * LINE_HEIGHT)));
+    const fits = (s: string) => measure(s, fs, true) <= box.len;
+    const cut = (s: string): string => {
+        const chars = [...s];
+        for (let n = chars.length - 1; n >= 1; n--) {
+            const t = chars.slice(0, n).join('') + '…';
+            if (fits(t)) return t;
+        }
+        return chars[0] + '…';
+    };
+    const rows: string[] = [];
+    for (const w of words) {
+        const last = rows.length - 1;
+        if (last >= 0 && fits(`${rows[last]} ${w}`)) rows[last] = `${rows[last]} ${w}`;
+        // A word cut with "…" ends the text: "Maxi… / There…" names nobody better than "Maxi…".
+        else if (rows.length < maxRows && (last < 0 || fits(rows[last]))) rows.push(w);
+        else break;
+    }
+    return rows.map(r => ({ text: fits(r) ? r : cut(r), fs, bold: true }));
+}
+
+/** A label's words, whatever its rows and sizes ("Anna / Novak / 1919 – 1979" → "Anna Novak 1919–1979"). */
+function fanTextOf(l: FanLabel): string {
+    return l.rows.map(r => r.text).join(' ').replace(/\s+/g, ' ').replace(/\s*–\s*/g, '–').replace(/-\s+/g, '-').trim();
+}
+
+/**
+ * Whether two labels say the same: the same words, however they break into
+ * rows and whatever their size (years alone are the same at step 1 and 2).
+ * A portrait is drawn only where the label beside it says what it says
+ * without one (spec 118 K2.8: the text comes first).
+ */
+export function sameFanText(a: FanLabel, b: FanLabel): boolean {
+    return fanTextOf(a) === fanTextOf(b);
 }
 
 /**
@@ -451,7 +632,47 @@ export function fitFanSectorLabel(
             return { label: tlabel, box: tbox };
         }
     }
-    return label ? { label, box } : null;
+    if (label) return { label, box };
+    if (opts.wholeRing) {
+        const wbox = adjust(fanLabelBoxWholeRing(s, ppu));
+        const wlabel = fitFanLabel(p, wbox, opts);
+        if (wlabel) return { label: wlabel, box: wbox };
+    }
+    return opts.floor != null && opts.floor < opts.min
+        ? fitBelowMin(p, [box, ...(turned ? [adjust(turned)] : [])], opts, opts.floor)
+        : null;
+}
+
+/** Each size below a minimum is this much of the one before (≈ 20 steps from 8 px to 1 px). */
+const BELOW_MIN_STEP = 0.9;
+
+/**
+ * The label of a sector where nothing fits at the minimum, in a drawing read
+ * by zooming in (1129): the largest size down to `floor` at which the given
+ * name and the surname's initial (step 6) or better fits, in either box; where
+ * none does, the cut surname or the initials at the largest size they fit.
+ * Null only when not even the initials fit at `floor`.
+ */
+function fitBelowMin(p: Person, boxes: FanLabelBox[], opts: FitFanLabelOptions, floor: number): { label: FanLabel; box: FanLabelBox } | null {
+    let short: { label: FanLabel; box: FanLabelBox } | null = null;
+    // One row at most as tall as the box: no size above that can fit.
+    const top = Math.min(opts.min * BELOW_MIN_STEP, Math.max(...boxes.map(b => b.cross)) / LINE_HEIGHT);
+    const sizes: number[] = [];
+    for (let fs = top; fs > floor; fs *= BELOW_MIN_STEP) sizes.push(fs);
+    sizes.push(floor);
+    for (const fs of sizes) {
+        let best: { label: FanLabel; box: FanLabelBox } | null = null;
+        for (const box of boxes) {
+            const label = fitFanLabel(p, box, { ...opts, base: fs, min: fs, floor: undefined });
+            if (label && (!best || label.level < best.label.level || (label.level === best.label.level && labelChars(label) > labelChars(best.label)))) {
+                best = { label, box };
+            }
+        }
+        if (!best) continue;
+        if (best.label.level <= 6) return best;
+        short ??= best;
+    }
+    return short;
 }
 
 // ---------------------------------------------------------------- SVG

@@ -59,7 +59,8 @@ test.describe('the Research button and menu', () => {
         await expect(menu(page)).toHaveAttribute('aria-label', 'Research');
         expect(await menu(page).evaluate(el => Array.from(el.children).map(c => c.className.split(' ')[0])))
             .toEqual(['research-sync-block', 'research-menu-group', 'research-menu-more', 'research-menu-foot']);
-        await expect(firstLevel(page)).toHaveText(['Awaiting action', 'Continue with the agent', 'Follow live', 'Open research', 'Send changes', 'Other actions']);
+        // The overview and Follow live first (spec 057 §7.1), then what waits, the agent, the research, the send.
+        await expect(firstLevel(page)).toHaveText(['Research overview', 'Follow live', 'Awaiting action', 'Continue with the agent', 'Open research', 'Send changes', 'Other actions']);
         expect((await page.locator('#research-item-open').boundingBox())!.height).toBeGreaterThanOrEqual(34);
         const more = page.locator('#research-item-more');
         await expect(more).toHaveAttribute('aria-expanded', 'false');
@@ -74,12 +75,12 @@ test.describe('the Research button and menu', () => {
         // What continues in the research says so to a screen reader too.
         await expect(page.locator('#research-item-open')).toHaveAttribute('aria-description', FOOT_SENTENCE);
         await expect(page.locator('#research-item-waiting')).not.toHaveAttribute('aria-description', /./);
-        // The footer: "trial" and what the research mark means (the whole sentence on hover); not an item itself.
+        // The footer: what the research mark means (the whole sentence on hover); not an item itself; no "trial" tag.
         const foot = page.locator('#research-menu-foot');
         await expect(foot).toHaveAttribute('role', 'none');
         await expect(foot).toHaveAttribute('title', FOOT_SENTENCE);
-        await expect(foot.locator('.research-trial-tag')).toHaveText('trial');
-        await expect(foot.locator('.research-menu-foot-text')).toHaveText('continues in the research');
+        await expect(foot).toHaveText('continues in the research');
+        await expect(menu(page).locator('.research-trial-tag')).toHaveCount(0);
         // "Other actions" by mouse: opens in place, the menu stays open; again: folds.
         await more.click();
         await expect(menu(page)).toBeVisible();
@@ -111,7 +112,7 @@ test.describe('the Research button and menu', () => {
         await expect(page.locator('#research-menu-more')).toBeHidden();
     });
 
-    test('nothing in the menu continues in the research: the footer has "trial" only, no "continues…" (D8)', async ({ page }) => {
+    test('nothing in the menu continues in the research: no footer, no "continues…" (D8)', async ({ page }) => {
         await researchTree(page);
         const foot = await page.evaluate(() => {
             const host = document.createElement('div');
@@ -120,13 +121,13 @@ test.describe('the Research button and menu', () => {
             const model = (ext: boolean) => ({ foot: true, blocks: '', first: [item('a'), item('b', ext)], more: [], moreQuiet: [], moreAttention: '', note: 'Sentence.', waiting: 0 });
             const read = (ext: boolean) => {
                 host.innerHTML = ui.researchMenuHtml(model(ext));
-                const f = host.querySelector('#research-menu-foot')!;
-                return { tag: f.querySelector('.research-trial-tag')?.textContent, text: f.querySelector('.research-menu-foot-text')?.textContent ?? null, title: f.getAttribute('title') };
+                const f = host.querySelector('#research-menu-foot');
+                return f ? { text: f.querySelector('.research-menu-foot-text')?.textContent ?? null, title: f.getAttribute('title') } : null;
             };
             return { without: read(false), with: read(true) };
         });
-        expect(foot.without).toEqual({ tag: 'trial', text: null, title: null });
-        expect(foot.with).toEqual({ tag: 'trial', text: 'continues in the research', title: 'Sentence.' });
+        expect(foot.without).toBeNull();
+        expect(foot.with).toEqual({ text: 'continues in the research', title: 'Sentence.' });
     });
 
     test('"Research for this tree…" holds "Settings in the research" (no menu row for it)', async ({ page }) => {
@@ -147,35 +148,37 @@ test.describe('the Research button and menu', () => {
         await page.evaluate(() => window.Strom.UI.refreshActionMenuBadges());
         expect(await signal(page)).toBe('attention');
         await button(page).click();
-        await expect(firstLevel(page)).toHaveText(['Continue with the agent', 'Follow live', 'Open research', 'Send changes', 'Phone', 'Other actions']);
+        await expect(firstLevel(page)).toHaveText(['Research overview', 'Follow live', 'Continue with the agent', 'Open research', 'Send changes', 'Phone', 'Other actions']);
         await expect(page.locator('#research-menu > .research-menu-group #research-item-phone .research-item-pill')).toHaveText('connection problem');
         await expect(page.locator('#research-menu-more #research-item-phone')).toHaveCount(0);
     });
 
-    test('"Follow live" right under the agent (first after what waits without one); following, "Research overview" in its place', async ({ page }) => {
+    test('"Research overview" first and "Follow live" second (spec 057 §7.1); following, "Stop following" in its place', async ({ page }) => {
         await page.setViewportSize({ width: 1440, height: 900 });
         await researchTree(page, { waiting: WAITING });
         await button(page).click();
-        await expect(firstLevel(page)).toHaveText(['Awaiting action', 'Continue with the agent', 'Follow live', 'Open research', 'Send changes', 'Other actions']);
+        await expect(firstLevel(page)).toHaveText(['Research overview', 'Follow live', 'Awaiting action', 'Continue with the agent', 'Open research', 'Send changes', 'Other actions']);
         await expect(page.locator('#research-menu-more #research-item-live')).toHaveCount(0);
-        // Following live: the overview stands there, "Follow live" is nowhere.
+        // It stays in the app: no mark.
+        await expect(page.locator('#research-item-live .research-open-mark')).toHaveCount(0);
+        // Following live: Stop following stands there, "Follow live" is nowhere.
         await page.evaluate(() => {
             const ui = window.Strom.UI as unknown as { isFollowingActiveResearch(): boolean; refreshResearchMenu(): void };
             ui.isFollowingActiveResearch = () => true;
             ui.refreshResearchMenu();
         });
-        await expect(firstLevel(page)).toHaveText(['Awaiting action', 'Continue with the agent', 'Research overview', 'Open research', 'Send changes', 'Other actions']);
+        await expect(firstLevel(page)).toHaveText(['Research overview', 'End following', 'Awaiting action', 'Continue with the agent', 'Open research', 'Send changes', 'Other actions']);
         await expect(page.locator('#research-item-live')).toHaveCount(0);
         await expect(page.locator('#research-menu-more #research-item-overview')).toHaveCount(0);
     });
 
-    test('"Follow live" without the agent: first on the level after what waits', async ({ page }) => {
+    test('"Follow live" without the agent: second, after the overview', async ({ page }) => {
         await page.setViewportSize({ width: 1440, height: 900 });
         await openResearch(page);
         await fakeBridge(page, { accepts: ACCEPTS, links: LINKS.filter(l => l !== 'chat'), waiting: WAITING });
         await poll(page);
         await button(page).click();
-        await expect(firstLevel(page)).toHaveText(['Awaiting action', 'Follow live', 'Open research', 'Send changes', 'Other actions']);
+        await expect(firstLevel(page)).toHaveText(['Research overview', 'Follow live', 'Awaiting action', 'Open research', 'Send changes', 'Other actions']);
     });
 
     test('"Send changes" goes from the rows while the state block offers the send (Send, What will be sent), and is there when it does not', async ({ page }) => {
@@ -326,25 +329,25 @@ test.describe('the keyboard', () => {
         await expect(block(page).locator('[data-action="send"]')).toBeFocused();
         // The block's one button ("What will be sent" is a row of "Other actions" then).
         await page.keyboard.press('ArrowDown');
-        await expect(page.locator('#research-item-chat')).toBeFocused();
+        await expect(page.locator('#research-item-overview')).toBeFocused();
         await page.keyboard.press('ArrowDown');
         await expect(page.locator('#research-item-live')).toBeFocused();
         await page.keyboard.press('ArrowDown');
+        await expect(page.locator('#research-item-chat')).toBeFocused();
+        await page.keyboard.press('ArrowDown');
         await expect(page.locator('#research-item-open')).toBeFocused();
-        // Folded, the items of "Other actions" are skipped: from its row to the footer's "trial".
+        // Folded, the items of "Other actions" are skipped: its row is the last one (the footer is not an item).
         await page.keyboard.press('ArrowDown');
         await expect(page.locator('#research-item-more')).toBeFocused();
-        await page.keyboard.press('ArrowDown');
-        await expect(menu(page).locator('#research-menu-foot .research-trial-tag')).toBeFocused();
         await page.keyboard.press('Home');
         await expect(block(page).locator('[data-action="send"]')).toBeFocused();
         await page.keyboard.press('End');
-        await expect(menu(page).locator('#research-menu-foot .research-trial-tag')).toBeFocused();
+        await expect(page.locator('#research-item-more')).toBeFocused();
         // Round: back on the first one.
         await page.keyboard.press('ArrowDown');
         await expect(block(page).locator('[data-action="send"]')).toBeFocused();
         await page.keyboard.press('ArrowUp');
-        await expect(menu(page).locator('#research-menu-foot .research-trial-tag')).toBeFocused();
+        await expect(page.locator('#research-item-more')).toBeFocused();
         await page.keyboard.press('Escape');
         await expect(menu(page)).toBeHidden();
         await expect(button(page)).toBeFocused();
@@ -365,15 +368,16 @@ test.describe('the keyboard', () => {
         await page.keyboard.press('Enter');
         const row = page.locator('#research-item-more');
         await page.keyboard.press('ArrowUp');
-        await page.keyboard.press('ArrowUp');
         await expect(row).toBeFocused();
         await page.keyboard.press('Enter');
         await expect(row).toHaveAttribute('aria-expanded', 'true');
         await expect(page.locator('#research-item-tree-settings')).toBeFocused();
-        // Its items are in the arrow order now (past the last one: the footer).
-        await page.keyboard.press('ArrowDown');
-        await expect(menu(page).locator('#research-menu-foot .research-trial-tag')).toBeFocused();
+        // Its items are in the arrow order now (the last one: End lands on it, ↑ goes back to the row).
+        await page.keyboard.press('End');
+        await expect(page.locator('#research-item-tree-settings')).toBeFocused();
         await page.keyboard.press('ArrowUp');
+        await expect(row).toBeFocused();
+        await page.keyboard.press('ArrowDown');
         await expect(page.locator('#research-item-tree-settings')).toBeFocused();
         // ← on one of them: folded, focus on the row (the menu stays, not switched to Actions).
         await page.keyboard.press('ArrowLeft');
@@ -401,11 +405,12 @@ test.describe('the keyboard', () => {
         await page.keyboard.press('ArrowRight');
         await expect(menu(page)).toBeHidden();
         await expect(page.locator('#actions-menu-dropdown')).toHaveClass(/active/);
-        await expect(page.locator('#actions-ann-row')).toBeFocused();
+        // The first row of ⋯ is View mode's (spec 153 §1).
+        await expect(page.locator('#actions-browse-row')).toBeFocused();
         await page.keyboard.press('ArrowLeft');
         await expect(page.locator('#actions-menu-dropdown')).not.toHaveClass(/active/);
         await expect(menu(page)).toBeVisible();
-        expect(await focusedId(page)).toBe('research-item-chat');
+        expect(await focusedId(page)).toBe('research-item-overview');
         // On the "Tree:" row → opens its flyout and ← closes it (Actions stays open).
         await page.keyboard.press('ArrowRight');
         await page.locator('#actions-tree-row').focus();
@@ -452,13 +457,11 @@ test.describe('a narrow window with a mouse (≤ 1024 px)', () => {
         expect(await items.evaluate(el => (el.firstElementChild as HTMLElement).className)).toContain('bottom-sheet-pair');
         await expect(items.locator('.research-sheet-heading')).toHaveCount(1);
         await expect(items.locator('.research-sheet-heading')).toContainText('Research');
-        // "trial" on the right of the heading's line (D6), the line no taller for it.
+        // The heading alone on its line (no "trial" tag).
         const heading = items.locator('.research-sheet-heading');
-        const tag = heading.locator('.research-trial-tag');
-        await expect(tag).toHaveText('trial');
-        const [hb, tb] = [(await heading.boundingBox())!, (await tag.boundingBox())!];
-        expect(hb.x + hb.width - (tb.x + tb.width)).toBeLessThanOrEqual(17);
-        expect(hb.height).toBeLessThanOrEqual(34);
+        await expect(heading).toHaveText('Research');
+        await expect(heading.locator('.research-trial-tag')).toHaveCount(0);
+        expect((await heading.boundingBox())!.height).toBeLessThanOrEqual(34);
         await expect(page.locator('#research-sheet-state-text')).toHaveText('Not in the research yet');
         await expect(page.locator('#research-sheet-state [role="menuitem"]')).toHaveText('Send changes');
         const groupRows = await items.evaluate(el => {
@@ -470,8 +473,8 @@ test.describe('a narrow window with a mouse (≤ 1024 px)', () => {
             }
             return out;
         });
-        // "Open research" waits on the second level (the toolbar's pill leads there too).
-        expect(groupRows).toEqual(['Awaiting action', 'Continue with the agent', 'All research actions']);
+        // The overview first (spec 057 §7.1); "Open research" waits on the second level (the toolbar's pill leads there too).
+        expect(groupRows).toEqual(['Research overview', 'Awaiting action', 'Continue with the agent', 'All research actions']);
         // Not "Ancestor research" beside it: this tree has its research.
         await expect(sheet).not.toContainText('Ancestor research');
         const all = page.locator('#research-sheet-all');
@@ -486,13 +489,13 @@ test.describe('a narrow window with a mouse (≤ 1024 px)', () => {
         await expect(page.locator('#research-sync-block')).toHaveCount(1);
         await expect(body.locator('#research-sync-block')).toHaveCount(1);
         await expect(page.locator('#research-menu #research-sync-block')).toHaveCount(0);
-        await expect(body.locator('.research-item-label').first()).toHaveText('Awaiting action');
+        await expect(body.locator('.research-item-label').first()).toHaveText('Research overview');
         expect((await body.locator('#research-item-waiting').boundingBox())!.height).toBeGreaterThanOrEqual(44);
-        // Everything at hand there: "Other actions" open, the footer with "trial".
+        // Everything at hand there: "Other actions" open, the footer with what the mark means.
         await expect(body.locator('#research-item-more')).toHaveAttribute('aria-expanded', 'true');
         await expect(body.locator('#research-menu-more')).toBeVisible();
         await expect(body.locator('#research-item-live')).toBeVisible();
-        await expect(body.locator('#research-menu-foot .research-trial-tag')).toHaveText('trial');
+        await expect(body.locator('#research-menu-foot')).toHaveText('continues in the research');
         // Escape: back to the list, focus on "All research actions"; a second one closes.
         await page.keyboard.press('Escape');
         await expect(items).toBeVisible();

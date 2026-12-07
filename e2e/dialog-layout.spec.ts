@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { openApp, createFirstPerson, addRelation, card } from './helpers.js';
+import { openApp, createFirstPerson, addRelation, card, importJsonAsNewTree, mergeCompare, mergeCurrentStep } from './helpers.js';
 
 /**
  * Dialogs whose header is a bare <h2> — the confirm box, the event editor,
@@ -119,6 +119,7 @@ test('every dialog follows its kind: ×, one Close|Cancel before the primary', a
         ['research-info-modal', 'window.Strom.UI.showResearchInfoDialog()'],
         ['person-sources-modal', `window.Strom.UI.showPersonSourcesDialog('${janId}')`],
         ['person-story-modal', `window.Strom.UI.showPersonStoryDialog('${janId}')`],
+        ['family-axes-modal', `window.Strom.UI.showFamilyAxesDialog('${janId}', { ring: 1 }, () => {})`],
     ];
     await page.evaluate((id) => window.Strom.DataManager.updatePerson(id, { story: { text: 'Kovar.' } }), janId!);
     expect(await dialogRuleProblems(page)).toEqual([]);
@@ -132,6 +133,43 @@ test('every dialog follows its kind: ×, one Close|Cancel before the primary', a
         await page.locator(`#${id} [data-dismiss]`).click();
         await expect(page.locator(`#${id}`), id).toBeHidden();
     }
+});
+
+// Change structure… draws each step's footer; the dialog closed (the static
+// audit above), every step keeps the rules: options Close (info), the steps
+// that lead on Back · Cancel · primary (as the merge guide), the file Cancel.
+test('Change structure: every step follows its kind, closed and open', async ({ page }) => {
+    await openApp(page);
+    await createFirstPerson(page, 'Jan', 'Novak');
+    await addRelation(page, 'Jan', 'child', 'Petr', 'Novak');
+    await page.evaluate(() => window.Strom.TreeManager.createTree('Rodina Kalinovských'));
+    expect(await dialogRuleProblems(page)).toEqual([]);
+    await page.evaluate(() => window.Strom.UI.showStructureDialog(window.Strom.TreeManager.getActiveTreeId()!));
+    const dialog = page.locator('#structure-modal');
+    const step = async (key: string) => {
+        await expect(dialog).toHaveAttribute('data-step', key);
+        expect(await dialogRuleProblems(page), key).toEqual([]);
+    };
+    await step('options');
+    await dialog.locator('.menu-option[data-action="select"]').click();
+    await step('who');
+    await dialog.locator('#structure-footer [data-action="continue"]').click();
+    await step('summary');
+    await dialog.locator('#structure-back').click();
+    await dialog.locator('#structure-back').click();
+    await dialog.locator('.menu-option[data-action="into"]').click();
+    await step('join-what');
+    await dialog.locator('#structure-back').click();
+    await dialog.locator('.menu-option[data-action="from"]').click();
+    await step('from');
+    await dialog.locator('#structure-back').click();
+    await dialog.locator('.menu-option[data-action="file"]').click();
+    await step('file');
+    // Cancel of a step that leads on closes the whole dialog.
+    await dialog.locator('#structure-back').click();
+    await dialog.locator('.menu-option[data-action="select"]').click();
+    await dialog.locator('#structure-footer [data-dismiss]').click();
+    await expect(dialog).toBeHidden();
 });
 
 test('info dialogs close on the backdrop and on Close; forms ignore the backdrop', async ({ page }) => {
@@ -159,6 +197,27 @@ test('info dialogs close on the backdrop and on Close; forms ignore the backdrop
     await expect(form).toBeVisible();
     await form.locator('[data-dismiss]').click();
     await expect(form).toBeHidden();
+});
+
+// A press inside a dialog released on its backdrop (text selected by dragging past the edge) fires the
+// click on the backdrop: it closes nothing; a click on the backdrop itself still does.
+test('a press inside a dialog released on the backdrop keeps it open', async ({ page }) => {
+    await openApp(page);
+    await createFirstPerson(page, 'Jan', 'Novak');
+    await page.evaluate(() => window.Strom.UI.showSurnamesDialog());
+    const dlg = page.locator('#surnames-modal');
+    const field = dlg.locator('#surname-other');
+    await expect(field).toBeVisible();
+    await field.fill('Kvapilecký');
+    const box = (await dlg.locator('.modal').boundingBox())!;
+    const f = (await field.boundingBox())!;
+    await page.mouse.move(f.x + f.width - 10, f.y + f.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(Math.max(2, box.x - 20), f.y + f.height / 2, { steps: 6 });
+    await page.mouse.up();
+    await expect(dlg).toBeVisible();
+    await page.mouse.click(5, 5);
+    await expect(dlg).toHaveCount(0);
 });
 
 // 600px is a phone too (the phone band runs to 640px, like the phone chrome).
@@ -235,14 +294,17 @@ test('the confirm dialog is the small width and its title keeps the 20px/24px in
     expect(i.titleTop, 'nor against the top edge').toBeGreaterThan(8);
 });
 
-test('tree manager: New tree is the only primary, rows offer "Open at startup"', async ({ page }) => {
+test('tree manager: no primary in the footer (the row under the pointer has it), Close last; rows offer "Open at startup"', async ({ page }) => {
     await openApp(page);
     await page.evaluate(() => window.Strom.UI.showTreeManagerDialog());
     const manager = page.locator('#tree-manager-modal');
     await expect(manager).toBeVisible();
     const footer = manager.locator('.tree-manager-footer');
-    await expect(footer.locator('button.primary')).toHaveCount(1);
-    await expect(footer.locator('button').last()).toHaveClass(/primary/);
+    // spec 139 §7.1: New tree is secondary.
+    await expect(footer.locator('button.primary')).toHaveCount(0);
+    await expect(footer.locator('button')).toHaveCount(3);
+    await expect(footer.locator('button').nth(1)).toHaveClass(/tree-manager-new-btn/);
+    await expect(footer.locator('button').last()).toHaveAttribute('data-dismiss', '');
     await expect(footer.locator('[data-dismiss]')).toHaveText('Close');
     await expect(footer).not.toContainText('Default tree');
 
@@ -282,7 +344,7 @@ test('1000px is a tablet: the dialog × is a 44px target (the tablet band runs t
     expect(Math.round(box.height)).toBe(44);
 });
 
-test('segment switches in dialogs: square inner buttons, the rounded container clips the outer corners (T02)', async ({ page }) => {
+test('segment switches in dialogs: square inner buttons, the outer corners follow the rounded container that clips them (T02)', async ({ page }) => {
     await openApp(page);
     await page.evaluate(() => window.Strom.UI.showAddPersonModal());
     await expect(page.locator('#person-modal')).toBeVisible();
@@ -299,11 +361,16 @@ test('segment switches in dialogs: square inner buttons, the rounded container c
         };
     }));
     const square = '0px 0px 0px 0px';
+    // The selection line (sel-css) runs inside the cell, so the end cells round
+    // their outer corners to the container's inner radius: the dialog's text
+    // fields' 8px (T54 H11) - 1px border.
+    const first = '7px 0px 0px 7px';
+    const last = '0px 7px 7px 0px';
     expect(m).toEqual([
         // Male | Female | Unknown (U01)
-        { buttons: [square, square, square], container: true, clips: true },
+        { buttons: [first, square, last], container: true, clips: true },
         // Surname in use: Birth | Married (spec 024)
-        { buttons: [square, square], container: true, clips: true },
+        { buttons: [first, last], container: true, clips: true },
     ]);
 });
 
@@ -376,4 +443,218 @@ test('desktop: the person card footer keeps Delete person, Merge, Cancel and Sav
     await page.evaluate((pid) => window.Strom.UI.showEditPersonModal(pid as never), id);
     await expect(page.locator('#person-modal')).toBeVisible();
     expect(await personFooter(page)).toMatchObject({ cancel: true, save: true, merge: true, delete: true, saveMergeOneRow: true, deleteIn: 'footer' });
+});
+
+// German has the longest footer words ("Person löschen…", "Zusammenführen
+// mit…"): from a tablet up each footer button keeps its text on one line,
+// in one row with the app's font, and nothing spills out of the footer with a
+// much wider font (Verdana stands in for wider fonts on CI).
+for (const vp of [
+    { width: 1440, height: 900 }, { width: 1024, height: 768 }, { width: 844, height: 390 },
+]) {
+    for (const font of ['default', 'wide'] as const) {
+        test(`${vp.width}px (${font} font): the German person card footer buttons do not wrap`, async ({ page }) => {
+            await page.setViewportSize(vp);
+            await openApp(page);
+            await createFirstPerson(page, 'Jan', 'Novak');
+            const id = await card(page, 'Jan').getAttribute('data-id');
+            await page.evaluate(() => window.Strom.UI.setLanguage('de' as never));
+            if (font === 'wide') await page.addStyleTag({ content: '#person-modal .pm-footer button { font-family: Verdana, "DejaVu Sans", sans-serif !important; }' });
+            await page.evaluate((pid) => window.Strom.UI.showEditPersonModal(pid as never), id);
+            await expect(page.locator('#person-modal')).toBeVisible();
+            const m = await page.evaluate(() => {
+                const footer = document.querySelector('#person-modal .pm-footer') as HTMLElement;
+                const fr = footer.getBoundingClientRect();
+                const shown = [...footer.querySelectorAll<HTMLElement>(':scope > button')].filter(b => b.offsetParent);
+                const lines = (b: HTMLElement) => {
+                    const range = document.createRange();
+                    range.selectNodeContents(b);
+                    return new Set([...range.getClientRects()].filter(r => r.width > 0).map(r => Math.round(r.top))).size;
+                };
+                return {
+                    texts: shown.map(b => b.textContent!.trim()),
+                    lines: shown.map(lines),
+                    inFooter: shown.every(b => b.getBoundingClientRect().right <= fr.right + 0.5 && b.getBoundingClientRect().left >= fr.left - 0.5),
+                    oneRow: new Set(shown.map(b => Math.round((b.getBoundingClientRect().top + b.getBoundingClientRect().bottom) / 2))).size <= 2
+                        && Math.max(...shown.map(b => b.getBoundingClientRect().bottom)) - Math.min(...shown.map(b => b.getBoundingClientRect().top)) < 60,
+                    pageScroll: document.documentElement.scrollWidth > window.innerWidth,
+                };
+            });
+            expect(m.texts).toEqual(['Person löschen…', 'Zusammenführen mit…', 'Abbrechen', 'Speichern']);
+            expect(m).toMatchObject({ lines: [1, 1, 1, 1], inFooter: true, pageScroll: false });
+            // The app's own font keeps one row; a much wider one may put Delete person on its own.
+            if (font === 'default') expect(m.oneRow).toBe(true);
+        });
+    }
+}
+
+// Settings > Person card > Spacing (spec 069 §1): the row right after the card
+// type's block, before "Show on card"; the two options and their pictures fit
+// in every language at the three widths.
+for (const width of [1440, 1024, 390]) {
+    test(`${width}px: the Spacing row sits after the card type, its options fit in en/cs/de/pl`, async ({ page }) => {
+        await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+        await openApp(page);
+        for (const lang of ['en', 'cs', 'de', 'pl'] as const) {
+            await page.evaluate((l) => window.Strom.UI.setLanguage(l as never), lang);
+            await page.evaluate(() => window.Strom.UI.showSettingsDialog());
+            const row = page.locator('#settings-modal #tree-spacing-setting');
+            await expect(row).toBeVisible();
+            const m = await row.evaluate((el) => {
+                const seg = el.querySelector('.tree-spacing-options') as HTMLElement;
+                const opts = [...seg.querySelectorAll<HTMLElement>('.settings-radio')];
+                const modal = el.closest('.modal') as HTMLElement;
+                return {
+                    prev: el.previousElementSibling?.id,
+                    next: el.nextElementSibling?.id,
+                    group: el.closest('.settings-group')?.getAttribute('aria-labelledby'),
+                    segFits: seg.scrollWidth <= seg.clientWidth,
+                    rowInModal: el.getBoundingClientRect().right <= modal.getBoundingClientRect().right + 0.5,
+                    labelsFit: [...seg.querySelectorAll<HTMLElement>('.spacing-opt-label')]
+                        .every(l => l.scrollWidth <= l.clientWidth && l.getBoundingClientRect().right <= l.closest('.settings-radio')!.getBoundingClientRect().right),
+                    glyphs: [...seg.querySelectorAll<HTMLElement>('.spacing-glyph')].map(g => `${g.offsetWidth}x${g.offsetHeight}`),
+                    minHeight: Math.min(...opts.map(o => o.getBoundingClientRect().height)),
+                    pageScroll: document.documentElement.scrollWidth > window.innerWidth,
+                };
+            });
+            expect(m, lang).toEqual({
+                prev: 'card-fields-settings', next: 'card-signals-settings', group: 'settings-group-card',
+                segFits: true, rowInModal: true, labelsFit: true, glyphs: ['30x14', '30x14'],
+                minHeight: m.minHeight, pageScroll: false,
+            });
+            expect(m.minHeight, lang).toBeGreaterThanOrEqual(width === 390 ? 44 : 38);
+            await page.keyboard.press('Escape');
+            await expect(page.locator('#settings-modal')).toBeHidden();
+        }
+    });
+}
+
+// The image export dialog's Spacing (spec 069 §4): after the format and the
+// orientation, before the guide page; its options with their sheet counts
+// fit in every language at the three widths, and on a phone the options are
+// 48px and the fields 44px tall.
+for (const width of [1440, 1024, 390]) {
+    test(`${width}px: the export dialog's Spacing row sits under the paper, its options fit in en/cs/de/pl`, async ({ page }) => {
+        await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+        await openApp(page);
+        await page.getByRole('button', { name: 'Try the small sample' }).click();
+        await expect(page.locator('.person-card').first()).toBeVisible();
+        let counted = 0;
+        for (const lang of ['en', 'cs', 'de', 'pl'] as const) {
+            await page.evaluate((l) => window.Strom.UI.setLanguage(l as never), lang);
+            await page.evaluate(() => window.Strom.UI.showPosterDialog());
+            const modal = page.locator('#poster-modal');
+            const row = modal.locator('.poster-spacing');
+            await expect(row).toBeVisible();
+            for (const format of ['A4', 'A3']) {
+                for (const orientation of ['portrait', 'landscape']) {
+                    await modal.locator('#poster-format').selectOption(format);
+                    await modal.locator('#poster-orientation').selectOption(orientation);
+                    const m = await row.evaluate((el) => {
+                        const seg = el.querySelector('.tree-spacing-options') as HTMLElement;
+                        const opts = [...seg.querySelectorAll<HTMLElement>('.settings-radio')];
+                        const dialog = el.closest('.modal') as HTMLElement;
+                        const inside = (e: HTMLElement) => e.getBoundingClientRect().right <= e.closest('.settings-radio')!.getBoundingClientRect().right + 0.5;
+                        const texts = [...seg.querySelectorAll<HTMLElement>('.spacing-opt-label, .poster-sheets')].filter(t => !t.hidden);
+                        return {
+                            prev: el.previousElementSibling?.className,
+                            next: el.nextElementSibling?.querySelector('#poster-guide-page') ? 'guide' : null,
+                            segFits: seg.scrollWidth <= seg.clientWidth,
+                            rowInModal: el.getBoundingClientRect().right <= dialog.getBoundingClientRect().right + 0.5,
+                            textsFit: texts.every(t => t.scrollWidth <= t.clientWidth + 0.5 && inside(t)),
+                            counts: el.querySelectorAll('.poster-sheets:not([hidden])').length,
+                            glyphs: [...seg.querySelectorAll<HTMLElement>('.spacing-glyph')].map(g => `${g.offsetWidth}x${g.offsetHeight}`),
+                            minHeight: Math.min(...opts.map(o => o.getBoundingClientRect().height)),
+                            fields: Math.min(...[...dialog.querySelectorAll<HTMLElement>('select')].filter(s => s.getClientRects().length > 0).map(s => s.getBoundingClientRect().height)),
+                            dialogScroll: dialog.scrollWidth > dialog.clientWidth,
+                            pageScroll: document.documentElement.scrollWidth > window.innerWidth,
+                        };
+                    });
+                    const where = `${lang} ${format} ${orientation}`;
+                    expect(m, where).toEqual({
+                        prev: 'form-row', next: 'guide', segFits: true, rowInModal: true, textsFit: true,
+                        counts: m.counts, glyphs: ['30x14', '30x14'], minHeight: m.minHeight, fields: m.fields,
+                        dialogScroll: false, pageScroll: false,
+                    });
+                    expect([0, 2], where).toContain(m.counts);
+                    counted += m.counts;
+                    expect(m.minHeight, where).toBeGreaterThanOrEqual(width === 390 ? 48 : 42);
+                    if (width === 390) expect(m.fields, where).toBeGreaterThanOrEqual(44);
+                }
+            }
+            await page.evaluate(() => window.Strom.UI.closePosterDialog());
+        }
+        expect(counted, 'the sheet counts showed in some format').toBeGreaterThan(0);
+    });
+}
+
+/**
+ * The import guide's step 3 builds its dialogs per open (spec 134 §5): the
+ * question when a person others link through is unticked (5a, a decision:
+ * no ×, Cancel before the primary) and the choice of a person for
+ * "Ancestors of…" (5c, a picker), both the small width. A file with Kvido
+ * (joined with the tree), his father and grandfather; invented people.
+ */
+test('import guide step 3: the untick question (5a) and the person picker (5c) follow their kinds', async ({ page }) => {
+    await openApp(page);
+    await importJsonAsNewTree(page, 'e2e/fixtures/modrinovi.json', 'Modřínovi');
+    const file = ['0 HEAD', '1 GEDC', '2 VERS 5.5.1', '1 CHAR UTF-8',
+        '0 @I1@ INDI', '1 NAME Kvido /Modřín/', '1 SEX M', '1 BIRT', '2 DATE 1921', '2 PLAC Křemenná', '1 FAMC @F1@',
+        '0 @I2@ INDI', '1 NAME Budivoj /Modřín/', '1 SEX M', '1 BIRT', '2 DATE 1890', '1 FAMS @F1@', '1 FAMC @F2@',
+        '0 @I3@ INDI', '1 NAME Bonifác /Modřín/', '1 SEX M', '1 BIRT', '2 DATE 1860', '1 FAMS @F2@',
+        '0 @F1@ FAM', '1 HUSB @I2@', '1 CHIL @I1@', '0 @F2@ FAM', '1 HUSB @I3@', '1 CHIL @I2@', '0 TRLR'].join('\n');
+    await page.locator('#gedcom-input').setInputFiles({ name: 'rodokmen.ged', mimeType: 'text/plain', buffer: Buffer.from(file, 'utf-8') });
+    const wizard = page.locator('#merge-modal');
+    await mergeCompare(wizard);
+    await wizard.locator('#merge-next').click();
+    await expect(mergeCurrentStep(wizard)).toHaveAttribute('data-step', '3');
+
+    await wizard.locator('.merge-s3-row').filter({ has: page.locator('.merge-s3-name', { hasText: 'Budivoj' }) }).locator('input[type="checkbox"]').click();
+    for (const [id, close] of [['merge-s3-unlink', '[data-dismiss]'], ['merge-s3-pick', '.buttons [data-dismiss]']] as const) {
+        if (id === 'merge-s3-pick') await wizard.locator('.merge-s3-variants [data-v="ancestors"]').click();
+        const dialog = page.locator(`#${id}`);
+        await expect(dialog, id).toBeVisible();
+        await expect(dialog.locator(':scope > .modal'), id).toHaveClass(/\bmodal--sm\b/);
+        expect(await dialogRuleProblems(page), id).toEqual([]);
+        // Focus is inside the dialog, and Tab keeps it there.
+        for (let i = 0; i < 12; i++) {
+            await page.keyboard.press('Tab');
+            expect(await dialog.evaluate(el => el.contains(document.activeElement)), id).toBe(true);
+        }
+        await dialog.locator(close).click();
+        await expect(dialog, id).toHaveCount(0);
+    }
+});
+
+/**
+ * The import guide's "Link to a person…" (spec 134 §6, 6b) is a picker of
+ * the middle width: × in its header, Cancel before the primary, the focus
+ * kept inside. A file with Kvido (joined with the tree) and a father and son
+ * with no way to the tree; invented people.
+ */
+test('import guide: the dialog Link to a person… (6b) follows its kind', async ({ page }) => {
+    await openApp(page);
+    await importJsonAsNewTree(page, 'e2e/fixtures/modrinovi.json', 'Modřínovi');
+    const file = ['0 HEAD', '1 GEDC', '2 VERS 5.5.1', '1 CHAR UTF-8',
+        '0 @I1@ INDI', '1 NAME Kvido /Modřín/', '1 SEX M', '1 BIRT', '2 DATE 1921', '2 PLAC Křemenná',
+        '0 @I2@ INDI', '1 NAME Radhost /Jilm/', '1 SEX M', '1 BIRT', '2 DATE 1860', '1 FAMS @F1@',
+        '0 @I3@ INDI', '1 NAME Božetěch /Jilm/', '1 SEX M', '1 BIRT', '2 DATE 1890', '1 FAMC @F1@',
+        '0 @F1@ FAM', '1 HUSB @I2@', '1 CHIL @I3@', '0 TRLR'].join('\n');
+    await page.locator('#gedcom-input').setInputFiles({ name: 'rodokmen.ged', mimeType: 'text/plain', buffer: Buffer.from(file, 'utf-8') });
+    const wizard = page.locator('#merge-modal');
+    await mergeCompare(wizard);
+    await wizard.locator('#merge-next').click();
+    await expect(mergeCurrentStep(wizard)).toHaveAttribute('data-step', '3');
+    await wizard.locator('#merge-s3-tab-groups').click();
+    await wizard.locator('#merge-s3-groups [data-decide="connect"]').first().click();
+    const dialog = page.locator('#merge-connect-modal');
+    await expect(dialog).toBeVisible();
+    await expect(dialog.locator(':scope > .modal')).toHaveClass(/\bmodal--md\b/);
+    expect(await dialogRuleProblems(page)).toEqual([]);
+    for (let i = 0; i < 12; i++) {
+        await page.keyboard.press('Tab');
+        expect(await dialog.evaluate(el => el.contains(document.activeElement))).toBe(true);
+    }
+    await dialog.locator('.buttons [data-dismiss]').click();
+    await expect(dialog).toHaveCount(0);
 });

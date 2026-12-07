@@ -22,7 +22,8 @@ import { conflictTakeovers } from '../research-sync.js';
 import { shownName } from '../person-name.js';
 import { buildPersonsCsv } from '../csv-export.js';
 import { initLanguage } from '../strings.js';
-import { Person, PersonId, StromData, TreeId, toPersonId } from '../types.js';
+import { Person, PersonId, StromData, TreeId } from '../types.js';
+import { toPersonId } from '../ids.js';
 
 const importGed = (ged: string): StromData => convertToStrom(parseGedcom(ged)).data;
 const people = (data: StromData): Person[] => Object.values(data.persons);
@@ -126,7 +127,7 @@ describe('writing the surname after marriage to GEDCOM', () => {
 
     it('a second NAME with TYPE married right after the primary one, other spellings after it', () => {
         const ged = exportToGedcom(one({ nameVariants: ['Mařenka Dvořáková'] })).content;
-        expect(nameBlock(ged)).toEqual(['1 NAME Marie /Dvořáková/', '1 NAME Marie /Nováková/', '2 TYPE married', '1 NAME Mařenka Dvořáková']);
+        expect(nameBlock(ged)).toEqual(['1 NAME Marie /Dvořáková/', '1 NAME Marie /Nováková/', '2 TYPE married', '1 NAME Mařenka Dvořáková', '2 TYPE aka']);
     });
 
     it('nothing more for a person without one', () => {

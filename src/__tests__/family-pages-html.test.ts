@@ -223,6 +223,25 @@ describe('a family\'s page (§2.2)', () => {
         expect(jj).not.toContain('Hrabanov');
     });
 
+    it('Family together (spec 085 §2h): a shared event of the whole family, the given names linked, its source listed', () => {
+        const { data, unions } = familyPagesFixture();
+        const u = data.partnerships[unions.f10];
+        const members = [u.person1Id, u.person2Id, ...u.childIds];
+        members.forEach((pid, i) => {
+            data.persons[pid].events = [...(data.persons[pid].events ?? []), {
+                id: `c_${pid}`, type: 'census', date: '1880', place: 'Lhota', age: String(40 - i * 10), shareId: 'sh_c1880', sourceIds: ['s_census'],
+            }];
+        });
+        data.sources = { ...data.sources, s_census: { id: 's_census', title: 'Sčítací arch Lhota 1880' } };
+        const set = rodsSet(data, fixtureRods(data), { privacy: 'full' });
+        const html = buildPageSetHtml(set);
+        expectWellFormed(html, set);
+        const page = section(html, set.familySlug.get(unions.f10)!);
+        expect(page).toContain('<h2 class="sp-h2">Rodina spolu</h2>');
+        expect(page).toMatch(/<p class="sp-res sp-together"><strong>Sčítání lidu 1880<\/strong>, Lhota: <a class="pp-link" href="#[^"]+">Josef<\/a> 40 let, <a class="pp-link" href="#[^"]+">Terezie<\/a> 30, <a class="pp-link" href="#[^"]+">Antonín<\/a> 20\.<\/p>/);
+        expect(page).toContain('Sčítací arch Lhota 1880');
+    });
+
     it('a couple with children and no marriage: a page without ⚭, father and mother', () => {
         const { data, unions } = familyPagesFixture();
         const u = data.partnerships[unions.f10];
@@ -434,7 +453,7 @@ describe('round 2 of the design (§9.2, §9.3, §9.9)', () => {
         expect(set.protectedTree.living.has(ids.eva)).toBe(true);
     });
 
-    it('the marriage excerpt: a marriage register cited by the union first, then the union\'s other sources; none, no block', () => {
+    it('the marriage excerpt: the union\'s first citation in the K1.1 order, then the union\'s other sources; none, no block', () => {
         const { data, unions } = familyPagesFixture();
         const other = PHOTO_IMG.replace('KCIsIy', 'KCIsIz');
         data.sources!['s-census'] = {
@@ -442,13 +461,17 @@ describe('round 2 of the design (§9.2, §9.3, §9.9)', () => {
             excerpts: [{ id: 'x2', dataUrl: other, width: 1, height: 1, sizeBytes: 300 }],
         } as never;
         const u = data.partnerships[unions.f9];
-        // The census before the register in the union's citations: the register's excerpt still wins.
+        // The census before the register in the union's citations: a title alone no longer decides (spec 095 M9).
         u.sourceIds = ['s-census', 's-marr1846'];
         const pageOf = () => {
             const set = rodsSet(data, fixtureRods(data), { privacy: 'full' });
             return section(buildPageSetHtml(set), set.familySlug.get(unions.f9)!);
         };
         let page = pageOf();
+        expect(page).toContain('<span class="sp-clip-cap">Soupis poddaných Čapkov 1846</span>');
+        // The register a record of the marriage, an original: the primary record leads (K1.1 step 2).
+        Object.assign(data.sources!['s-marr1846'], { events: ['MARR'], quality: 3 });
+        page = pageOf();
         expect(page).toContain('Oddací matrika Čapkov 1840–1860, fol. 12');
         expect(page).toContain('<span class="sp-clip-cap">Oddací matrika Čapkov 1840–1860, fol. 12</span>');
         // No excerpt in the union's citations: the first one of its events' sources.
@@ -490,6 +513,7 @@ describe('time (§6.5)', () => {
         });
         console.log(budgetReport('family pages set 500 people', m, SET_BUDGET_MS));
         if (m.judged) expect(m.ms).toBeLessThan(SET_BUDGET_MS);
-        // The budget is the normalized time above; the runner's own 5 s limit would count the wall clock of the pairs.
-    }, 30_000);
+        // The budget is the normalized time above; the runner's limit only guards against a hang: on a loaded
+        // machine the warm-up and the pairs took 48.9 s of wall clock (the 30 s limit failed a run the budget did not judge).
+    }, 120_000);
 });

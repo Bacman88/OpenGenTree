@@ -10,8 +10,9 @@
  * Partners are ordered: male left, otherwise alphabetically by ID.
  */
 
-import { PersonId, PartnershipId, StromData, coupleSides } from '../../types.js';
-import { compareMarriages } from '../../marriage-order.js';
+import { PersonId, PartnershipId, Partnership, StromData } from '../../types.js';
+import { coupleSides } from '../../model-values.js';
+import { marriageOrderIndex } from '../../marriage-order.js';
 import {
     BuildModelInput,
     LayoutModel,
@@ -229,10 +230,11 @@ export function buildLayoutModel(input: BuildModelInput): LayoutModel {
                     return child && child.parentIds.includes(personId);
                 }
                 // Only include if child's parent partnership includes this person
-                return Object.values(data.partnerships).some(p =>
-                    p.childIds.includes(childId) &&
-                    (p.person1Id === personId || p.person2Id === personId)
-                );
+                // (its own partnerships first, the whole data only when not found there)
+                const ofUnion = (p: { childIds: PersonId[]; person1Id: PersonId; person2Id: PersonId } | undefined) => !!p &&
+                    p.childIds.includes(childId) && (p.person1Id === personId || p.person2Id === personId);
+                return person.partnerships.some(u => ofUnion(data.partnerships[u]))
+                    || Object.values(data.partnerships).some(ofUnion);
             });
 
         // Sort children
@@ -280,7 +282,9 @@ export function buildLayoutModel(input: BuildModelInput): LayoutModel {
             personToUnion,
             childToParentUnion,
             partnerChains,
-            displayPolicy.chainPartnershipsOf
+            displayPolicy.chainPartnershipsOf,
+            (displayPolicy.partnerOrder ?? 'chronological') === 'chronological',
+            displayPolicy.compactChainPersonIds
         );
     }
 
@@ -308,6 +312,22 @@ function collectLineagePartnerships(
     const result = new Set<PartnershipId>();
     const visited = new Set<PersonId>();
     const queue: PersonId[] = [focusPersonId];
+    // The partnerships each child stands in, read once
+    let unionsOfChild: Map<PersonId, Partnership[]> | null = null;
+    const unionsOf = (childId: PersonId): Partnership[] => {
+        if (!unionsOfChild) {
+            unionsOfChild = new Map();
+            for (const partnershipId in data.partnerships) {
+                const partnership = data.partnerships[partnershipId as PartnershipId];
+                for (const c of partnership.childIds) {
+                    const list = unionsOfChild.get(c);
+                    if (list) list.push(partnership);
+                    else unionsOfChild.set(c, [partnership]);
+                }
+            }
+        }
+        return unionsOfChild.get(childId) ?? [];
+    };
 
     while (queue.length > 0) {
         const childId = queue.shift()!;
@@ -317,9 +337,7 @@ function collectLineagePartnerships(
         const child = data.persons[childId];
         if (!child || child.parentIds.length === 0) continue;
 
-        for (const partnershipId in data.partnerships) {
-            const partnership = data.partnerships[partnershipId as PartnershipId];
-            if (!partnership.childIds.includes(childId)) continue;
+        for (const partnership of unionsOf(childId)) {
             // Only a partnership of the recorded parents counts as the line
             if (!child.parentIds.includes(partnership.person1Id) &&
                 !child.parentIds.includes(partnership.person2Id)) {
@@ -493,7 +511,9 @@ function expandPartnerChains(
     personToUnion: Map<PersonId, UnionId>,
     childToParentUnion: Map<PersonId, UnionId>,
     partnerChains: Map<PersonId, PartnerChain>,
-    chainPartnershipsOf?: ReadonlyMap<PersonId, ReadonlySet<PartnershipId>>
+    chainPartnershipsOf?: ReadonlyMap<PersonId, ReadonlySet<PartnershipId>>,
+    chronological = false,
+    compactChainPersonIds?: ReadonlySet<PersonId>
 ): void {
     // Build reverse lookup: partnershipId → existing unionId
     const partnershipToUnion = new Map<PartnershipId, UnionId>();
@@ -515,20 +535,21 @@ function expandPartnerChains(
         if (!primaryUnion) continue;
 
         // Collect all partnerships for this person that are in selection, in
-        // chronological order (wedding date, then data order — T13): the
+        // the valid order of the marriages (marriageOrder: set by hand, else
+        // the wedding date or its latest possible date — the union's end, its
+        // first child's birth — then data order; T13, T50, spec 152): the
         // extra partners on one side of the shared person then stand in the
         // order of the marriages, the earliest next to the person
         // (buildChainBlockPersonOrder walks them in this order).
         // A chain limited to some unions (DisplayPolicy.chainPartnershipsOf)
         const allowed = chainPartnershipsOf?.get(sharedPersonId);
+        const rank = marriageOrderIndex(data, sharedPersonId);
         const personPartnerships = person.partnerships
             .map((pid, index) => ({ id: pid, index, partnership: data.partnerships[pid] }))
             .filter(p => selection.partnerships.has(p.id))
             .filter(p => !allowed || allowed.has(p.id) || p.id === primaryUnion.partnershipId)
             .filter(p => p.partnership && selection.persons.has(p.partnership.person1Id) && selection.persons.has(p.partnership.person2Id))
-            .sort((a, b) => compareMarriages(
-                { startDate: a.partnership.startDate, index: a.index },
-                { startDate: b.partnership.startDate, index: b.index }));
+            .sort((a, b) => (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity) || a.index - b.index);
 
         if (personPartnerships.length <= 1) {
             continue;
@@ -536,9 +557,14 @@ function expandPartnerChains(
 
         const primaryPartnershipId = primaryUnion.partnershipId;
         const chainUnionIds: UnionId[] = [primaryUnionId];
+        // All the chain's unions in the order of the marriages (T13)
+        const chronologicalUnionIds: UnionId[] = [];
 
         for (const { id: partnershipId, partnership } of personPartnerships) {
-            if (partnershipId === primaryPartnershipId) continue;
+            if (partnershipId === primaryPartnershipId) {
+                chronologicalUnionIds.push(primaryUnionId);
+                continue;
+            }
 
             const partnerId = partnership.person1Id === sharedPersonId
                 ? partnership.person2Id
@@ -550,6 +576,7 @@ function expandPartnerChains(
             if (existingUnionId) {
                 // Union already exists (partner was not folded) — reuse it
                 chainUnionIds.push(existingUnionId);
+                chronologicalUnionIds.push(existingUnionId);
             } else {
                 // Partnership was folded (both partners already assigned) —
                 // create a new chain union and move children from primary union
@@ -569,6 +596,7 @@ function expandPartnerChains(
 
                 unions.set(chainUnionId, chainUnion);
                 chainUnionIds.push(chainUnionId);
+                chronologicalUnionIds.push(chainUnionId);
                 // A partnership folded for BOTH partners (each primary
                 // elsewhere, both expanded) gets one chain union: the other
                 // partner's chain reuses it, so mergeOverlappingChains joins
@@ -612,7 +640,10 @@ function expandPartnerChains(
             sharedPersonId,
             unionIds: chainUnionIds,
             width: 0, // Computed later in measure step
-            sharedPersonCenterX: 0 // Computed later in place step
+            sharedPersonCenterX: 0, // Computed later in place step
+            ...(chronological && !compactChainPersonIds?.has(sharedPersonId)
+                && chronologicalUnionIds.length === chainUnionIds.length
+                ? { chronologicalUnionIds } : {})
         });
     }
 
@@ -672,6 +703,9 @@ function mergeOverlappingChains(
         const allUnionIds = new Set<UnionId>(keepChain.unionIds);
         for (const uid of absorbChain.unionIds) allUnionIds.add(uid);
         keepChain.unionIds = [...allUnionIds];
+        // The partners of a merged chain hang off more than one person:
+        // they keep the compact order
+        delete keepChain.chronologicalUnionIds;
         partnerChains.delete(personId);
     }
 }

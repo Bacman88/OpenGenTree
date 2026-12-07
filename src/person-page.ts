@@ -12,38 +12,60 @@
  * the output.
  */
 
+import { mediaSourceId, personMedia, personMediaById, placePersonId } from './media.js';
+import { unionPhotoCaption } from './union-photo.js';
 import { StromData, Person, PersonId, Partnership, PartnershipId, Source, SourceExcerpt, LifeEvent, EventParticipant, Story, Attachment, PlaceGeo, FactStatus } from './types.js';
-import { applyLivingPrivacy, stripResearchWork, isLivingPerson, inferBirthUpperBounds, PrivacyMode } from './privacy.js';
+import { isLivingPerson, inferBirthUpperBounds, PRIVACY_ORDER, PrivacyMode, omitLivingForText, textPrivacyMode } from './privacy.js';
+import { livingIdsOf, protectForOutput, rememberedOutputPrivacy } from './output-privacy.js';
 import { computePersonLifeline, LifelinePoint } from './timeline.js';
+import { kinPointHtml, kinCoupleEventHtml, kinNamesHtml, twinNames, type KinRowCtx } from './chronology-kin.js';
 import {
     computePersonHistory, HistoryPayload, PersonHistoryEnv, LifelineHistoryItem, historySourceLabel, interleaveHistory, residencePoints, HISTORY_KINDS,
 } from './history.js';
 import { placeKey, type MapKind } from './places.js';
+import { shownCitationsOn } from './citation-order.js';
 import { researchOpenSvg, historyKindSvg, HISTORY_KIND_OPTICAL_DY } from './history-symbols.js';
 import { researchLinkMark, type ResearchActionMark } from './research-link.js';
 import { lifelineGlyphOrDot } from './lifeline-glyphs.js';
-import { getStringsForLang, getCurrentLanguage, setLanguage, Language, PersonPageCaptionEvent, PersonPageRegister } from './strings.js';
-import { parseFlexDate, formatFlexDate, yearOf, ageBetween, toCanonical } from './dates.js';
-import { nameHtml, shownName, shownNameOrEmpty } from './person-name.js';
+import { getStringsForLang, getCurrentLanguage, setLanguage, joinAnd, Language, PersonPageCaptionEvent, PersonPageRegister } from './strings.js';
+import { parseFlexDate, formatFlexDate, yearOf, ageBetween, toCanonical, shownYear, yearSpanText } from './dates.js';
+import { nameHtml, shownInitials, shownName, shownNameOrEmpty } from './person-name.js';
 import { asciiSlug, safeFileName } from './filenames.js';
 import { isSafeExcerptDataUrl, safeHttpUrl, isOriginalOnlyAttachment } from './validation.js';
+import { dataUrlImageSize } from './photo.js';
+import { POOL_REF, imageAddrAttr, poolIdOf, poolKeyOf, poolKeyParts } from './image-ref.js';
+import { isPendingImageUrl } from './research-image-refs.js';
+import { imageMetaOf } from './image-meta.js';
+import { imgGlyphHtml, imgStateAttr, type ImgState } from './ui/image-slot.js';
+import { nameSourceCodes, storyBasisBodyHtml, storyBasisEmpty, storyBasisHead, storyBasisShown, storyBasisWords, storyFactText } from './story-sources.js';
+import { holdMarriageOrder, inBirthOrder, marriageOrderClash } from './marriage-order.js';
 import { storyProseHtml, coupleStories, coupleStoryYears, splitProseLead, partnershipsInOrder, partnershipSortKey } from './story-text.js';
 import { excerptImageUrl } from './excerpts.js';
-import { personSourceRows, lifeEventLabel, coupleEventLabelIn, PersonSourceRow } from './person-sources.js';
-import { personInitials } from './initials.js';
+import { personSourceRows, lifeEventLabel, coupleEventLabelIn, rowQuality, PersonSourceRow, PersonSourceCite } from './person-sources.js';
 import { recordedAgeGap, readRecordedAge, ageBirthDate } from './recorded-age.js';
 import { clipText } from './text-clip.js';
 import { PERSON_PAGE_SCRIPT, PERSON_PAGE_STORY_SCRIPT, personPageFileCss } from './person-page-css.js';
 import { findRelationship } from './kinship.js';
 import { buildLineages, rodLabels, LineageIndex, RodId } from './lineage.js';
 import { personRodRowValue, rodRowShown, RodRowValue } from './lineage-row.js';
-import { collectPersonPlacePoints, placesMapHtml, PlacePoint, PLACES_MAP_SCRIPT } from './person-page-map.js';
+import { collectPersonPlacePoints, placesMapHtml, mapPathRowHtml, PlacePoint, PLACES_MAP_SCRIPT } from './person-page-map.js';
 import { lifeChartInput, lifeChartHtml, chartAnchorId, chartHistAnchorId, LifeChartInput } from './person-page-chart.js';
-import { buildFanModel, buildFanSvg, FanBounds, FanModel } from './fan-chart.js';
-import { fanScreenSizes } from './fan-labels.js';
+import { buildFanModel, buildFanSvg, fanDefaultColorMode, fanLegendParts, FanBounds, FanModel, PosterLegendPart } from './fan-chart.js';
+import { assignFanRodColors, FanRodAssignment } from './fan-rod-assign.js';
+import type { FanColorMode } from './fan-colors.js';
+import { fanScreenSizes, fanNameZoomPpu } from './fan-labels.js';
 import { fanZoomInlineScript } from './fan-zoom.js';
 import { websiteUrl } from './about-links.js';
 import type { ImageRegistry } from './image-registry.js';
+import { sourceTranslation } from './source-translation.js';
+import { sourcePlaceLine } from './source-location.js';
+import { SharedWithLine, sharedIndexOf, sharedWithLine, sharedWithLineHtml } from './shared-with-line.js';
+import { type DerivedParticipation, derivedParticipations, derivedRoleLabel, derivedRoleWord, derivedEventWord } from './derived-participations.js';
+import { cleanEmails } from './person-contact.js';
+import { houseLabel } from './houses.js';
+import { houseOfAddress, personHouses, treeHouseIndex, type PersonHouse, type TreeHouseIndex } from './person-houses.js';
+import type { HouseId } from './types.js';
+import { houseOutputs, type HouseOutputs } from './house-events.js';
 
 // ─── Interface (ZADANI §2.6) ────────────────────────────────────────────────
 
@@ -70,6 +92,8 @@ export interface PersonPageSetLinks {
     /** The whole tree's small lines: their block on "Other families" (`{slug}--{name}`), with the row's label. */
     rodAnchor?: ReadonlyMap<RodId, string>;
     rodAnchorLabel?: (label: string) => string;
+    /** The houses with a page in the set (spec 030 §13): their addresses and the Houses row lead there. */
+    houseSlug?: ReadonlyMap<HouseId, string>;
 }
 
 export interface PersonPageGroups {
@@ -92,17 +116,40 @@ export const PERSON_PAGE_ALL_GROUPS: Readonly<PersonPageGroups> = Object.freeze(
 /** The export's privacy of living people when no choice is remembered (K2.4). */
 export const PERSON_PAGE_DEFAULT_PRIVACY: PrivacyMode = 'initials';
 
-/** The export dialog's privacy choices, in its order. */
-export const PERSON_PAGE_PRIVACY_MODES: readonly PrivacyMode[] = ['full', 'initials', 'anonymous', 'minimal'];
+/** A remembered choice of the person page's export (TreeMetadata.personPageExport). */
+export interface PersonPagePrivacyMemory {
+    privacy?: PrivacyMode;
+    /** Chosen in the dialog with living people on the page (since 3.36): the remembered mode is the person's. */
+    privacyChosen?: boolean;
+    /** The mode of Settings when it was chosen (spec 166 K1.5): a stricter one set later wins over the choice. */
+    privacySettings?: PrivacyMode;
+}
+
+/**
+ * The remembered protection of a tree's person pages that still applies
+ * (spec 151 K1.3; N11 of the review of 4 Dec 2026), by the rule of every
+ * output (rememberedOutputPrivacy): up to 3.35 saving a page without living
+ * people wrote the default "Initials" no one had chosen; such an entry (no
+ * `privacyChosen`) is not taken over a stricter mode of Settings. A mode
+ * chosen with living people on the page is the tree's, as the book's, until
+ * a stricter mode of Settings is set after it.
+ */
+export function rememberedPersonPagePrivacy(memory: PersonPagePrivacyMemory | undefined, settings: PrivacyMode): PrivacyMode | undefined {
+    return rememberedOutputPrivacy(memory ? {
+        ...(memory.privacy ? { mode: memory.privacy } : {}),
+        ...(memory.privacyChosen ? { chosen: true } : {}),
+        ...(memory.privacySettings ? { settings: memory.privacySettings } : {}),
+    } : undefined, settings);
+}
 
 /**
  * The privacy the export dialog starts with: full data when nobody on the
  * page is living (there is nothing to protect), else the remembered choice,
- * else initials + birth year.
+ * else `fallback` (the Settings' default; initials + birth year).
  */
-export function personPageExportPrivacy(living: boolean, saved: PrivacyMode | undefined): PrivacyMode {
+export function personPageExportPrivacy(living: boolean, saved: PrivacyMode | undefined, fallback: PrivacyMode = PERSON_PAGE_DEFAULT_PRIVACY): PrivacyMode {
     if (!living) return 'full';
-    return saved && PERSON_PAGE_PRIVACY_MODES.includes(saved) ? saved : PERSON_PAGE_DEFAULT_PRIVACY;
+    return saved && PRIVACY_ORDER.includes(saved) ? saved : fallback;
 }
 
 export interface PersonPageOptions {
@@ -125,6 +172,16 @@ export interface PersonPageOptions {
     /** The window is always 'full'. */
     privacy: PrivacyMode;
     /**
+     * A set of family pages without houses (spec 145 T6, the option Houses
+     * "Without houses"): no row Houses, an address as a plain place.
+     */
+    noHouses?: boolean;
+    /**
+     * The houses with an approved story (spec 145 T4): under the person's story a link to each house the person
+     * lived in that has one (the window: the bridge's detail of the house; a set: the house's page there shows it).
+     */
+    houseStory?: (id: HouseId) => boolean;
+    /**
      * Initial state of the switches (the page's default: all on): the timeline's
      * History / Children's events (they apply to the life chart too) and the
      * places map's Children's places (missing = on).
@@ -138,6 +195,10 @@ export interface PersonPageOptions {
     mapKinds?: readonly MapKind[];
     /** Window: the place selected in the places map (placeKey). */
     selectedPlace?: string | null;
+    /** Window: the person's ancestors' path in Migration over time ('on', 'off' greyed out, none: no link; spec 054 §1). */
+    mapPath?: 'on' | 'off';
+    /** The fan's shape and colours as chosen on this device (1. 12. 2026); missing: the page's default. */
+    fan?: PersonPageFanChoice;
     /** Window: the life chart's width in px (the column, measured by the window); default 680. */
     chartWidth?: number;
     /**
@@ -157,6 +218,40 @@ export interface PersonPageOptions {
      * there by default), with four sections or more as in the window.
      */
     toc?: boolean;
+    /**
+     * The app's window while the tree's images come (spec 116 §5): the state
+     * of an image by its source (a stand-in: on its way, or did not come) or
+     * its field's key (an older portrait while a new one comes). A file and
+     * print never have one (they wait for the images, §8).
+     */
+    imageWait?: (src: string, key?: string) => PageImageWait;
+    /**
+     * The app's window only (spec 135): the pages of a PDF file held in the
+     * pool, by its reference (null: not known yet, or not readable). A file
+     * reads them from its data URL.
+     */
+    pdfPages?: (ref: string) => number | null;
+    /**
+     * The app's window only (spec 107 §2): a person without a portrait who has
+     * a photo to cut one from — the initials and "Portrait from a photo…" under
+     * them open the picker (`data-pp-action="portrait-pick"`). A file and print
+     * never have it.
+     */
+    portraitPick?: boolean;
+    /**
+     * A main citation may be marked in the tree (spec 095 R6, citationMainShown;
+     * spec 166 B-N5): the Sources section marks a fact's main citation with ★,
+     * and the app's window offers "Mark as main" where a fact has two or more.
+     * Missing: no ★ (a page made without the app's gate).
+     */
+    citationMain?: boolean;
+}
+
+/** An image of the page while the tree's images come: its state, the size it will have (a tile's ratio, §1.4). */
+export interface PageImageWait {
+    state: ImgState;
+    w?: number;
+    h?: number;
 }
 
 /** What the app knows besides the tree (all optional). */
@@ -165,10 +260,18 @@ export interface PersonPageContext {
     history?: { payload: HistoryPayload; env?: PersonHistoryEnv };
     /** Texts of research tasks about the person waiting outside the queue. */
     waiting?: readonly string[];
+    /** How many items of "Awaiting action" name the person, while the research is followed (spec 150 K2.3). */
+    waitingOpen?: number;
     /** Last change of the tree (ISO), for the window's footer. */
     changedAt?: string;
+    /** "Person check ›" in the app (spec 091 §1): a tree with a research; `last` the day of the person's last check. */
+    health?: { last: string | null };
     /** Read-only mode or a locked person: no links into the research. */
     readOnly?: boolean;
+    /** View mode (spec 153 §3): no "differs from the research" badge, no "Awaiting action" link, no "Person check". */
+    browse?: boolean;
+    /** The person may be edited here (not read-only, the person and the tree not locked): the window's edit links (spec 152 §2). */
+    canEdit?: boolean;
     /** A tree already protected once for many pages (protectPersonPageTree; a set of pages, §8). */
     protected?: ProtectedPersonPageTree;
 }
@@ -181,9 +284,21 @@ export interface ProtectedPersonPageTree {
     living: ReadonlySet<PersonId>;
     /** People whose approved story has a new version waiting (dropped from the tree). */
     drafts: ReadonlySet<PersonId>;
-    /** The lineages, computed on the data before protection (names stay whole; §3.4 decides per row). */
+    /**
+     * The lineages, computed on the data before protection (names stay whole; §3.4 decides per row); under
+     * "Leave out the living" on the data without them (`omit`).
+     */
     lineages: LineageIndex;
+    /**
+     * "Leave out the living" (spec 151 P2, story 4): `tree` and `lineages` are without the living, who were
+     * judged on the whole tree; `whole` its lineages (a choice reached through a living person starts there).
+     */
+    omit?: { whole: LineageIndex };
     rodLabels: ReadonlyMap<RodId, string>;
+    /** The protected tree's houses (spec 030 §12), worked out at the first page that asks (treeHouseIndex). */
+    houseIndex?: TreeHouseIndex;
+    /** Its houses with history as outputs show them and their events (spec 030 §13), at the first page that asks. */
+    houseOutputs?: HouseOutputs;
 }
 
 /** One person's page, ready to render. */
@@ -198,18 +313,42 @@ export interface PersonPageData {
     tree: StromData;
     /** Living people on the page (judged before protection). */
     living: ReadonlySet<PersonId>;
+    /**
+     * The person is living and "Leave out the living" leaves them out (spec 151 P2, story 4): the page has
+     * nothing to show (a sentence says so) and no file of it is saved.
+     */
+    omitted?: true;
     /** Visible history items of the person (empty without the history group). */
     history: readonly LifelineHistoryItem[];
     /** The research is still looking for a place's history. */
     historyPending: boolean;
+    /**
+     * Neither the person nor the parents have a place with a year: the timeline says so in one sentence, as the
+     * card and the Timeline's detail (spec 166 D7). Never for a protected living person (the places are gone on purpose).
+     */
+    historyNoPlace?: true;
     waiting: readonly string[];
+    /** "Awaiting action · N ›" in the app (spec 150 K2.3); 0: not drawn. */
+    waitingOpen: number;
+    /** "Person check ›" (spec 091 §1), in the app only; null: not drawn. */
+    health: { last: string | null } | null;
     storyDraft: boolean;
     changedAt?: string;
     readOnly: boolean;
+    /** View mode (PersonPageContext.browse). */
+    browse?: boolean;
+    /** The window's edit links are drawn (mode 'app' and the person editable, spec 152 §2); never in a file or print. */
+    canEdit: boolean;
+    /** The person's marriages are in an order set by hand that goes against their dates (the window's quiet note, spec 152 §4). */
+    marriageClash: boolean;
     /** What each content group holds (for the export dialog: a group with 0 is not offered). */
     counts: PersonPageGroupCounts;
-    /** People the person stood godparent to (their baptism names the person), with the baptism's year. */
-    godchildren: readonly { id: PersonId; year: number | null }[];
+    /**
+     * The person's parts at others' events (spec 085 §5: godparent, witness,
+     * officiant…), from the protected tree: an event of a living person under
+     * privacy is left out. Their persons are in `tree`.
+     */
+    participations: readonly DerivedParticipation[];
     /**
      * The places map's points (§1), collected from the whole protected tree (the
      * page's subset keeps too little of the children: emigrations, deaths);
@@ -226,6 +365,18 @@ export interface PersonPageData {
      * the parent links only); null: no known parent, no section.
      */
     ancestors: PersonPageAncestors | null;
+    /**
+     * The "with …" line of each shared event of the person (spec 085 §2), by
+     * the event's id: the others the reader may see (a living person under
+     * privacy is left out), whole names in print. None: no shared event.
+     */
+    shared?: ReadonlyMap<string, SharedWithLine>;
+    /**
+     * The person's houses (spec 030 §12) with the person's years there, and
+     * the house of each address of the tree (place + address → house), read on
+     * the protected tree. None: no house of the tree.
+     */
+    houses?: { list: readonly PersonHouse[]; index: TreeHouseIndex };
 }
 
 /** The people of the Ancestors fan and how many of them the rings show. */
@@ -233,10 +384,37 @@ export interface PersonPageAncestors {
     tree: StromData;
     /** Distinct known ancestors in the rings (the heading's "30 people"). */
     count: number;
+    /**
+     * The person's descendants of the two-way fan (1. 12. 2026): distinct
+     * people below the centre (children, grandchildren, great-grandchildren and
+     * their partners); 0 without a child (then only the ancestors).
+     */
+    descCount: number;
+    /** Generations of descendants the two-way fan draws (0: none). */
+    descGens: number;
+    /** The people below the centre (in the fan's tree only for the two-way fan). */
+    below: ReadonlySet<PersonId>;
+    /** The tree's family lines (the protected tree's, before protection): the fan's line colours and their names. */
+    lineages?: LineageIndex;
+    rodLabels?: ReadonlyMap<RodId, string>;
 }
 
 /** Rings of the Ancestors fan (§8.2): four generations, a half circle. */
 export const PERSON_PAGE_FAN_GENERATIONS = 4;
+/** Generations of descendants in the two-way fan (1. 12. 2026): children, grandchildren and great-grandchildren. */
+export const PERSON_PAGE_FAN_DESC_GENERATIONS = 3;
+
+/** The fan's shape and colours as chosen (a device setting); missing: the page's default. */
+export interface PersonPageFanChoice {
+    shape?: PersonPageFanShape;
+    color?: FanColorMode;
+}
+export type PersonPageFanShape = 'half' | 'two';
+
+/** The fan's shape on a page: two-way for a person with descendants, unless the ancestors alone were chosen. */
+export function personPageFanShape(page: PersonPageData, opts: Pick<PersonPageOptions, 'fan'>): PersonPageFanShape {
+    return page.ancestors?.descGens && opts.fan?.shape !== 'half' ? 'two' : 'half';
+}
 
 export interface PersonPageGroupCounts {
     history: number;
@@ -293,8 +471,15 @@ export function cleanWorkNote(text: string): string {
         .trim();
 }
 
-/** A raster image data URL safe to embed (the app's check plus a clean base64 body). */
+/**
+ * A raster image data URL safe to embed (the app's check plus a clean base64
+ * body); in the app's window a pooled image's address (its reference, or one
+ * turned upright, image-ref.ts) of a raster image too — shown by the hydrator
+ * (image-src.ts), never written into a file.
+ */
 export function safeImage(url: string | undefined): string | null {
+    const key = url ? poolKeyOf(url) : null;
+    if (key) return isSafeExcerptDataUrl(POOL_REF + poolKeyParts(key).id) ? url! : null;
     if (!url || !isSafeExcerptDataUrl(url)) return null;
     const comma = url.indexOf(',');
     return /^[A-Za-z0-9+/=\s]*$/.test(url.slice(comma + 1)) ? url : null;
@@ -307,6 +492,11 @@ function isPdfAttachment(a: Attachment): boolean {
 /** A PDF attachment's data URL safe to embed as a download link, else null. */
 function safePdf(a: Attachment): string | null {
     if (!isPdfAttachment(a) || isOriginalOnlyAttachment(a)) return null;
+    // A pooled one (the app's window): its reference, when the catalog does not name another type.
+    if (poolIdOf(a.dataUrl)) {
+        const head = imageMetaOf(a.dataUrl)?.head;
+        return !head || /^data:application\/pdf[;,]/i.test(head) ? a.dataUrl : null;
+    }
     const m = /^data:application\/pdf(;[\w=.-]+)*;base64,([A-Za-z0-9+/=\s]+)$/.exec(a.dataUrl ?? '');
     return m ? `data:application/pdf;base64,${m[2].replace(/\s+/g, '')}` : null;
 }
@@ -329,16 +519,14 @@ function genderKey(p: Person | undefined): 'm' | 'f' | 'u' {
     return p?.gender === 'male' ? 'm' : p?.gender === 'female' ? 'f' : 'u';
 }
 
-/** "12. března 1860" / "12 March 1860"; "asi 1835"; other qualified dates as the app writes them. */
+/**
+ * A date as the person's card says it (formatFlexDate in the page's language,
+ * spec 166 C18): "12. 3. 1860", "12 Mar 1860", "kolem 1835", "před 1798";
+ * the family pages of the same set say it alike.
+ */
 export function personPageDate(value: string | undefined, lang: Language): string {
-    const d = parseFlexDate(value);
-    if (!d) return value?.trim() ?? '';
-    const P = getStringsForLang(lang).personPage;
-    if (d.end || d.period || d.qualifier === '<' || d.qualifier === '>') return formatFlexDate(value, lang);
-    const core = d.month !== undefined
-        ? P.date.words(d.day, P.date.months[d.month - 1] ?? String(d.month), d.year)
-        : String(d.year);
-    return d.qualifier === '~' ? `${P.about} ${core}` : core;
+    if (!parseFlexDate(value)) return value?.trim() ?? '';
+    return formatFlexDate(value, lang);
 }
 
 /**
@@ -398,38 +586,40 @@ function utf8Length(s: string): number {
     return n;
 }
 
+/** By birth as everywhere (inBirthOrder: the year, month and day where known, "about 1840" before 1845). */
 function sortByBirth(ids: readonly PersonId[], tree: StromData): PersonId[] {
-    return [...ids].sort((a, b) => {
-        const ya = yearOf(tree.persons[a]?.birthDate) ?? Infinity;
-        const yb = yearOf(tree.persons[b]?.birthDate) ?? Infinity;
-        return ya - yb || String(a).localeCompare(String(b));
-    });
+    return inBirthOrder(tree, ids);
 }
 
 // ─── Preparing the data ─────────────────────────────────────────────────────
 
 /** Protect the whole tree once: privacy of living people, then no research workshop. */
-export function protectPersonPageTree(data: StromData, privacy: PrivacyMode, now: Date): ProtectedPersonPageTree {
+export function protectPersonPageTree(data: StromData, mode: PrivacyMode, now: Date, lang?: Language): ProtectedPersonPageTree {
+    // Pages are text: "Leave out the living" leaves them out (spec 151 P2, story 4), named as "Hide names"
+    // names the living, should anything still name one.
+    const privacy = textPrivacyMode(mode);
     const year = now.getFullYear();
-    const bounds = inferBirthUpperBounds(data);
-    const living = new Set<PersonId>();
-    for (const p of Object.values(data.persons)) {
-        if (!p.isPlaceholder && isLivingPerson(p, year, bounds)) living.add(p.id);
-    }
-    // Only the living lose sources, excerpts and attachments (K2.7), as in the family book.
-    const tree = applyLivingPrivacy(data, privacy, year, { keepDeceasedSources: true });
+    const living = livingIdsOf(data, year);
+    const omit = mode === 'omit';
+    // One protection for the outputs (spec 166 K1.5): the page's row of OUTPUT_STEPS — only the living lose
+    // sources, excerpts and attachments (K2.7), the research's texts name them no more than the page does
+    // (spec 163 K1.4); a story's new version kept aside for the screen before the workshop goes.
     const drafts = new Set<PersonId>();
-    for (const p of Object.values(tree.persons)) if (p.story?.draft) drafts.add(p.id);
-    stripResearchWork(tree);
-    const lineages = buildLineages(data);
-    return { tree, privacy, living, drafts, lineages, rodLabels: rodLabels(lineages) };
+    const tree = protectForOutput(data, mode, 'personPage', {
+        year, living, ...(lang ? { lang } : {}),
+        beforeWorkshop: (t) => { for (const p of Object.values(t.persons)) if (p.story?.draft) drafts.add(p.id); },
+    });
+    const whole = buildLineages(data);
+    const lineages = omit ? buildLineages(omitLivingForText(data, living)) : whole;
+    // The lineages' names take nothing of a protected living person (spec 166 D-b).
+    return { tree, privacy, living, drafts, lineages, rodLabels: rodLabels(lineages, privacy === 'full' ? undefined : living), ...(omit ? { omit: { whole } } : {}) };
 }
 
 /** The page's family: parents, partners, children, siblings (ids in the tree). */
 function familyOf(tree: StromData, person: Person) {
     const parents = person.parentIds.filter(id => tree.persons[id] && !tree.persons[id].isPlaceholder);
     // §4.5: a union without a wedding date by its first child (or first event), after a dated one of that year.
-    const unions = partnershipsInOrder(tree, person.partnerships.map(id => tree.partnerships[id]).filter((u): u is Partnership => !!u));
+    const unions = partnershipsInOrder(tree, person.partnerships.map(id => tree.partnerships[id]).filter((u): u is Partnership => !!u), person.id);
     const children = sortByBirth(person.childIds.filter(id => tree.persons[id] && !tree.persons[id].isPlaceholder), tree);
     const sibs = new Set<PersonId>();
     for (const pid of parents) for (const c of tree.persons[pid]?.childIds ?? []) {
@@ -444,8 +634,8 @@ function relativeView(p: Person, withEvents: boolean): Person {
         id: p.id, firstName: p.firstName, lastName: p.lastName, gender: p.gender, isPlaceholder: p.isPlaceholder,
         partnerships: [...p.partnerships], parentIds: [...p.parentIds], childIds: [...p.childIds],
     };
-    for (const k of ['titleBefore', 'titleAfter', 'marriedSurname', 'primaryName', 'birthDate', 'birthPlace',
-        'deathDate', 'deathPlace', 'isDeceased'] as const) {
+    for (const k of ['titleBefore', 'titleAfter', 'marriedSurname', 'marriedFirstName', 'primaryName', 'birthDate', 'birthPlace',
+        'deathDate', 'deathPlace', 'isDeceased', 'marriageOrderManual'] as const) {
         if (p[k] !== undefined) (keep as unknown as Record<string, unknown>)[k] = p[k];
     }
     // A child's burial and marriages are rows of the parent's timeline.
@@ -466,8 +656,8 @@ function participantIds(list: readonly EventParticipant[] | undefined): PersonId
  * (no research) or the caller left out are dropped with their data.
  */
 export function preparePersonPageData(data: StromData, opts: PersonPageOptions, ctx: PersonPageContext = {}): PersonPageData {
-    const prot = ctx.protected && ctx.protected.privacy === opts.privacy
-        ? ctx.protected : protectPersonPageTree(data, opts.privacy, opts.now);
+    const prot = ctx.protected && (ctx.protected.omit ? 'omit' : ctx.protected.privacy) === opts.privacy
+        ? ctx.protected : protectPersonPageTree(data, opts.privacy, opts.now, opts.lang);
     const full = prot.tree;
     const id = opts.personId;
     const S = getStringsForLang(opts.lang);
@@ -482,15 +672,23 @@ export function preparePersonPageData(data: StromData, opts: PersonPageOptions, 
     if (!src) {
         return {
             personId: id, lang: opts.lang, privacy: opts.privacy, groups, research: opts.research, tree,
-            living: new Set(), history: [], historyPending: false, waiting: [], storyDraft: false,
-            readOnly: !!ctx.readOnly, counts: { history: 0, childEvents: 0, excerpts: 0, materials: 0, pdf: 0, sources: 0, research: 0 },
-            godchildren: [], places: [], geo: {}, rod: null, ancestors: null,
+            living: new Set(), history: [], historyPending: false, waiting: [], waitingOpen: 0, health: null, storyDraft: false,
+            readOnly: !!ctx.readOnly, browse: !!ctx.browse, canEdit: false, marriageClash: false,
+            counts: { history: 0, childEvents: 0, excerpts: 0, materials: 0, pdf: 0, sources: 0, research: 0 },
+            participations: [], places: [], geo: {}, rod: null, ancestors: null,
+            ...(prot.omit && prot.living.has(id) ? { omitted: true as const } : {}),
         };
     }
     const person: Person = structuredClone(src);
-    if (person.attachments) {
-        person.attachments = person.attachments.filter(a => (isPdfAttachment(a) ? groups.pdf : groups.materials));
-        if (!person.attachments.length) delete person.attachments;
+    // The order of the marriages as the tree before protection has it (spec 166 C16): privacy may have taken the dates.
+    holdMarriageOrder(person, prot.lineages.data);
+    // The person's own files only, at the person alone (data v24: StromData.media).
+    for (const a of personMedia(full, id)) {
+        if (!(isPdfAttachment(a) ? groups.pdf : groups.materials)) continue;
+        const own = structuredClone(a);
+        own.places = own.places.filter(pl => placePersonId(pl) === id || 'sourceId' in pl);
+        delete own.removed;
+        (tree.media ??= {})[own.id] = own;
     }
     if (!groups.research) delete person.research;
     tree.persons[id] = person;
@@ -507,6 +705,20 @@ export function preparePersonPageData(data: StromData, opts: PersonPageOptions, 
     }
     for (const pid of [...fam.parents, ...fam.siblings, ...named]) {
         if (pid !== id && full.persons[pid]) tree.persons[pid] = relativeView(full.persons[pid], false);
+    }
+    // A shared event's other persons (spec 085 §2): the "with …" line names them. The
+    // index is the protected tree's, made once for all its pages; a living person under
+    // privacy has no events there, so is never named (§2i).
+    const shared = new Map<string, SharedWithLine>();
+    if (person.events?.some(e => e.shareId)) {
+        const hidden = (pid: PersonId): boolean => opts.privacy !== 'full' && prot.living.has(pid);
+        const index = sharedIndexOf(full);
+        for (const ev of person.events) {
+            const line = ev.shareId ? sharedWithLine(ev, id, { data: full, index, hidden, fullNames: opts.mode === 'print' }) : null;
+            if (!line) continue;
+            shared.set(ev.id, line);
+            for (const n of line.names) if (!tree.persons[n.personId]) tree.persons[n.personId] = relativeView(full.persons[n.personId], false);
+        }
     }
     // The parents' marriage (its year is the label between them in the family tree).
     if (fam.parents.length === 2) {
@@ -538,8 +750,9 @@ export function preparePersonPageData(data: StromData, opts: PersonPageOptions, 
         }
     }
 
-    // The sources the person, the person's events and marriages cite.
-    const rows = personSourceRows({ ...full, persons: { ...full.persons, [id]: person } }, id, S);
+    // The sources the person, the person's events and marriages cite, and those the
+    // person's and the couples' stories rest on (a chronicle no event cites).
+    const rows = personSourceRows({ ...full, persons: { ...full.persons, [id]: person } }, id, S, { stories: true });
     if (groups.sources || groups.excerpts || groups.research) {
         for (const row of rows) {
             const s: Source = structuredClone(row.source);
@@ -552,30 +765,37 @@ export function preparePersonPageData(data: StromData, opts: PersonPageOptions, 
     // History over the protected data: a living person's places are gone with the rest.
     let history: LifelineHistoryItem[] = [];
     let historyPending = false;
+    let historyNoPlace = false;
     if (ctx.history && opts.research) {
-        const h = computePersonHistory(tree, id, ctx.history.payload, opts.lang, ctx.history.env ?? {});
+        // No place of the own: the parents' places from the whole protected tree (the page keeps a parent's
+        // birth and death only); a living person under privacy gets none (the places are gone on purpose).
+        const h = computePersonHistory(tree, id, ctx.history.payload, opts.lang, {
+            ...(ctx.history.env ?? {}), parentsData: full, parents: opts.privacy === 'full' || !prot.living.has(id),
+        });
         historyPending = h.state.kind === 'searching' || (h.state.kind === 'events' && h.state.somePending) || h.placesPending;
         if (groups.history) history = h.items;
+        historyNoPlace = groups.history && h.state.kind === 'noPlace' && (opts.privacy === 'full' || !prot.living.has(id));
     }
 
-    // "Godparent to" (§0.5): baptisms anywhere in the tree naming the person as a godparent.
-    // A living godchild's events are gone with the privacy, so they never show here.
-    const godchildren: { id: PersonId; year: number | null }[] = [];
-    for (const other of Object.values(full.persons)) {
-        if (other.id === id || other.isPlaceholder) continue;
-        const bapt = (other.events ?? []).find(e => e.type === 'baptism'
-            && (e.participants ?? []).some(p => p.personId === id && p.role === 'godparent'));
-        if (!bapt) continue;
-        godchildren.push({ id: other.id, year: yearOf(bapt.date) ?? yearOf(other.birthDate) });
-        if (!tree.persons[other.id]) tree.persons[other.id] = relativeView(other, false);
+    // The parts at others' events (spec 085 §5): the timeline's derived rows and "Godparent and
+    // witness for". A living person's events are gone with the privacy; a wedding with a living
+    // partner is left out here.
+    const participations = derivedParticipations(full, sharedIndexOf(full), id, {
+        hidden: pid => opts.privacy !== 'full' && prot.living.has(pid),
+    });
+    for (const part of participations) {
+        for (const pid of part.subjects) if (!tree.persons[pid] && full.persons[pid]) tree.persons[pid] = relativeView(full.persons[pid], false);
     }
-    godchildren.sort((a, b) => (a.year ?? Infinity) - (b.year ?? Infinity) || String(a.id).localeCompare(String(b.id)));
 
     // The Ancestors fan: from the whole protected tree, not the page's subset (§8.2).
-    const ancestors = ancestorFanData(full, id);
+    const ancestors = ancestorFanData(full, id, prot);
     const living = new Set<PersonId>([...Object.keys(tree.persons)].filter(p => prot.living.has(p as PersonId)) as PersonId[]);
     // A living grandparent in the fan is a living person of the page (the export's privacy question names them).
-    for (const pid of Object.keys(ancestors?.tree.persons ?? {}) as PersonId[]) if (prot.living.has(pid)) living.add(pid);
+    // The fan's descendants only when it draws them.
+    const fanBelow = ancestors && personPageFanShape({ ancestors } as PersonPageData, opts) === 'half' ? ancestors.below : null;
+    for (const pid of Object.keys(ancestors?.tree.persons ?? {}) as PersonId[]) {
+        if (prot.living.has(pid) && !(fanBelow?.has(pid) && !tree.persons[pid])) living.add(pid);
+    }
     // The places map (§1): points from the whole protected tree, the coordinates of those places alone.
     const places = collectPersonPlacePoints(full, id, {
         living: prot.living, protect: opts.privacy !== 'full', now: opts.now.getFullYear(),
@@ -586,21 +806,43 @@ export function preparePersonPageData(data: StromData, opts: PersonPageOptions, 
         const g = full.places?.[pt.placeKey];
         if (g) geo[pt.placeKey] = { lat: g.lat, lon: g.lon };
     }
+    // The person's houses (spec 030 §12): from the whole protected tree, once per protected tree.
+    const houseIndex = prot.houseIndex ?? (prot.houseIndex = treeHouseIndex(full));
+    const houseList = houseIndex.houses.length && !opts.noHouses ? personHouses(houseIndex, id) : [];
     const page: PersonPageData = {
         personId: id, lang: opts.lang, privacy: opts.privacy, groups, research: opts.research, tree, living,
-        history, historyPending: groups.research && historyPending,
+        history, historyPending: groups.research && historyPending, ...(historyNoPlace ? { historyNoPlace: true as const } : {}),
         waiting: groups.research ? [...(ctx.waiting ?? [])] : [],
+        waitingOpen: groups.research && !ctx.browse ? ctx.waitingOpen ?? 0 : 0,
+        health: groups.research && opts.mode === 'app' && !ctx.browse && ctx.health ? ctx.health : null,
         storyDraft: groups.research && prot.drafts.has(id) && !!person.story?.text?.trim(),
         ...(ctx.changedAt ? { changedAt: ctx.changedAt } : {}),
         readOnly: !!ctx.readOnly,
+        browse: !!ctx.browse,
+        canEdit: opts.mode === 'app' && !!ctx.canEdit,
+        // On the data as it is (the page's tree may hide a living child's birth under privacy).
+        marriageClash: opts.mode === 'app' && marriageOrderClash(data, id).clash,
         counts: { history: 0, childEvents: 0, excerpts: 0, materials: 0, pdf: 0, sources: 0, research: 0 },
-        godchildren, places, geo,
+        participations, places, geo,
         // A lineage's name is a surname: with initials or hidden names a living person's row is left out (§3.4).
         rod: rodRowShown(opts.privacy, prot.living.has(id)) ? personRodRowValue(prot.lineages, prot.rodLabels, id, opts.lang) : null,
         ancestors,
+        ...(shared.size ? { shared } : {}),
+        ...(houseIndex.byAddress.size && !opts.noHouses ? { houses: { list: houseList, index: houseIndex } } : {}),
     };
     page.counts = countGroups(page);
     return page;
+}
+
+/** The protected tree's houses with history as outputs show them and their events (spec 030 §13), once per tree. */
+export function protectedHouseOutputs(prot: ProtectedPersonPageTree, now: Date): HouseOutputs {
+    if (prot.houseOutputs) return prot.houseOutputs;
+    return (prot.houseOutputs = houseOutputs(prot.tree, protectedHouseIndex(prot).houses, now));
+}
+
+/** The protected tree's houses and the house of each address (spec 030 §12), once per tree. */
+export function protectedHouseIndex(prot: ProtectedPersonPageTree): TreeHouseIndex {
+    return prot.houseIndex ?? (prot.houseIndex = treeHouseIndex(prot.tree));
 }
 
 /** Of an ancestor only what the fan draws: names, dates, sex and the links to the known parents. */
@@ -610,7 +852,7 @@ function ancestorView(p: Person, known: (id: PersonId) => boolean): Person {
         id: p.id, firstName: p.firstName, lastName: p.lastName, gender: p.gender, isPlaceholder: p.isPlaceholder,
         partnerships: [], parentIds, childIds: [],
     };
-    for (const k of ['titleBefore', 'titleAfter', 'marriedSurname', 'primaryName', 'birthDate', 'deathDate', 'isDeceased'] as const) {
+    for (const k of ['titleBefore', 'titleAfter', 'marriedSurname', 'marriedFirstName', 'primaryName', 'birthDate', 'deathDate', 'isDeceased', 'marriageOrderManual'] as const) {
         if (p[k] !== undefined) (keep as unknown as Record<string, unknown>)[k] = p[k];
     }
     const rel = parentIds.filter(pid => p.parentRelTypes?.[pid] && p.parentRelTypes[pid] !== 'biological');
@@ -623,7 +865,7 @@ function ancestorView(p: Person, known: (id: PersonId) => boolean): Person {
  * ancestors up to the fan's rings; a stand-in ("?") parent counts as unknown.
  * Null when not one parent is known.
  */
-function ancestorFanData(full: StromData, id: PersonId): PersonPageAncestors | null {
+function ancestorFanData(full: StromData, id: PersonId, lines?: { lineages: LineageIndex; rodLabels: ReadonlyMap<RodId, string> }): PersonPageAncestors | null {
     const known = (pid: PersonId) => !!full.persons[pid] && !full.persons[pid].isPlaceholder;
     const persons: Record<string, Person> = {};
     let ring: PersonId[] = [id];
@@ -639,11 +881,60 @@ function ancestorFanData(full: StromData, id: PersonId): PersonPageAncestors | n
         }
         ring = next;
     }
-    const tree: StromData = { persons: persons as StromData['persons'], partnerships: {} };
-    const model = buildFanModel(tree, id, { generations: PERSON_PAGE_FAN_GENERATIONS, shape: 'half' });
+    const partnerships: Record<string, Partnership> = {};
+    descendantFanData(full, id, persons, partnerships);
+    const tree: StromData = { persons: persons as StromData['persons'], partnerships: partnerships as StromData['partnerships'] };
+    const model = buildFanModel(tree, id, { generations: PERSON_PAGE_FAN_GENERATIONS, shape: 'two', descGenerations: PERSON_PAGE_FAN_DESC_GENERATIONS });
     const shown = new Set<PersonId>();
     for (const s of model?.sectors ?? []) if (s.person) shown.add(s.person.id);
-    return shown.size ? { tree, count: shown.size } : null;
+    // The two-way fan only with a child (partners alone are no descendants).
+    let descGens = 0;
+    for (const s of model?.desc ?? []) if (s.person && s.kind === 'desc') descGens = Math.max(descGens, s.depth);
+    const below = new Set<PersonId>();
+    if (descGens) for (const s of model?.desc ?? []) if (s.person && s.person.id !== id) below.add(s.person.id);
+    if (!shown.size) return null;
+    return {
+        tree, count: shown.size, descCount: below.size, descGens, below,
+        ...(lines ? { lineages: lines.lineages, rodLabels: lines.rodLabels } : {}),
+    };
+}
+
+/**
+ * The two-way fan's people below the centre (1. 12. 2026): three generations
+ * of descendants with their partners and the unions between them (names,
+ * dates, sex, the unions' dates for their order), added to the fan's tree.
+ */
+function descendantFanData(full: StromData, id: PersonId, persons: Record<string, Person>, partnerships: Record<string, Partnership>): void {
+    const known = (pid: PersonId) => !!full.persons[pid] && !full.persons[pid].isPlaceholder;
+    const viewOf = (pid: PersonId): Person => (persons[pid] ??= ancestorView(full.persons[pid], () => false));
+    let ring: PersonId[] = [id];
+    for (let d = 0; d < PERSON_PAGE_FAN_DESC_GENERATIONS && ring.length; d++) {
+        const next: PersonId[] = [];
+        for (const pid of ring) {
+            const src = full.persons[pid];
+            const view = viewOf(pid);
+            for (const uid of src.partnerships ?? []) {
+                const u = full.partnerships[uid];
+                if (!u || partnerships[uid]) continue;
+                const partnerId = u.person1Id === pid ? u.person2Id : u.person1Id;
+                partnerships[uid] = {
+                    id: u.id, person1Id: u.person1Id, person2Id: u.person2Id, status: u.status,
+                    childIds: u.childIds.filter(c => !!full.persons[c]),
+                    ...(u.startDate ? { startDate: u.startDate } : {}), ...(u.endDate ? { endDate: u.endDate } : {}),
+                };
+                view.partnerships.push(uid);
+                if (full.persons[partnerId] && partnerId !== pid) viewOf(partnerId).partnerships.push(uid);
+            }
+            for (const cid of src.childIds ?? []) {
+                if (!full.persons[cid] || view.childIds.includes(cid)) continue;
+                view.childIds.push(cid);
+                if (persons[cid]) continue;
+                persons[cid] = ancestorView(full.persons[cid], known);
+                next.push(cid);
+            }
+        }
+        ring = next;
+    }
 }
 
 function countGroups(page: PersonPageData): PersonPageGroupCounts {
@@ -657,8 +948,10 @@ function countGroups(page: PersonPageData): PersonPageGroupCounts {
                 .reduce((n, s) => n + s.rows.filter(r => r.kind === 'kid').length, 0)
             : 0,
         excerpts: sources.reduce((n, s) => n + (s.excerpts?.length ?? 0), 0),
-        materials: (person?.attachments ?? []).filter(a => !isPdfAttachment(a) && !!safeImage(a.dataUrl) && !isOriginalOnlyAttachment(a)).length,
-        pdf: (person?.attachments ?? []).filter(a => !!safePdf(a)).length,
+        materials: personMedia(page.tree, page.personId).filter(a => !isPdfAttachment(a) && !!safeImage(a.dataUrl) && !isOriginalOnlyAttachment(a)).length
+            // The couples' photos (spec 107 §8).
+            + (page.groups.materials ? (person?.partnerships ?? []).filter(id => !!safeImage(page.tree.partnerships[id]?.photo)).length : 0),
+        pdf: personMedia(page.tree, page.personId).filter(a => !!safePdf(a)).length,
         sources: page.groups.sources ? sources.length : 0,
         research: researchItems(page, page.lang).count + researchIdCount(page),
     };
@@ -690,6 +983,8 @@ export interface PersonPageTimelineSegment {
     key: 'before' | 'married' | 'after';
     /** A titled segment (there is a marriage, or it is the time after death). */
     titled: boolean;
+    /** The first union never was a marriage (spec 166 X2): "before the relationship", not "before marriage". */
+    unmarried?: boolean;
     from: number;
     to: number;
     rows: PersonPageTimelineRow[];
@@ -716,6 +1011,11 @@ function rowYear(r: PersonPageTimelineRow): number {
  * year inclusive) and "after death" (> the death year). Without a marriage
  * the one segment before has no title; empty segments are left out.
  */
+/** A segment's title: "before marriage", or "before the relationship" when the first union never was a marriage (spec 166 X2). */
+function segTitle(P: Pick<S['personPage'], 'seg' | 'segRel'>, s: PersonPageTimelineSegment): string {
+    return s.unmarried && s.key !== 'after' ? P.segRel[s.key] : P.seg[s.key];
+}
+
 export function personPageTimeline(
     points: readonly LifelinePoint[], layer: readonly LifelineHistoryItem[], opts: PersonPageTimelineOptions,
 ): PersonPageTimelineSegment[] {
@@ -760,6 +1060,8 @@ export function personPageTimeline(
         .map(slot => ('point' in slot ? ownRows[slot.point] : { kind: 'hist', item: hist[slot.group] } as PersonPageTimelineRow));
 
     const marriageYear = points.filter(p => p.kind === 'marriage').map(p => p.year).sort((a, b) => a - b)[0];
+    const firstUnions = points.filter(p => p.kind === 'marriage' && p.year === marriageYear);
+    const unmarried = firstUnions.length > 0 && firstUnions.every(p => p.unmarried);
     const deathYear = !opts.living && death ? death.year : undefined;
     const segOf = (y: number): PersonPageTimelineSegment['key'] => {
         if (deathYear !== undefined && y > deathYear) return 'after';
@@ -771,7 +1073,8 @@ export function personPageTimeline(
         const key = segOf(rowYear(r));
         let seg = out[out.length - 1];
         if (!seg || seg.key !== key) {
-            seg = { key, titled: key !== 'before' || marriageYear !== undefined, from: rowYear(r), to: rowYear(r), rows: [] };
+            seg = { key, titled: key !== 'before' || marriageYear !== undefined, ...(unmarried && key !== 'after' ? { unmarried: true } : {}),
+                from: rowYear(r), to: rowYear(r), rows: [] };
             out.push(seg);
         }
         seg.rows.push(r);
@@ -810,6 +1113,8 @@ interface Ctx {
     book?: { people: boolean };
     /** The page's record excerpts, for the set's image registry (built on first use). */
     clips?: Set<string>;
+    /** How the timeline's rows say the relation to the person (spec 164 §12), set with the rows. */
+    kin?: KinRowCtx;
 }
 
 interface ImgEntry {
@@ -884,6 +1189,46 @@ function placeLink(c: Ctx, place: string | undefined): string {
         return `<a class="pp-link pp-place-link" href="#pp-sec-places" data-pp-to-place="${esc(key)}">${esc(p)}</a>`;
     }
     return esc(p);
+}
+
+/**
+ * A link to a house of the tree (spec 030 §12): a button the window opens the
+ * house page by (`data-pp-house`), an anchor to the house's page in a set
+ * that has it (a button `data-sp-open` in the set's window), else null.
+ */
+function houseLinkHtml(c: Ctx, id: HouseId, inner: string, title: string, section?: 'story'): string | null {
+    const attrs = ` title="${esc(title)}"`;
+    if (c.app && c.opts.links === 'app') {
+        const sec = section ? ` data-pp-house-sec="${section}"` : '';
+        return `<button type="button" class="pp-link pp-house-link" data-pp-house="${esc(id)}"${sec}${attrs}>${inner}</button>`;
+    }
+    const slug = setLinksOf(c.opts)?.houseSlug?.get(id);
+    if (!slug) return null;
+    if (c.app) return `<button type="button" class="pp-link pp-house-link" data-sp-open="page:${esc(slug)}"${attrs}>${inner}</button>`;
+    return `<a class="pp-link pp-house-link" href="#${esc(slug)}"${attrs}>${inner}</a>`;
+}
+
+/** An event's address: the link to its house when it is a house of the tree (spec 030 §12), else text. */
+function houseAddressHtml(c: Ctx, place: string | undefined, address: string): string {
+    const index = c.page.houses?.index;
+    const id = index ? houseOfAddress(index, place, address) : null;
+    const house = id ? index!.houses.find(h => h.id === id) : undefined;
+    if (!house) return esc(address);
+    return houseLinkHtml(c, house.id, esc(houseLabel(address)), c.S.houses.integration.houseTip(house.text)) ?? esc(address);
+}
+
+/** The Places section's row "Houses" (spec 030 §12): the person's houses with the years there; '' without one. */
+function housesRowHtml(c: Ctx): string {
+    const list = c.page.houses?.list ?? [];
+    if (!list.length) return '';
+    const I = c.S.houses.integration;
+    const items = list.map(h => {
+        const years = h.from === undefined ? '' : h.from === h.to ? String(h.from) : `${h.from}–${h.to}`;
+        const link = houseLinkHtml(c, h.id, esc(I.houseLink(houseLabel(h.text))), `${h.town} ${h.text}`);
+        const what = link ? `${esc(h.town)} ${link}` : esc(`${h.town} ${houseLabel(h.text)}`);
+        return `<li class="pp-house">${what}${years ? ` <span class="pp-house-y">${esc(years)}</span>` : ''}</li>`;
+    }).join('');
+    return `<div class="pp-houses"><span class="pp-houses-k">${esc(I.ppHouses)}</span><ul class="pp-houses-list">${items}</ul></div>`;
 }
 
 /** ` id="…"` for the first timeline row of a chart anchor ('' when given out already). */
@@ -999,6 +1344,10 @@ function researchItems(page: PersonPageData, lang: Language, c?: Ctx): ResearchI
         out.tips.push(`<strong>${esc(item.yearLabel ?? String(item.year))} · ${esc(kind)}:</strong> <span${item.tipLang && item.tipLang !== lang ? ` lang="${esc(item.tipLang)}"` : ''}>${esc(stripResearchIds(item.tip).text)}</span>`);
     }
     if (page.historyPending) out.pending.push(esc(P.historyPending));
+    // Into the overview's "Awaiting action", narrowed to the person (spec 150 K2.3): it stays in the app, no mark.
+    if (c && c.app && page.waitingOpen > 0) {
+        out.pending.push(`<button type="button" class="pp-act pp-waiting-open" data-pp-action="research:waiting">${esc(P.waitingOpen(page.waitingOpen))}</button>`);
+    }
     for (const w of page.waiting) out.pending.push(`${esc(P.waiting)} ${esc(stripResearchIds(w).text)}`);
     if (page.storyDraft) out.pending.push(esc(P.storyDraft));
     const edge = person.research?.edge;
@@ -1055,7 +1404,8 @@ function personFacts(page: PersonPageData, S: S): PersonFact[] {
         const other = u.person1Id === person.id ? u.person2Id : u.person1Id;
         if (protect && page.living.has(other)) continue;
         if (u.startDate || u.startPlace) add(S.personSources.citeUnion(yearOf(u.startDate)), u.startStatus, cited(u.sourceIds));
-        if (u.endDate || u.endPlace) add(withYear(S.fields.divorceRow, u.endDate), u.endStatus, cited(u.sourceIds));
+        // The divorce by its own record, else by the couple's as before.
+        if (u.endDate || u.endPlace) add(withYear(S.fields.divorceRow, u.endDate), u.endStatus, cited(u.divorceSourceIds?.length ? u.divorceSourceIds : u.sourceIds));
         for (const ev of u.events ?? []) {
             if (!ev.date && !ev.place) continue;
             add(withYear(coupleEventLabelIn(ev, S), ev.date), ev.status, cited(ev.sourceIds));
@@ -1111,15 +1461,37 @@ function headerHtml(c: Ctx, differs: { birth: boolean; death: boolean } | null):
 
     // The portrait (§3.1): a rounded square; a click shows it large (the window's viewer, the file's light box).
     let avatar: string;
-    if (photo) {
+    const wait = photo ? imageWaitOf(c, photo, `person:${person.id}:photo`) : null;
+    if (wait && (wait.state === 'loading' || (wait.state === 'failed' && isPendingImageUrl(photo!)))) {
+        // On its way: the initials in the photo's square under the veil; did not come: the same square, calm,
+        // without the zoom, Try again under it (spec 116 §5, the app's window only).
+        const ph = c.S.photos;
+        const loading = wait.state === 'loading';
+        avatar = `<span class="pp-portrait pp-portrait--wait"${imgStateAttr(loading ? 'loading' : 'none')} role="img" aria-label="${esc(loading ? ph.ariaLoading : ph.ariaFailed)}">`
+            + `<span class="pp-initials-text" aria-hidden="true">${esc(shownInitials(person))}</span></span>`;
+        if (!loading) {
+            avatar = `<div class="pp-portrait-col">${avatar}<div class="busy-msg pp-img-msg" role="status"><span>${esc(ph.failed)}</span>`
+                + `<button type="button" class="link" data-pp-img-retry="person:${esc(person.id)}:photo">${esc(c.S.busy.retry)}</button></div></div>`;
+        }
+    } else if (photo) {
         const corner = `<span class="pp-portrait-zoom" aria-hidden="true">⤢</span>`;
+        const refresh = wait?.state === 'refresh' ? imgStateAttr('refresh') : '';
         if (c.imgs) avatar = `<a class="pp-portrait" href="#obr-p" aria-label="${esc(P.zoom)}">${imgHtml(c, photo, '', 'pp-photo')}${corner}</a>`;
-        else if (c.app) avatar = `<button type="button" class="pp-portrait" data-pp-zoom aria-label="${esc(P.zoom)}"><img class="pp-photo" src="${esc(photo)}" alt="">${corner}</button>`;
-        else avatar = `<span class="pp-portrait"><img class="pp-photo" src="${esc(photo)}" alt=""></span>`;
+        else if (c.app) avatar = `<button type="button" class="pp-portrait"${refresh} data-pp-zoom aria-label="${esc(P.zoom)}"><img class="pp-photo" ${imageAddrAttr(photo)} alt="">${corner}</button>`;
+        else avatar = `<span class="pp-portrait"><img class="pp-photo" ${imageAddrAttr(photo)} alt=""></span>`;
     } else {
         // A poor person (a name and a year at most) gets the smaller initials.
         const small = facts.length <= 1 && !(person.nameVariants ?? []).length;
-        avatar = `<div class="pp-initials${small ? ' pp-initials--small' : ''}" aria-hidden="true">${esc(personInitials(person.firstName, person.lastName))}</div>`;
+        const initials = esc(shownInitials(person));
+        if (c.app && c.opts.mode === 'app' && c.opts.links === 'app' && c.opts.portraitPick && !c.page.readOnly) {
+            // Photos at the person to cut a portrait from (spec 107 §2): the initials and a link under them open the picker.
+            const label = esc(c.S.portrait.fromPhoto);
+            avatar = `<div class="pp-portrait-col pp-portrait-col--pick">`
+                + `<button type="button" class="pp-initials pp-initials--pick${small ? ' pp-initials--small' : ''}" data-pp-action="portrait-pick" aria-haspopup="dialog" aria-label="${label}" title="${label}">${initials}</button>`
+                + `<button type="button" class="link-button pp-portrait-link" data-pp-action="portrait-pick" aria-haspopup="dialog">${label}</button></div>`;
+        } else {
+            avatar = `<div class="pp-initials${small ? ' pp-initials--small' : ''}" aria-hidden="true">${initials}</div>`;
+        }
     }
     const aka = shield ? [] : (person.nameVariants ?? []).map(v => v.trim()).filter(Boolean);
     return `<header class="pp-hero${photo ? ' pp-hero--photo' : ''}" id="pp-sec-facts">${avatar}<div class="pp-hero-main">`
@@ -1532,7 +1904,15 @@ function familyTreeHtml(c: Ctx): string {
     const core = !(d.parents.length || d.unions.length || d.solo.length) ? ''
         : upright ? familyTreeRailHtml(c, d, true) : familyTreeDesktopBothHtml(c, d) + familyTreeRailHtml(c, d);
     const tree = any ? `<div class="pp-fam pp-wide">${core}${familyTreeMoreHtml(c, d)}</div>` : '';
-    return section('family', c.P.sec.family, `${tree}${blocks}`);
+    // The order of the marriages (spec 152 §2): the window's link with two marriages or more, the person editable;
+    // its quiet note when the order set by hand goes against the dates. Never in a file or print.
+    const inWindow = c.app && c.opts.links === 'app';
+    const link = inWindow && c.page.canEdit && d.unions.length >= 2
+        ? `<button type="button" class="pp-act" data-pp-action="marriage-order">${esc(c.P.marriageOrderLink)}</button>` : '';
+    const head = link ? `<div class="pp-sec-head"><h2>${esc(c.P.sec.family)}</h2>${link}</div>` : '';
+    const note = inWindow && c.page.marriageClash && d.unions.length >= 2
+        ? `<p class="mo-ppnote"><span class="mo-dot" aria-hidden="true"></span>${esc(c.S.marriageOrder.clashPage)}</p>` : '';
+    return section('family', c.P.sec.family, `${note}${tree}${blocks}`, head);
 }
 
 /**
@@ -1587,7 +1967,7 @@ function familyPageBlocksHtml(c: Ctx): string {
         out.push(block(F.fam.parents, '', lines));
     }
     // The person's own families, in their order.
-    const unions = partnershipsInOrder(tree, p.partnerships.map(id => tree.partnerships[id]).filter((u): u is Partnership => !!u));
+    const unions = partnershipsInOrder(tree, p.partnerships.map(id => tree.partnerships[id]).filter((u): u is Partnership => !!u), p.id);
     let own = 0;
     for (const u of unions) {
         const other = real(u.person1Id === p.id ? u.person2Id : u.person1Id);
@@ -1640,10 +2020,49 @@ function fanLinkFor(page: PersonPageData, opts: PersonPageOptions): ((pid: Perso
     };
 }
 
-/** The fan's model (null: no section). */
-export function personPageFanModel(page: PersonPageData): FanModel | null {
+/** The fan's model (null: no section): its shape as the page draws it (personPageFanShape). */
+export function personPageFanModel(page: PersonPageData, opts: Pick<PersonPageOptions, 'fan'> = {}): FanModel | null {
     const a = page.ancestors;
-    return a ? buildFanModel(a.tree, page.personId, { generations: PERSON_PAGE_FAN_GENERATIONS, shape: 'half' }) : null;
+    if (!a) return null;
+    const shape = personPageFanShape(page, opts);
+    let models = fanModels.get(page);
+    if (!models) fanModels.set(page, models = new Map());
+    let model = models.get(shape);
+    if (model === undefined) {
+        model = buildFanModel(a.tree, page.personId, {
+            generations: PERSON_PAGE_FAN_GENERATIONS, shape, ...(shape === 'two' ? { descGenerations: PERSON_PAGE_FAN_DESC_GENERATIONS } : {}),
+        });
+        models.set(shape, model);
+    }
+    return model;
+}
+
+/** A page's fan models by shape (the zoom draws the fan again at each scale). */
+const fanModels = new WeakMap<PersonPageData, Map<PersonPageFanShape, FanModel | null>>();
+const fanRods = new WeakMap<FanModel, FanRodAssignment>();
+
+/** The fan's colours on a page and whether "Family lines" is offered (two lines drawn or more). */
+export interface PersonPageFanLook {
+    mode: FanColorMode;
+    rods: FanRodAssignment;
+    rodOffered: boolean;
+}
+
+/**
+ * The fan's colours (1. 12. 2026): as chosen, by family lines by default; by
+ * sex when the drawn fan shows one line or none (a chosen "Family lines" too).
+ * The lines are the whole tree's (the page's protected tree), so a line keeps
+ * its place among the tree's lines.
+ */
+export function personPageFanLook(page: PersonPageData, opts: Pick<PersonPageOptions, 'fan'>, model: FanModel): PersonPageFanLook {
+    let rods = fanRods.get(model);
+    if (!rods) fanRods.set(model, rods = assignFanRodColors(model, page.ancestors?.lineages ?? buildLineages(model.data)));
+    const rodOffered = rods.rods.length >= 2;
+    const chosen = opts.fan?.color;
+    const mode: FanColorMode = chosen === 'line' || chosen === 'gender' ? chosen
+        : chosen === 'rod' ? (rodOffered ? 'rod' : 'gender')
+        : fanDefaultColorMode(model, rods);
+    return { mode, rods, rodOffered };
 }
 
 /** The SVG id of a page's fan (unique among the pages of a set). */
@@ -1651,18 +2070,24 @@ export function personPageFanUid(page: PersonPageData): string {
     return `ppfan-${asciiSlug(String(page.personId)) || 'x'}`;
 }
 
+/** The fan surface's height in a file (px of a desktop): the two-way fan is taller. */
+const FAN_BOX_H_TWO = 560;
+
 /**
- * The Ancestors fan's SVG (§8.2): colours by sex, never editable; the file
- * embeds its light colours, the window follows the app's theme. The window
- * draws it again for the zoom's scale and visible part (`view`).
+ * The Ancestors fan's SVG (§8.2): its colours as chosen (personPageFanLook),
+ * never editable; the file embeds its light colours, the window follows the
+ * app's theme. The window draws it again for the zoom's scale and visible
+ * part (`view`).
  */
 export function personPageFanSvg(page: PersonPageData, opts: PersonPageOptions, view: { ppu?: number; viewport?: FanBounds; phone?: boolean } = {}): string {
-    const model = personPageFanModel(page);
+    const model = personPageFanModel(page, opts);
     if (!model) return '';
     const b = model.bounds;
-    const ppu = view.ppu && view.ppu > 0 ? view.ppu : Math.min((opts.chartWidth ?? FAN_BOX_W) / b.w, FAN_BOX_H / b.h);
+    const boxH = model.shape === 'two' ? FAN_BOX_H_TWO : FAN_BOX_H;
+    const ppu = view.ppu && view.ppu > 0 ? view.ppu : Math.min((opts.chartWidth ?? FAN_BOX_W) / b.w, boxH / b.h);
     const protect = fanProtect(page);
     const linkFor = fanLinkFor(page, opts);
+    const look = personPageFanLook(page, opts, model);
     const S = getStringsForLang(page.lang);
     // The fan speaks the interface's language; a page in another one lends it its own for the drawing.
     const ui = getCurrentLanguage();
@@ -1670,7 +2095,8 @@ export function personPageFanSvg(page: PersonPageData, opts: PersonPageOptions, 
     try {
         // Inline SVG in HTML needs no namespace; the file then names no address but its links.
         return buildFanSvg(model, {
-            esc, editable: false, addParentLabel: '', colorMode: 'gender', embedStyles: opts.mode !== 'app',
+            esc, editable: false, addParentLabel: '', colorMode: look.mode, embedStyles: opts.mode !== 'app',
+            ...(look.mode === 'rod' ? { rodColors: look.rods } : {}),
             uid: personPageFanUid(page), ppu, sizes: fanScreenSizes(!!view.phone),
             relTypeLabel: t => S.parentRelType[t],
             ...(view.viewport ? { viewport: view.viewport } : {}),
@@ -1683,30 +2109,106 @@ export function personPageFanSvg(page: PersonPageData, opts: PersonPageOptions, 
 }
 
 /**
- * The Ancestors section (§8.1): under the family, "4 generations · 30 people",
- * the fan with ＋ − ⛶ and the Ctrl hint (none in print), on touch a line on
- * what a tap does. No known parent: no section (§8.6).
+ * The fan's legend under it (1. 12. 2026): by family lines a part per side
+ * after its heading, then the other lines; by lines the four grandparents'
+ * lines. By sex none (the colours say it). The window gives each swatch its
+ * light and dark colour (the theme picks), a file and print the light one.
+ */
+function fanLegendHtml(page: PersonPageData, model: FanModel, look: PersonPageFanLook, app: boolean): string {
+    if (look.mode === 'gender') return '';
+    const ui = getCurrentLanguage();
+    if (ui !== page.lang) setLanguage(page.lang);
+    let light: PosterLegendPart[], dark: PosterLegendPart[] | null;
+    try {
+        const index = page.ancestors?.lineages;
+        light = fanLegendParts(model, look.mode, 'light', index);
+        dark = app ? fanLegendParts(model, look.mode, 'dark', index) : null;
+    } finally {
+        if (ui !== page.lang) setLanguage(ui);
+    }
+    const parts = light.map((part, pi) => {
+        const items = part.items.map((it, ii) => {
+            const d = dark?.[pi]?.items[ii];
+            const sw = it.hatch ? '<i class="pp-anc-sw pp-anc-sw--rep" aria-hidden="true"></i>'
+                : `<i class="pp-anc-sw" aria-hidden="true" style="--sw:${esc(swatchCss(it.color, it.color2))}`
+                    + `${d && (d.color !== it.color || d.color2 !== it.color2) ? `;--swd:${esc(swatchCss(d.color, d.color2))}` : ''}"></i>`;
+            return `<li class="pp-anc-lg-i${it.strong ? ' pp-anc-lg-i--hl' : ''}">${sw}<span>${esc(it.text)}</span></li>`;
+        }).join('');
+        return `<div class="pp-anc-lg-part">${part.head ? `<div class="pp-anc-lg-h">${esc(part.head)}</div>` : ''}<ul class="pp-anc-lg-items">${items}</ul></div>`;
+    }).join('');
+    return parts ? `<div class="pp-anc-legend">${parts}</div>` : '';
+}
+
+/** A swatch's background: one colour, or two halves (the line mode's inner and outer ring). */
+function swatchCss(color?: string, color2?: string): string {
+    const a = color ?? 'transparent';
+    return color2 && color2 !== a ? `linear-gradient(90deg, ${a} 50%, ${color2} 50%)` : a;
+}
+
+/**
+ * The fan's switch in the window (1. 12. 2026): Ancestors · Two-way (the
+ * latter only for a person with descendants) and the colours Family lines ·
+ * Sex · Lines ("Family lines" only with two lines or more). Remembered for
+ * person pages on this device; a saved page and print draw the choice.
+ */
+function fanSwitchHtml(c: Ctx, look: PersonPageFanLook, shape: PersonPageFanShape): string {
+    const a = c.page.ancestors;
+    if (!a) return '';
+    const F = c.S.fan;
+    const P = c.P;
+    const seg = (label: string, attr: string, items: Array<[string, string, boolean]>) =>
+        `<div class="pp-fsw" role="group" aria-label="${esc(label)}">`
+        + items.map(([v, text, on]) => `<button type="button" class="pp-fsw-b" aria-pressed="${on}" ${attr}="${v}">${esc(text)}</button>`).join('')
+        + '</div>';
+    const shapes = a.descGens
+        ? seg(P.ancestors.shapeLabel, 'data-pp-fan-shape', [['half', P.sec.ancestors, shape === 'half'], ['two', F.shapeTwo, shape === 'two']])
+        : '';
+    const colors: Array<[string, string, boolean]> = [];
+    if (look.rodOffered) colors.push(['rod', F.colorRod, look.mode === 'rod']);
+    colors.push(['gender', F.colorGender, look.mode === 'gender'], ['line', F.colorLine, look.mode === 'line']);
+    return `<div class="pp-anc-switch">${shapes}${seg(F.colors, 'data-pp-fan-color', colors)}</div>`;
+}
+
+/**
+ * The Ancestors section (§8.1): under the family, "4 generations · 30 people"
+ * (the two-way fan: of ancestors and of descendants), the switch of shape and
+ * colours (the window), the fan with ＋ − ⛶ and the Ctrl hint (none in print),
+ * its legend, on touch a line on what a tap does. No known parent: no section
+ * (§8.6).
  */
 function ancestorsHtml(c: Ctx): string {
     const a = c.page.ancestors;
     if (!a) return '';
     const svg = personPageFanSvg(c.page, c.opts);
-    if (!svg) return '';
+    const model = personPageFanModel(c.page, c.opts);
+    if (!svg || !model) return '';
     const { P } = c;
     const F = c.S.fan;
     const print = c.opts.mode === 'print';
+    const two = model.shape === 'two';
+    const look = personPageFanLook(c.page, c.opts, model);
     const btn = (act: string, glyph: string, label: string) =>
         `<button type="button" class="pp-anc-zbtn pp-anc-z${act}" data-fan-zoom-act="${act}" title="${esc(label)}" aria-label="${esc(label)}">${glyph}</button>`;
-    // The buttons' corner stays free of the whole fan: nothing of the half circle is under y = 0 but the focus disc.
-    const controls = print ? '' : `<div class="pp-anc-zoom" data-fan-zoom-reserve="0">${btn('in', '＋', F.zoomIn)}${btn('out', '−', F.zoomOut)}${btn('fit', '⛶', F.zoomFit)}</div>`
+    // The buttons' corner stays free of the whole fan: nothing of the half circle is under y = 0 but the focus disc;
+    // the two-way fan's descendants reach its bottom, so the buttons keep below all of it.
+    const floor = two ? Number((model.bounds.y + model.bounds.h).toFixed(3)) : 0;
+    const controls = print ? '' : `<div class="pp-anc-zoom" data-fan-zoom-reserve="${floor}">${btn('in', '＋', F.zoomIn)}${btn('out', '−', F.zoomOut)}${btn('fit', '⛶', F.zoomFit)}</div>`
         + `<div class="pp-anc-hint" data-fan-zoom-hint hidden aria-live="polite" data-mac="${esc(F.ctrlHint('⌘'))}">${esc(F.ctrlHint('Ctrl'))}</div>`;
     // A tap leads somewhere in the window, and in a file only through the anchors of a set.
     const taps = c.app || svg.includes('<a href=');
-    const head = `<span class="pp-sum-main"><span class="pp-h2-text">${esc(P.sec.ancestors)}</span> `
-        + `<span class="pp-anc-meta">${esc(P.ancestors.meta(PERSON_PAGE_FAN_GENERATIONS, a.count))}</span></span>`
+    const meta = two ? P.ancestors.metaTwo(PERSON_PAGE_FAN_GENERATIONS, a.descGens, a.count + a.descCount)
+        : P.ancestors.meta(PERSON_PAGE_FAN_GENERATIONS, a.count);
+    // The heading says what the fan shows: the ancestors, or with the two-way fan the descendants too (157 P1).
+    const head = `<span class="pp-sum-main"><span class="pp-h2-text">${esc(two ? P.ancestors.titleTwo : P.sec.ancestors)}</span> `
+        + `<span class="pp-anc-meta">${esc(meta)}</span></span>`
         + foldState('▸', '▾');
-    const body = `<div class="pp-anc-fan${taps ? ' pp-anc-fan--links' : ''}"${print ? '' : ' data-fan-zoom'} role="group" aria-label="${esc(P.ancestors.fanLabel)}">${svg}${controls}</div>`
-        + (taps && !print ? `<p class="pp-anc-tap">${esc(P.ancestors.tapHint)}</p>` : '');
+    // A deep fan's zoom reaches the scale where its outer ring holds a name (fanZoomMax; the phone's minimum, 1129).
+    const namePpu = print ? 0 : fanNameZoomPpu(model.sectors, fanScreenSizes(true).min);
+    const zoomAttr = print ? '' : ` data-fan-zoom${namePpu > 0 ? ` data-fan-zoom-ppu="${namePpu.toFixed(3)}"` : ''}`;
+    const body = (c.app && !print ? fanSwitchHtml(c, look, model.shape === 'two' ? 'two' : 'half') : '')
+        + `<div class="pp-anc-fan${two ? ' pp-anc-fan--two' : ''}${taps ? ' pp-anc-fan--links' : ''}"${zoomAttr} role="group" aria-label="${esc(two ? P.ancestors.fanLabelTwo : P.ancestors.fanLabel)}">${svg}${controls}</div>`
+        + fanLegendHtml(c.page, model, look, c.app)
+        + (taps && !print ? `<p class="pp-anc-tap">${esc(two ? P.ancestors.tapHintTwo : P.ancestors.tapHint)}</p>` : '');
     return `<section class="pp-sec pp-sec--ancestors" id="pp-sec-ancestors">`
         + fold(c, { key: 'ancestors', id: c.app ? 'pp-ancestors' : 'pp-ancestors-fold', cls: 'pp-ancestors', head, heading: true, body, defaultOpen: true })
         + `</section>`;
@@ -1719,27 +2221,40 @@ function section(key: PersonPageSection['key'], title: string, body: string, hea
 
 // ── Story, notes ──
 
-/** A story not approved yet is shown too, marked as a draft (as the story reader does). */
-function draftTag(c: Ctx, st: Story): string {
-    return st.status === 'draft' ? ` <span class="pp-draft-tag">${esc(c.S.story.statusDraft)}</span>` : '';
+/**
+ * A story not approved yet is shown too, marked as a draft in the app's own window (as the story reader does).
+ * An output (the file, print, the family pages) prints a draft as the story (spec 145 T8, Milan 28. 11.: the draft is
+ * the researcher's word that it is not to be rewritten, not a mark for readers).
+ */
+function storyDraftTagged(c: Ctx): boolean {
+    return c.app && c.opts.links === 'app';
 }
 
-/** What the story rests on (facts, the author's note), folded under the prose. */
+function draftTag(c: Ctx, st: Story): string {
+    return st.status === 'draft' && storyDraftTagged(c) ? ` <span class="pp-draft-tag">${esc(c.S.story.statusDraft)}</span>` : '';
+}
+
+/**
+ * What the story's text is based on, one section folded under the prose (spec
+ * 1104): the sources it rests on (its pointers and the codes its facts cite,
+ * each once; only with the page's Sources group, as every other source of the
+ * page), its facts readable, the author's caveat. The window folds it with a
+ * button, the file with <details>; print leaves it out (the sources are in the
+ * page's Sources section, the facts in the life).
+ */
 function storyBasisHtml(c: Ctx, st: Story, key: string, id: string): string {
-    const { P, page } = c;
-    const facts = (st.facts ?? []).map(f => stripResearchIds(f)).filter(f => f.text.trim());
-    const note = st.note?.trim() ? stripResearchIds(st.note).text : '';
-    if (!facts.length && !note) return '';
-    const showIds = page.groups.research;
-    const items = facts.map(f => {
-        f.ids.forEach(rid => c.ids.add(rid));
-        return `<li>${esc(f.text.trim())}${showIds ? f.ids.map(rid => `<span class="pp-id">${esc(rid)}</span>`).join('') : ''}</li>`;
-    }).join('');
+    if (c.opts.mode === 'print') return '';
+    const { page, S } = c;
+    // The researchers' section still lists the research ids the facts carry.
+    for (const f of st.facts ?? []) stripResearchIds(f).ids.forEach(rid => c.ids.add(rid));
+    const b = storyBasisShown(page.groups.sources ? c.tree.sources : undefined, st,
+        f => stripResearchIds(storyFactText(f, S, page.lang)).text, t => stripResearchIds(t).text);
+    if (storyBasisEmpty(b)) return '';
+    const L = storyBasisWords(S);
     return fold(c, {
         key, id, cls: 'pp-basis',
-        head: `<span class="pp-disc--inline">${esc(P.storyBasis)} ${foldState('▸', '▾')}</span>`,
-        body: `<div class="pp-basis-body">${items ? `<ul>${items}</ul>` : ''}`
-            + (note ? `<p class="pp-basis-note">${esc(P.authorNote)}: ${esc(note)}</p>` : '') + `</div>`,
+        head: `<span class="pp-disc--inline">${esc(storyBasisHead(b, L))} ${foldState('▸', '▾')}</span>`,
+        body: `<div class="pp-basis-body">${storyBasisBodyHtml(b, L, { cls: 'pp-basis' })}</div>`,
     });
 }
 
@@ -1770,11 +2285,11 @@ export function coupleChapterLinkLabel(u: Partnership, lang: Language): string {
     return getStringsForLang(lang).personPage.story.link;
 }
 
-/** The tooltip and accessible name of that link: "Story of the marriage: {title}" ({name} and {name} without one), a draft marked. */
-export function coupleChapterLinkTip(ch: CoupleChapterData, lang: Language): string {
+/** The tooltip and accessible name of that link: "Story of the marriage: {title}" ({name} and {name} without one), a draft marked in the app. */
+export function coupleChapterLinkTip(ch: CoupleChapterData, lang: Language, draftTag = true): string {
     const S = getStringsForLang(lang);
     const what = ch.title || (ch.partnerShort ? S.story.couple(ch.selfShort, ch.partnerShort) : ch.selfShort);
-    return S.personPage.story.treeTip(what, ch.draft);
+    return S.personPage.story.treeTip(what, ch.draft && draftTag);
 }
 
 /** What a couple's chapter shows, from the person's side (coupleChapterHtml renders it). */
@@ -1812,6 +2327,8 @@ export interface CoupleChapterContext {
     partnerHtml: string;
     /** Under the prose (inside the fold when folded), e.g. the story's basis. */
     basisHtml?: string;
+    /** The app's own window: a draft is tagged (an output prints it as the story, spec 145 T8). */
+    draftTag?: boolean;
     /** Two or more chapters on the page (own story + marriages): the tinted surface and the double monogram. */
     tint: boolean;
 }
@@ -1823,15 +2340,16 @@ export function coupleChapterData(tree: StromData, person: Person, u: Partnershi
     const pid = u.person1Id === person.id ? u.person2Id : u.person1Id;
     const partner = pid ? tree.persons[pid] : undefined;
     const real = partner && !partner.isPlaceholder ? partner : undefined;
-    const stripped = stripResearchIds(st.text);
+    // A bare source code reads as the source's title; the researchers' section still gets the code.
+    const stripped = { text: stripResearchIds(nameSourceCodes(st.text, tree.sources)).text, ids: stripResearchIds(st.text).ids };
     const title = st.title?.trim() ? stripResearchIds(st.title).text.trim() : '';
     const short = (p: Person) => p.firstName?.trim() || shownNameOrEmpty(p);
     return {
         unionId: u.id,
         selfName: shownNameOrEmpty(person), partnerName: real ? shownNameOrEmpty(real) : '',
         selfShort: short(person), partnerShort: real ? short(real) : '',
-        selfInitials: personInitials(person.firstName, person.lastName),
-        partnerInitials: real ? personInitials(real.firstName, real.lastName) : '',
+        selfInitials: shownInitials(person),
+        partnerInitials: real ? shownInitials(real) : '',
         ...(real ? { partnerId: real.id } : {}),
         years: coupleStoryYears(tree, u, getStringsForLang(lang).personPage.story.until),
         title,
@@ -1849,7 +2367,7 @@ export function coupleChapterHtml(ch: CoupleChapterData, cx: CoupleChapterContex
     const pair = ch.partnerName ? S.story.couple(ch.selfName, ch.partnerName) : ch.selfName;
     const mono = !cx.tint ? '' : `<span class="pp-ch-mono" aria-hidden="true"><span>${esc(ch.selfInitials || '?')}</span>`
         + (ch.partnerName ? `<span>${esc(ch.partnerInitials || '?')}</span>` : '') + `</span>`;
-    const tag = ch.draft ? ` <span class="pp-draft-tag">${esc(S.story.statusDraft)}</span>` : '';
+    const tag = ch.draft && cx.draftTag ? ` <span class="pp-draft-tag">${esc(S.story.statusDraft)}</span>` : '';
     const head = `<div class="pp-ch-head">${mono}<div class="pp-ch-headtext">`
         + `<p class="pp-kicker pp-ch-kicker">${esc(P.story.couple(ch.years))}</p>`
         + (ch.title ? `<p class="pp-ch-pair">${esc(pair)}</p>` : '')
@@ -1905,7 +2423,28 @@ function coupleChapterLinkHtml(c: Ctx, u: Partnership): string {
     const ch = label ? coupleChapterData(c.tree, c.person, shown, c.page.lang) : null;
     if (!ch) return '';
     const inner = `<span class="pp-ft-story-l">${esc(label)}</span><span class="pp-ft-story-s" aria-hidden="true">↓</span>`;
-    return storyJumpHtml(c, u.id, label, 'pp-ft-story', coupleChapterLinkTip(ch, c.page.lang), inner);
+    return storyJumpHtml(c, u.id, label, 'pp-ft-story', coupleChapterLinkTip(ch, c.page.lang, storyDraftTagged(c)), inner);
+}
+
+/**
+ * Under the person's story (spec 145 T4): "House No. N ›" for each house the person lived in that has an approved
+ * story, leading to the house's story (its text is not repeated here); '' without one, or in a file without the
+ * house's page.
+ */
+function storyHousesHtml(c: Ctx): string {
+    const has = c.opts.houseStory;
+    if (!has) return '';
+    const I = c.S.houses.integration;
+    const seen = new Set<HouseId>();
+    const links: string[] = [];
+    for (const h of c.page.houses?.list ?? []) {
+        if (seen.has(h.id)) continue;
+        seen.add(h.id);
+        if (!has(h.id)) continue;
+        const link = houseLinkHtml(c, h.id, esc(I.houseLink(houseLabel(h.text))), I.houseTip(h.text), 'story');
+        if (link) links.push(link);
+    }
+    return links.length ? `<p class="pp-story-houses">${links.join(' ')}</p>` : '';
 }
 
 function storyHtml(c: Ctx): string {
@@ -1918,8 +2457,9 @@ function storyHtml(c: Ctx): string {
     let head = `<h2 class="pp-kicker pp-story-kicker">${esc(P.sec.story)}</h2>`;
     let body = '';
     if (own) {
-        const stripped = stripResearchIds(own.text);
-        stripped.ids.forEach(id => c.ids.add(id));
+        stripResearchIds(own.text).ids.forEach(id => c.ids.add(id));
+        // A bare source code reads as the source's title.
+        const stripped = stripResearchIds(nameSourceCodes(own.text, c.tree.sources));
         const title = own.title?.trim() ? stripResearchIds(own.title).text : '';
         const tag = draftTag(c, own);
         head = title
@@ -1938,7 +2478,7 @@ function storyHtml(c: Ctx): string {
         ch.ids.forEach(id => c.ids.add(id));
         const uid = u.id.replace(/[^\w-]/g, '_');
         body += coupleChapterHtml(ch, {
-            lang: c.page.lang, mode: c.opts.mode,
+            lang: c.page.lang, mode: c.opts.mode, draftTag: storyDraftTagged(c),
             // After the person's own story a chapter folds to its first paragraph; alone it is whole.
             foldable: !!own, open: isOpen(c, coupleChapterFoldKey(u.id)),
             // Every chapter on the page counts (round 2): the tone from two.
@@ -1947,15 +2487,26 @@ function storyHtml(c: Ctx): string {
             basisHtml: storyBasisHtml(c, u.story!, `basis-${uid}`, `pp-basis-${uid}`),
         });
     }
+    body += storyHousesHtml(c);
     return section('story', P.sec.story, body, head);
 }
 
 function notesHtml(c: Ctx): string {
     const notes = c.person.notes?.trim();
-    if (!notes) return '';
-    const stripped = stripResearchIds(notes);
-    stripped.ids.forEach(id => c.ids.add(id));
-    return section('notes', c.P.sec.notes, `<p class="pp-notes-text">${esc(stripped.text)}</p>`);
+    // The person's contact (spec 134 K0.10): in the app's window only, never in a page a file carries.
+    const emails = c.app ? cleanEmails(c.person.emails) ?? [] : [];
+    if (!notes && emails.length === 0) return '';
+    let body = '';
+    if (notes) {
+        const stripped = stripResearchIds(notes);
+        stripped.ids.forEach(id => c.ids.add(id));
+        body += `<p class="pp-notes-text">${esc(stripped.text)}</p>`;
+    }
+    if (emails.length > 0) {
+        const links = emails.map(e => `<a href="${esc(`mailto:${encodeURIComponent(e).replace(/%40/g, '@')}`)}">${esc(e)}</a>`);
+        body += `<p class="pp-contact">${esc(c.S.labels.emails)}: ${links.join(', ')}</p>`;
+    }
+    return section('notes', c.P.sec.notes, body);
 }
 
 // ── Timeline ──
@@ -1981,13 +2532,46 @@ function yearCell(label: string): string {
     return `<span class="pp-y">${worded ? `<span class="pp-yr"><small>${esc(worded[1])}</small><b>${esc(worded[2])}</b></span>` : esc(label)}</span>`;
 }
 
-/** A timeline row's year: an event's date keeps its precision ("před 1965", "1950–1960"), as in the header. */
+/**
+ * A timeline row's year: the row's date keeps its precision ("před 1965", "um 1798", "1950–1960"), as in the
+ * header; a birth, a wedding or a child's birth as an event (spec 166 C19).
+ */
 function rowYearText(c: Ctx, pt: LifelinePoint): string {
-    if (pt.kind === 'event') {
-        const precise = personPageYear(pointDate(c, pt), c.page.lang);
+    const date = pointDate(c, pt);
+    if (yearOf(date) === pt.year) {
+        const precise = personPageYear(date, c.page.lang);
         if (precise && precise !== String(pt.year)) return precise;
     }
     return pt.yearLabel ?? String(pt.year);
+}
+
+/** Rows of a moment: a range of their date is how uncertain it is, not how long it lasted. */
+const MOMENT_KINDS = new Set<LifelinePoint['kind']>(['birth', 'death', 'marriage', 'divorce', 'child']);
+
+/**
+ * A row's year short as a bound of its segment, its uncertainty kept ("~1798", "<1850"; spec 166 C19). A range
+ * stays whole at a moment ("1802–1804": born then); an event's range or period (a teacher 1902–1944) gives the
+ * year it began, as a bound of a span is no span.
+ */
+function rowShortYear(c: Ctx, r: PersonPageTimelineRow): string {
+    if (r.kind === 'hist') return String(r.item.year);
+    const date = pointDate(c, r.point);
+    const d = parseFlexDate(date);
+    if (!d || d.year !== r.point.year) return String(r.point.year);
+    if (d.end && (d.period || !MOMENT_KINDS.has(r.point.kind))) return d.period ? `${d.qualifier}${d.year}` : String(d.year);
+    return shownYear(date);
+}
+
+/**
+ * A titled segment's years ("vor der Heirat ~1798", "1823–<1850"): its first and last year as the person's rows
+ * of that year show it (an exact one first); a history row gives the bare year.
+ */
+function segYearsText(c: Ctx, s: PersonPageTimelineSegment): string {
+    const label = (y: number): string => {
+        const labels = s.rows.filter(r => r.kind !== 'hist' && rowYear(r) === y).map(r => rowShortYear(c, r));
+        return labels.find(l => l === String(y)) ?? labels[0] ?? String(y);
+    };
+    return yearSpanText({ from: s.from, to: s.to, fromLabel: label(s.from), toLabel: label(s.to) });
 }
 
 function eventOf(c: Ctx, pt: LifelinePoint): LifeEvent | undefined {
@@ -2003,6 +2587,7 @@ function pointDate(c: Ctx, pt: LifelinePoint): string | undefined {
         case 'divorce': return u?.endDate;
         case 'child': return pt.relatedId ? c.tree.persons[pt.relatedId as PersonId]?.birthDate : undefined;
         case 'event': return eventOf(c, pt)?.date;
+        case 'participation': return pt.participation?.date;
         case 'coupleEvent': return u?.events?.find(e => e.id === pt.eventId)?.date;
         case 'childEvent': {
             const kid = pt.relatedId ? c.tree.persons[pt.relatedId as PersonId] : undefined;
@@ -2046,6 +2631,8 @@ function detailsLine(c: Ctx, pt: LifelinePoint, merged?: LifelinePoint): string 
     const parts: string[] = [];
     const date = exactDate(c, pointDate(c, pt));
     if (date) parts.push(esc(date));
+    // A part at another's event: its date alone, no marks, sources or ages (spec 085 §5).
+    if (pt.kind === 'participation') return date ? `<span class="pp-dt">${esc(date)}</span>` : '';
     if (merged) {
         const md = pointDate(c, merged);
         const label = merged.eventType === 'baptism' ? P.detail.baptism : P.detail.burial;
@@ -2079,7 +2666,7 @@ function detailsLine(c: Ctx, pt: LifelinePoint, merged?: LifelinePoint): string 
     const note = pt.kind === 'event' && ev?.note?.trim() && !pt.detail ? ev.note.trim()
         : pt.kind === 'marriage' ? u?.note?.trim() : '';
     if (note) parts.push(esc(stripResearchIds(note).text));
-    if (pt.details?.address) parts.push(esc(pt.details.address));
+    if (pt.details?.address) parts.push(houseAddressHtml(c, pt.place, pt.details.address));
     if (!parts.length) return '';
     const line = parts.join(' · ');
     const plainLen = line.replace(/<[^>]*>/g, '').length;
@@ -2087,31 +2674,43 @@ function detailsLine(c: Ctx, pt: LifelinePoint, merged?: LifelinePoint): string 
     return `<details class="pp-dtx"><summary><span class="pp-dt">${line}</span><span class="pp-more">${esc(P.more)} ▸</span></summary></details>`;
 }
 
+/** How the rows of `points` say the relation to the person (spec 164 §12): the page's language and links, the twin names. */
+function kinCtxOf(c: Ctx, points: readonly LifelinePoint[]): KinRowCtx {
+    return {
+        data: c.tree, xId: c.person.id, lang: c.page.lang, S: c.S, esc,
+        twins: twinNames(points, c.tree),
+        nameHtml: (id, name) => personLink(c, esc(nameOf(c, id as PersonId) || name), id as PersonId),
+        shielded: id => shielded(c, id as PersonId),
+    };
+}
+
 function rowText(c: Ctx, pt: LifelinePoint, merged?: LifelinePoint): string {
     const { S, P } = c;
     const pm = S.personModal;
     const place = pt.place ? ` <span class="pp-place">· ${placeLink(c, pt.place)}</span>` : '';
-    const who = pt.relatedName ? personLink(c, esc(nameOf(c, pt.relatedId as PersonId) || pt.relatedName), pt.relatedId as PersonId) : '';
-    const fill = (fn: (s: string) => string, html: string) => fn('\u0000').split('\u0000').map(esc).join(html);
+    const kin = c.kin ?? kinCtxOf(c, [pt]);
+    const text = kinPointHtml(kin, pt, !!merged);
+    if (text !== null) return `${text}${pt.kind === 'child' ? '' : place}`;
     switch (pt.kind) {
         case 'birth': return `${esc(merged ? P.ev.birthBaptism : pm.lifelineBorn)}${place}`;
         case 'death': return `${esc(merged ? P.ev.deathBurial : pm.lifelineDied)}${place}`;
-        case 'marriage': return `${who ? fill(pm.lifelineMarried, who) : esc(pm.lifelineMarriedUnknown)}${place}`;
-        case 'divorce':
-            if (pt.unmarried) return `${who ? fill(pm.lifelineRelationEnded, who) : esc(pm.lifelineRelationEndedUnknown)}${place}`;
-            return `${who ? fill(pm.lifelineDivorced, who) : esc(pm.lifelineDivorcedUnknown)}${place}`;
-        case 'child': return who ? fill(pm.lifelineChild, who) : esc(pm.lifelineChildUnknown);
-        case 'childEvent': {
-            const types = pm.lifelineChildEventTypes;
-            const what = merged ? P.evc.deathBurial
-                : pt.childEvent === 'divorce' && pt.unmarried ? types.relationEnded : types[pt.childEvent ?? 'death'];
-            const name = `<strong>${who || '?'}</strong>`;
-            const text = pm.lifelineChildEvent('\u0000', '\u0001');
-            return esc(text).replace('\u0000', name).replace('\u0001', esc(what)) + place;
+        case 'participation': {
+            const part = pt.participation;
+            if (!part) return '';
+            const role = esc(derivedRoleLabel(part, c.person.gender, S));
+            // In the app the role opens the event at whose it is (a baptism at the child, a wedding at the couple).
+            const open = c.app && c.opts.links === 'app' && !c.page.readOnly;
+            const head = open
+                ? `<button type="button" class="pp-part-open" data-pp-action="derived-event" data-pp-event="${esc(part.eventId)}"`
+                    + (part.ownerPersonId ? ` data-pp-owner="${esc(part.ownerPersonId)}"` : ` data-pp-union="${esc(part.partnershipId ?? '')}"`)
+                    + ` title="${esc(S.events.derivedOpen(derivedEventWord(part, S), part.subjects.map(pid => nameOf(c, pid)).filter(Boolean).join(', ')))}">${role}</button>`
+                : `<span class="pp-part-role">${role}</span>`;
+            // A relative the event is of: the relation before the name (spec 164 §12).
+            return `${head} ${kinNamesHtml(kin, part.subjects)}${place}`;
         }
         case 'coupleEvent': {
             const label = esc(coupleEventLabelIn({ type: pt.coupleType ?? 'custom', customLabel: pt.customLabel }, S));
-            return `${who ? pm.lifelinePartnerEvent('\u0000', '\u0001').split('\u0000').map(s => s.split('\u0001').map(esc).join(who)).join(label) : label}${place}`;
+            return `${kinCoupleEventHtml(kin, pt, label)}${place}`;
         }
         default: {
             const label = lifeEventLabel({ type: pt.eventType ?? 'custom', customLabel: pt.customLabel }, S);
@@ -2121,26 +2720,41 @@ function rowText(c: Ctx, pt: LifelinePoint, merged?: LifelinePoint): string {
     }
 }
 
+/** The persons a part at another's event is of ("Anežka Hurdálková", "Václav Hurdálek a Ludmila Kalinová"), each a link to their page. */
+function participationNames(c: Ctx, part: DerivedParticipation): string {
+    const names = part.subjects.filter(pid => c.tree.persons[pid])
+        .map(pid => personLink(c, esc(nameOf(c, pid) || '?'), pid));
+    return names.length ? joinAnd(c.page.lang, names) : '';
+}
+
 /** A row's mark in the circle on the line: the person card's own glyph (one definition), 13 px. */
 function markOf(pt: LifelinePoint): string {
     return lifelineGlyphOrDot(pt, 13);
 }
 
-/** The first excerpt of the first source cited at a birth / marriage / death row. */
+/**
+ * The first excerpt of the first source cited at a birth / marriage / death
+ * row: each list in the order shown (spec 095 K1.1 — the main citation, the
+ * event's own record), the fact's own before the merged event's.
+ */
 function mainExcerpt(c: Ctx, pt: LifelinePoint, merged?: LifelinePoint): { source: Source; excerpt: SourceExcerpt; event: PersonPageCaptionEvent } | null {
     if (!c.page.groups.excerpts) return null;
     const ids: string[] = [];
     let event: PersonPageCaptionEvent;
+    const personId = c.person.id;
+    const mergedIds = (): string[] => {
+        const ev = merged ? eventOf(c, merged) : undefined;
+        return ev ? shownCitationsOn(c.tree, c.person, { personId, eventId: ev.id }, ev.sourceIds) : [];
+    };
     if (pt.kind === 'birth') {
-        ids.push(...(c.person.birthSourceIds ?? []));
-        if (merged) ids.push(...(eventOf(c, merged)?.sourceIds ?? []));
+        ids.push(...shownCitationsOn(c.tree, c.person, { personId, fact: 'birth' }, c.person.birthSourceIds), ...mergedIds());
         event = merged ? 'birthBaptism' : 'birth';
     } else if (pt.kind === 'death') {
-        ids.push(...(c.person.deathSourceIds ?? []));
-        if (merged) ids.push(...(eventOf(c, merged)?.sourceIds ?? []));
+        ids.push(...shownCitationsOn(c.tree, c.person, { personId, fact: 'death' }, c.person.deathSourceIds), ...mergedIds());
         event = merged ? 'deathBurial' : 'death';
     } else if (pt.kind === 'marriage' && pt.partnershipId) {
-        ids.push(...(c.tree.partnerships[pt.partnershipId]?.sourceIds ?? []));
+        const u = c.tree.partnerships[pt.partnershipId];
+        if (u) ids.push(...shownCitationsOn(c.tree, u, { partnershipId: u.id }, u.sourceIds));
         event = 'marriage';
     } else return null;
     for (const sid of ids) {
@@ -2169,8 +2783,10 @@ function figureHtml(c: Ctx, src: string, caption: string, id?: string, link = ''
             : img;
         return `<figure class="pp-fig"${idAttr}>${pic}<figcaption>${esc(caption)}</figcaption>${scan}</figure>`;
     }
+    const tile = waitTileHtml(c, src, 'pp-fig-img', 'div');
+    if (tile) return `<figure class="pp-fig"${idAttr}>${tile}<figcaption>${esc(caption)}</figcaption>${scan}</figure>`;
     const zoom = c.app ? `<button type="button" class="pp-zoom" data-pp-zoom aria-label="${esc(c.P.zoom)}">⤢</button>` : '';
-    return `<figure class="pp-fig"${idAttr}><img src="${esc(src)}" alt="${esc(caption)}" loading="lazy">${zoom}`
+    return `<figure class="pp-fig"${idAttr}><img ${imageAddrAttr(src)} alt="${esc(caption)}" loading="lazy">${zoom}`
         + `<figcaption>${esc(caption)}</figcaption>${scan}</figure>`;
 }
 
@@ -2190,6 +2806,7 @@ function histRowHtml(c: Ctx, item: LifelineHistoryItem): string {
     // "age 24–39" is one piece: the footer wraps it whole to the next line (round 3 §2.8).
     if (item.age) meta.push(`<span class="pp-nw">${esc(item.age)}</span>`);
     if (item.regionLabel) meta.push(esc(item.regionLabel));
+    if (item.byParents) meta.push(esc(S.history.byParents));
     if (ev.source) {
         const link = extLink(ev.source.url, historySourceLabel(ev.source));
         if (link) meta.push(`${esc(S.history.source)} ${link}`);
@@ -2211,18 +2828,52 @@ function histRowHtml(c: Ctx, item: LifelineHistoryItem): string {
         + `<div class="pp-hist-meta">${meta.join('<span aria-hidden="true">·</span>')}</div></div></div></div>`;
 }
 
+/**
+ * The "with Terezie, Bohumil, Anežka" line of a shared event (spec 085 §2b):
+ * the given names lead to those persons' pages, the whole name in the
+ * title; in print the whole names, plain. In the app's window the rest of
+ * the line opens the event's editor from this person's side.
+ */
+function sharedLineOf(c: Ctx, pt: LifelinePoint): string {
+    return pt.kind === 'event' && pt.eventId ? sharedLineFor(c, pt.eventId, true) : '';
+}
+
+/** The line of the person's event `eventId` ('' for an event of one person); `canOpen`: the line may open the editor. */
+function sharedLineFor(c: Ctx, eventId: string, canOpen: boolean): string {
+    const line = c.page.shared?.get(eventId);
+    if (!line) return '';
+    const print = c.opts.mode === 'print' || !!c.book;
+    const nameHtml = (n: SharedWithLine['names'][number]): string => {
+        const text = esc(n.text);
+        const title = n.full !== n.text ? ` title="${esc(n.full)}"` : '';
+        if (!linkable(c, n.personId)) return title ? `<span${title}>${text}</span>` : text;
+        if (inSet(c)) return setLinkHtml(c, 'pp-link', { person: n.personId }, text, title);
+        return `<button type="button" class="pp-link" data-pp-person="${esc(n.personId)}"${title}>${text}</button>`;
+    };
+    const open = canOpen && c.app && c.opts.links === 'app' && !c.page.readOnly;
+    const attrs = open
+        ? ` data-pp-action="shared-event" data-pp-event="${esc(eventId)}" title="${esc(c.S.events.sharedLineOpen)}"`
+        : '';
+    return sharedWithLineHtml(line, {
+        lead: c.S.events.sharedLine, more: c.S.events.sharedLineMore, esc, nameHtml, mark: !print, attrs, open,
+    });
+}
+
 function timelineHtml(c: Ctx): string {
     const { P, page, person } = c;
-    const points = computePersonLifeline(page.tree, page.personId, { childEvents: page.groups.childEvents });
+    const points = computePersonLifeline(page.tree, page.personId, {
+        childEvents: page.groups.childEvents, participations: page.participations,
+    });
     const segs = personPageTimeline(points, page.history, {
         childEvents: page.groups.childEvents, history: page.groups.history, living: page.living.has(person.id),
     });
+    c.kin = kinCtxOf(c, points);
     if (!segs.length) return '';
     let marriageNo = 0;
     const rowHtml = (r: PersonPageTimelineRow): string => {
         if (r.kind === 'hist') return histRowHtml(c, r.item);
         const pt = r.point;
-        const cls = r.kind === 'kid' ? 'pp-row--kid' : 'pp-row--own';
+        const cls = r.kind === 'kid' ? 'pp-row--kid' : pt.kind === 'participation' ? 'pp-row--own pp-row--part' : 'pp-row--own';
         const ex = r.kind === 'own' ? mainExcerpt(c, pt, r.merged) : null;
         let fig = '';
         if (ex) {
@@ -2239,13 +2890,13 @@ function timelineHtml(c: Ctx): string {
         return `<div class="pp-row ${cls}"${id}>${yearCell(rowYearText(c, pt))}`
             + `<span class="pp-m"><span class="pp-mk" aria-hidden="true">${markOf(pt)}</span></span>`
             + `<div class="pp-t">${mergedId ? `<span class="pp-osa-anchor"${mergedId}></span>` : ''}`
-            + `${rowText(c, pt, r.merged)}${detailsLine(c, pt, r.merged)}${fig}</div></div>`;
+            + `${rowText(c, pt, r.merged)}${detailsLine(c, pt, r.merged)}${sharedLineOf(c, pt)}${fig}</div></div>`;
     };
     const segHtml = segs.map(s => {
         const has = new Set(s.rows.map(r => r.kind));
         const cls = ['pp-seg', ...[...has].map(k => `pp-seg--${k}`)].join(' ');
         const title = s.titled
-            ? `<div class="pp-seg-title">${esc(P.seg[s.key])}<span class="pp-seg-years">${s.from === s.to ? s.from : `${s.from}–${s.to}`}</span></div>`
+            ? `<div class="pp-seg-title">${esc(segTitle(P, s))}<span class="pp-seg-years">${esc(segYearsText(c, s))}</span></div>`
             : '';
         return `<div class="${cls}">${title}${s.rows.map(rowHtml).join('')}</div>`;
     }).join('');
@@ -2275,14 +2926,22 @@ function timelineHtml(c: Ctx): string {
     const chartHtml = chart
         ? `<div class="pp-chart-host pp-wide">${lifeChartHtml(chart, { lang: c.page.lang, mode: c.app ? 'app' : 'file', ...(c.opts.chartWidth ? { width: c.opts.chartWidth } : {}) })}</div>`
         : '';
-    return section('timeline', P.sec.timeline, chartHtml + legend + segHtml, head);
+    return section('timeline', P.sec.timeline, chartHtml + legend + segHtml + historyNoPlaceHtml(c), head);
+}
+
+/** "Neither this person nor the parents have a place with a year…" under the rows (spec 166 D7; the card's sentence). */
+function historyNoPlaceHtml(c: Ctx): string {
+    return c.page.historyNoPlace && c.page.groups.history ? `<p class="pp-hist-none">${esc(c.S.history.stateNoPlace)}</p>` : '';
 }
 
 // ── The family book's print blocks (1031 §5.5): the same rows, set for paper ──
 
 /** What the book's person block takes from the timeline (§4.4). */
 export interface PersonBookTimelineOptions {
-    /** 'main': birth, baptism, marriages, the children's births (merged), moves, occupations, death, burial; 'all': every row. */
+    /**
+     * 'main': birth, baptism, marriages, the children's births (merged), moves, occupations, censuses, military service,
+     * naturalization, the events shared with others, the parts at others' events, death, burial; 'all': every row.
+     */
     rows: 'main' | 'all';
     /** The main excerpts (birth, marriage, death) under their rows. */
     figures: boolean;
@@ -2290,13 +2949,16 @@ export interface PersonBookTimelineOptions {
     people: boolean;
     /** History rows at most (0: none). */
     historyMax: number;
-    /** "and 4 more children until 1857" after the first child's row ('main'). */
-    moreChildren: (n: number, until: number) => string;
+    /** "and 4 more children until 1857" after the first child's row ('main'); the year as shown ("~1857"). */
+    moreChildren: (n: number, until: string) => string;
     /** A marker after a figure's caption (the book's source number). */
     cite?: (sourceId: string) => string;
+    /** Shared events the family's "Family together" block already tells (spec 085 §2h): their rows are left out. */
+    skipShares?: ReadonlySet<string>;
 }
 
-const BOOK_MAIN_EVENTS = new Set(['baptism', 'burial', 'residence', 'occupation', 'emigration', 'immigration']);
+/** The person's own events of the book's main rows; any event shared with others is one too (spec 166 B-N3). */
+const BOOK_MAIN_EVENTS = new Set(['baptism', 'burial', 'residence', 'occupation', 'emigration', 'immigration', 'census', 'military', 'naturalization']);
 
 /**
  * The person's timeline for the family book: the segments with their titles
@@ -2308,25 +2970,39 @@ export function personBookTimelineHtml(page: PersonPageData, opts: PersonPageOpt
     if (!c || shielded(c, c.person.id)) return '';
     c.book = { people: o.people };
     const { P } = c;
-    const points = computePersonLifeline(page.tree, page.personId, { childEvents: false });
+    // The parts at others' events (godparent, witness; spec 166 C25) as on the person page's timeline: from the
+    // protected tree, a living person's events gone with the privacy, a wedding with a living partner left out.
+    const points = computePersonLifeline(page.tree, page.personId, { childEvents: false, participations: page.participations });
     const hist = o.historyMax > 0 ? page.history.slice(0, o.historyMax) : [];
     let segs = personPageTimeline(points, hist, { childEvents: false, history: hist.length > 0, living: page.living.has(c.person.id) });
+    c.kin = kinCtxOf(c, points);
     const suffix = new Map<LifelinePoint, string>();
+    // The segments' years from all their rows, before the book leaves some out (spec 166 C19).
+    const segYears = new Map(segs.map(s => [s.key, segYearsText(c, s)]));
     if (o.rows === 'main') {
         const kids = segs.flatMap(s => s.rows).filter((r): r is Extract<PersonPageTimelineRow, { kind: 'own' }> => r.kind === 'own' && r.point.kind === 'child');
         const first = kids[0];
         if (first && first.kind === 'own' && kids.length > 1) {
             const last = kids[kids.length - 1];
-            suffix.set(first.point, o.moreChildren(kids.length - 1, last.kind === 'own' ? last.point.year : first.point.year));
+            suffix.set(first.point, o.moreChildren(kids.length - 1, rowShortYear(c, last)));
         }
         const keep = (r: PersonPageTimelineRow): boolean => {
             if (r.kind !== 'own') return r.kind === 'hist';
             const pt = r.point;
             if (pt.kind === 'child') return pt === first?.point;
-            if (pt.kind === 'event') return BOOK_MAIN_EVENTS.has(pt.eventType ?? '');
-            return pt.kind === 'birth' || pt.kind === 'death' || pt.kind === 'marriage' || pt.kind === 'divorce';
+            if (pt.kind === 'event') return BOOK_MAIN_EVENTS.has(pt.eventType ?? '') || !!eventOf(c, pt)?.shareId;
+            return pt.kind === 'birth' || pt.kind === 'death' || pt.kind === 'marriage' || pt.kind === 'divorce' || pt.kind === 'participation';
         };
         segs = segs.map(s => ({ ...s, rows: s.rows.filter(keep) })).filter(s => s.rows.length > 0);
+    }
+    const skip = o.skipShares;
+    if (skip?.size) {
+        const told = (r: PersonPageTimelineRow): boolean => {
+            if (r.kind !== 'own' || r.point.kind !== 'event') return false;
+            const share = eventOf(c, r.point)?.shareId;
+            return !!share && skip.has(share);
+        };
+        segs = segs.map(s => ({ ...s, rows: s.rows.filter(r => !told(r)) })).filter(s => s.rows.length > 0);
     }
     if (!segs.length) return '';
     const rowHtml = (r: PersonPageTimelineRow): string => {
@@ -2334,7 +3010,8 @@ export function personBookTimelineHtml(page: PersonPageData, opts: PersonPageOpt
             const ev = r.item.ev;
             return `<div class="pp-row pp-row--hist">${yearCell(r.item.yearLabel ?? String(r.item.year))}`
                 + `<span class="pp-m"><span class="pp-mk pp-mk-h" aria-hidden="true">${historyKindSvg(ev.kind, 14)}</span></span>`
-                + `<div class="pp-t"><p class="pp-hist-text">${esc(stripResearchIds(r.item.text).text)}</p></div></div>`;
+                + `<div class="pp-t"><p class="pp-hist-text">${esc(stripResearchIds(r.item.text).text)}</p>`
+                + (r.item.byParents ? `<div class="pp-hist-meta">${esc(c.S.history.byParents)}</div>` : '') + '</div></div>';
         }
         const pt = r.point;
         let fig = '';
@@ -2343,7 +3020,7 @@ export function personBookTimelineHtml(page: PersonPageData, opts: PersonPageOpt
             const src = shownExcerpt(ex.excerpt);
             const caption = P.excerptCaption(ex.event, registerKindOf(ex.source.title), pt.place ?? '', pt.year);
             if (src) {
-                fig = `<figure class="pp-fig book-clip"><img src="${esc(src)}" alt="${esc(caption)}">`
+                fig = `<figure class="pp-fig book-clip"><img ${imageAddrAttr(src)} alt="${esc(caption)}">`
                     + `<figcaption>${esc(caption)}${o.cite?.(ex.source.id) ?? ''}</figcaption></figure>`;
             }
         }
@@ -2351,14 +3028,14 @@ export function personBookTimelineHtml(page: PersonPageData, opts: PersonPageOpt
         return `<div class="pp-row pp-row--${r.kind}">${yearCell(rowYearText(c, pt))}`
             + `<span class="pp-m"><span class="pp-mk" aria-hidden="true">${markOf(pt)}</span></span>`
             + `<div class="pp-t">${rowText(c, pt, r.merged)}${more ? ` <span class="pp-more-kids">· ${esc(more)}</span>` : ''}`
-            + `${detailsLine(c, pt, r.merged)}${fig}</div></div>`;
+            + `${detailsLine(c, pt, r.merged)}${sharedLineOf(c, pt)}${fig}</div></div>`;
     };
     return segs.map(s => {
         const title = s.titled
-            ? `<div class="pp-seg-title">${esc(P.seg[s.key])}<span class="pp-seg-years">${s.from === s.to ? s.from : `${s.from}–${s.to}`}</span></div>`
+            ? `<div class="pp-seg-title">${esc(segTitle(P, s))}<span class="pp-seg-years">${esc(segYears.get(s.key) ?? segYearsText(c, s))}</span></div>`
             : '';
         return `<div class="pp-seg">${title}${s.rows.map(rowHtml).join('')}</div>`;
-    }).join('');
+    }).join('') + (o.historyMax > 0 ? historyNoPlaceHtml(c) : '');
 }
 
 /**
@@ -2371,7 +3048,7 @@ export function personBookClipsHtml(page: PersonPageData, opts: PersonPageOption
     if (!c || shielded(c, c.person.id) || !c.page.groups.excerpts) return '';
     const { P } = c;
     const figs: string[] = [];
-    for (const row of personSourceRows(page.tree, page.personId, c.S)) {
+    for (const row of personSourceRows(page.tree, page.personId, c.S, { stories: true })) {
         const s = page.tree.sources?.[row.source.id];
         if (!s?.excerpts?.length) continue;
         const ev = excerptEvent(c, s.id);
@@ -2382,7 +3059,7 @@ export function personBookClipsHtml(page: PersonPageData, opts: PersonPageOption
             const caption = ev?.event
                 ? P.excerptCaption(ev.event, registerKindOf(s.title), ev.place, ev.year)
                 : stripResearchIds(e.caption?.trim() ?? '').text || [ev?.label ?? '', title].filter(Boolean).join(', ');
-            figs.push(`<figure class="pp-fig book-clip"><img src="${esc(src)}" alt="${esc(caption)}">`
+            figs.push(`<figure class="pp-fig book-clip"><img ${imageAddrAttr(src)} alt="${esc(caption)}">`
                 + `<figcaption>${esc(caption)}${cite?.(s.id) ?? ''}</figcaption></figure>`);
         }
     }
@@ -2410,49 +3087,8 @@ export function personBookResearchHtml(page: PersonPageData, _opts: PersonPageOp
 
 // ── Images embedded once (§3.2: the file's <style> holds each image, everything else names its class) ──
 
-/** An image's pixel size from its data URL's header (PNG, GIF, JPEG, WebP), else null. */
-export function dataUrlImageSize(url: string): { w: number; h: number } | null {
-    const comma = url.indexOf(',');
-    if (comma < 0) return null;
-    let bytes: Uint8Array;
-    try {
-        const b64 = url.slice(comma + 1, comma + 1 + 90_000).replace(/\s+/g, '');
-        const bin = atob(b64.slice(0, b64.length - (b64.length % 4)));
-        bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    } catch {
-        return null;
-    }
-    const b = bytes;
-    const be16 = (i: number) => (b[i] << 8) | b[i + 1];
-    const le16 = (i: number) => b[i] | (b[i + 1] << 8);
-    const ok = (w: number, h: number) => (w > 0 && h > 0 ? { w, h } : null);
-    if (b.length > 24 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) {
-        return ok(((b[16] << 24) | (b[17] << 16) | be16(18)) >>> 0, ((b[20] << 24) | (b[21] << 16) | be16(22)) >>> 0);
-    }
-    if (b.length > 10 && b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) return ok(le16(6), le16(8));
-    if (b.length > 4 && b[0] === 0xff && b[1] === 0xd8) {
-        let i = 2;
-        while (i + 9 < b.length) {
-            if (b[i] !== 0xff) { i++; continue; }
-            const m = b[i + 1];
-            if (m === 0xd8 || m === 0x01 || (m >= 0xd0 && m <= 0xd7) || m === 0xff) { i += m === 0xff ? 1 : 2; continue; }
-            if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) return ok(be16(i + 7), be16(i + 5));
-            i += 2 + be16(i + 2);
-        }
-        return null;
-    }
-    if (b.length > 30 && b[0] === 0x52 && b[1] === 0x49 && b[8] === 0x57 && b[9] === 0x45) {
-        const tag = String.fromCharCode(b[12], b[13], b[14], b[15]);
-        if (tag === 'VP8 ') return ok(le16(26) & 0x3fff, le16(28) & 0x3fff);
-        if (tag === 'VP8L') {
-            const v = b[21] | (b[22] << 8) | (b[23] << 16) | (b[24] << 24);
-            return ok((v & 0x3fff) + 1, ((v >>> 14) & 0x3fff) + 1);
-        }
-        if (tag === 'VP8X') return ok((b[24] | (b[25] << 8) | (b[26] << 16)) + 1, (b[27] | (b[28] << 8) | (b[29] << 16)) + 1);
-    }
-    return null;
-}
+/** An image's pixel size from its data URL's header (moved to photo.ts, used here and by family-pages). */
+export { dataUrlImageSize };
 
 const CSS_SAFE_IMAGE = /^data:image\/[\w.+-]+;base64,[A-Za-z0-9+/=]+$/;
 
@@ -2495,8 +3131,39 @@ function imgHtml(c: Ctx, src: string, alt: string, cls: string): string {
     const e = imgEntry(c, src);
     // A set's registry that carries no images of the kind: none (the file stays without them).
     if (!e && c.imgs && c.opts.images) return '';
-    if (!e) return `<img class="${cls}" src="${esc(src)}" alt="${esc(alt)}" loading="lazy">`;
+    if (!e) return `<img class="${cls}" ${imageAddrAttr(src)} alt="${esc(alt)}" loading="lazy">`;
     return `<span class="pp-img ${cls} img-${e.n}"${alt ? ` role="img" aria-label="${esc(alt)}"` : ' aria-hidden="true"'}></span>`;
+}
+
+/** An image's state in the app's window while the tree's images come (null: none, a file, print). */
+function imageWaitOf(c: Ctx, src: string, key?: string): PageImageWait | null {
+    if (!c.app || c.imgs) return null;
+    // A stand-in the window cannot ask about is shown as not come, never as a broken image.
+    if (!c.opts.imageWait) return isPendingImageUrl(src) ? { state: 'failed' } : null;
+    const w = c.opts.imageWait(src, key);
+    return w.state === 'none' || w.state === 'loaded' ? null : w;
+}
+
+/** The size of an image still on its way (its reference's), null when not known or not waiting. */
+function waitSize(c: Ctx, src: string): { w: number; h: number } | null {
+    if (!isPendingImageUrl(src)) return null;
+    const w = imageWaitOf(c, src);
+    return w?.w && w.h ? { w: w.w, h: w.h } : null;
+}
+
+/**
+ * A tile in the place of an image still on its way, or that did not come
+ * (spec 116 §1.4): the image's own ratio when known, the glyph (did not
+ * come: crossed out, "Not loaded"); '' for an image that is there.
+ */
+function waitTileHtml(c: Ctx, src: string, cls: string, tag: 'div' | 'span'): string {
+    if (!isPendingImageUrl(src)) return '';
+    const w = imageWaitOf(c, src);
+    const state = w?.state === 'loading' ? 'loading' : 'failed';
+    const ph = c.S.photos;
+    const ar = w?.w && w.h ? ` style="--pp-ar:${Math.round(w.w)} / ${Math.round(w.h)}"` : '';
+    const glyph = state === 'loading' ? imgGlyphHtml('image') : imgGlyphHtml('image-off', ph.tileFailed);
+    return `<${tag} class="${cls} pp-img-wait"${imgStateAttr(state)}${ar} role="img" aria-label="${esc(state === 'loading' ? ph.ariaLoading : ph.ariaFailed)}">${glyph}</${tag}>`;
 }
 
 /** The file's one <style> of images (each data URL once). */
@@ -2561,13 +3228,31 @@ function excerptEvent(c: Ctx, sid: string): { event: PersonPageCaptionEvent | nu
     for (const uid of p.partnerships) {
         const u = c.tree.partnerships[uid];
         if (u?.sourceIds?.includes(sid)) return { event: 'marriage', label: '', year: yearOf(u.startDate), place: u.startPlace?.trim() ?? '' };
+        if (u?.divorceSourceIds?.includes(sid)) return { event: null, label: c.S.fields.divorceRow, year: yearOf(u.endDate), place: u.endPlace?.trim() ?? '' };
     }
     const ev = p.events?.find(e => e.sourceIds?.includes(sid));
     if (ev) return { event: null, label: lifeEventLabel(ev, c.S), year: yearOf(ev.date), place: ev.place?.trim() ?? '' };
     return null;
 }
 
-/** Every image of the person: the excerpts of the person's sources and the image attachments, by year (none last). */
+/**
+ * The photos of the person's couples (spec 107 §8), first in the gallery in
+ * the order of the unions: a couple with a living partner has none in a
+ * protected page (the privacy took it).
+ */
+function couplePhotoItems(c: Ctx): GalleryItem[] {
+    if (!c.page.groups.materials) return [];
+    const unions = partnershipsInOrder(c.tree, c.person.partnerships.map(id => c.tree.partnerships[id]).filter((u): u is Partnership => !!u), c.person.id);
+    const out: GalleryItem[] = [];
+    for (const u of unions) {
+        const src = safeImage(u.photo);
+        if (!src) continue;
+        out.push({ src, kind: 'photo', caption: unionPhotoCaption(c.tree, u, c.S), sub: '', year: yearOf(u.startDate), wide: false });
+    }
+    return out;
+}
+
+/** Every image of the person: the couples' photos, then the excerpts of the person's sources and the image attachments by year (none last). */
 function galleryItems(c: Ctx, rows: PersonSourceRow[]): GalleryItem[] {
     const { P } = c;
     const out: GalleryItem[] = [];
@@ -2587,28 +3272,87 @@ function galleryItems(c: Ctx, rows: PersonSourceRow[]): GalleryItem[] {
                 const src = shownExcerpt(e);
                 if (!src) continue;
                 const caption = main || stripResearchIds(e.caption?.trim() ?? '').text || peekTitle(title);
-                const size = e.width > 0 && e.height > 0 ? { w: e.width, h: e.height } : dataUrlImageSize(src);
+                const size = e.width > 0 && e.height > 0 ? { w: e.width, h: e.height } : imageSize(src);
                 out.push({ src, kind, caption, sub: sub === caption ? '' : sub, year, wide: !!size && isWide(kind, size.w, size.h) });
             }
         }
     }
-    for (const a of c.person.attachments ?? []) {
-        if (isPdfAttachment(a) || isOriginalOnlyAttachment(a) || !a.mimeType.startsWith('image/')) continue;
-        const src = safeImage(a.dataUrl);
-        if (!src) continue;
-        const caption = stripResearchIds(a.note?.trim() || a.name.replace(/\.[^.]+$/, '')).text.trim() || a.name;
-        const m = YEAR_IN_TEXT.exec(`${a.note ?? ''} ${a.name}`);
-        const year = m ? Number(m[1]) : null;
-        const s = a.sourceId ? c.tree.sources?.[a.sourceId] : undefined;
-        const sub = [s ? peekTitle(s.title) : '', year !== null && !caption.includes(String(year)) ? String(year) : ''].filter(Boolean).join(', ');
-        const kind: GalleryItem['kind'] = a.sourceId || DOCUMENT_WORDS.test(`${a.name} ${a.note ?? ''}`) ? 'document' : 'photo';
-        const size = dataUrlImageSize(src);
-        out.push({ src, kind, caption, sub, year, wide: !!size && isWide(kind, size.w, size.h) });
-    }
-    return out
+    out.push(...attachmentImageItems(c));
+    return [...couplePhotoItems(c), ...byYear(out)];
+}
+
+/** Items by year, none last, the order kept within a year. */
+function byYear(items: GalleryItem[]): GalleryItem[] {
+    return items
         .map((it, i) => ({ it, i }))
         .sort((x, y) => (x.it.year ?? Infinity) - (y.it.year ?? Infinity) || x.i - y.i)
         .map(x => x.it);
+}
+
+/** The person's image attachments the file carries (not a PDF, not one kept only as the research's original), in the tree's order. */
+function attachmentImageItems(c: Ctx): GalleryItem[] {
+    const out: GalleryItem[] = [];
+    for (const a of personMedia(c.tree, c.person.id)) {
+        if (isPdfAttachment(a) || isOriginalOnlyAttachment(a) || !a.mimeType.startsWith('image/')) continue;
+        const src = safeImage(a.dataUrl);
+        if (!src) continue;
+        // A titled file: its title, whole (spec 102 §2, Q1), its kind and its date's year.
+        const title = a.title?.trim();
+        const caption = title || stripResearchIds(a.note?.trim() || a.name.replace(/\.[^.]+$/, '')).text.trim() || a.name;
+        const m = YEAR_IN_TEXT.exec(a.date ?? '') ?? YEAR_IN_TEXT.exec(`${title ?? ''} ${a.note ?? ''} ${a.name}`);
+        const year = m ? Number(m[1]) : null;
+        const sourceId = mediaSourceId(a);
+        const s = sourceId ? c.tree.sources?.[sourceId] : undefined;
+        const sub = [s ? peekTitle(s.title) : '', year !== null && !caption.includes(String(year)) ? String(year) : ''].filter(Boolean).join(', ');
+        const kind: GalleryItem['kind'] = a.kind === 'photo' || a.kind === 'document' || a.kind === 'record' ? a.kind
+            : sourceId || DOCUMENT_WORDS.test(`${a.name} ${a.note ?? ''}`) ? 'document' : 'photo';
+        const size = waitSize(c, src) ?? imageSize(src);
+        out.push({ src, kind, caption, sub, year, wide: !!size && isWide(kind, size.w, size.h) });
+    }
+    return out;
+}
+
+/**
+ * The person's own images and PDF documents for the family book (spec 166
+ * C33): the person page gallery's files under the same rules (the page's
+ * groups `materials` and `pdf`, a protected living person's files gone with
+ * the privacy), by year; the images in a grid of three with their kind,
+ * caption and year, the documents as a list of names with their pages and
+ * year. The couples' photos and the excerpts are not here: the book shows
+ * them with the couple and under the timeline. '' for a shielded person or
+ * without files.
+ */
+export function personBookMaterialsHtml(page: PersonPageData, opts: PersonPageOptions): string {
+    const c = makeCtx(page, opts);
+    if (!c || shielded(c, c.person.id)) return '';
+    const { P } = c;
+    const images = c.page.groups.materials ? byYear(attachmentImageItems(c)) : [];
+    const docs = pdfItems(c);
+    if (!images.length && !docs.length) return '';
+    const fig = (it: GalleryItem): string =>
+        `<figure class="book-mat book-mat--${it.kind}${it.wide ? ' book-mat--wide' : ''}"><img ${imageAddrAttr(it.src)} alt="${esc(it.caption)}">`
+        + `<figcaption>${galleryCaption(it, P)}</figcaption></figure>`;
+    const doc = (f: PdfItem): string => {
+        const meta = P.gal.pdf(f.pages, f.year);
+        return `<li class="book-doc"><span class="book-doc-ic" aria-hidden="true">PDF</span><span class="book-doc-name">${esc(f.name)}</span>`
+            + (meta ? ` <span class="book-doc-meta">${esc(meta)}</span>` : '') + '</li>';
+    };
+    return `<div class="book-mats-block"><h4 class="book-sub">${esc(P.sec.materials)}</h4>`
+        + (images.length ? `<div class="book-mats">${images.map(fig).join('')}</div>` : '')
+        + (docs.length ? `<ul class="book-docs">${docs.map(doc).join('')}</ul>` : '')
+        + '</div>';
+}
+
+/** An image's pixel size: a data URL's header, a pooled image's catalog entry (turned or not: as stored). */
+function imageSize(src: string): { w: number; h: number } | null {
+    const key = poolKeyOf(src);
+    return dataUrlImageSize(key ? POOL_REF + poolKeyParts(key).id : src);
+}
+
+/** Pages of a PDF's bytes as a binary string (its page objects), null when none. */
+function pdfPagesOfBinary(bin: string): number | null {
+    const n = (bin.match(/\/Type\s*\/Page(?![a-zA-Z])/g) ?? []).length;
+    return n > 0 ? n : null;
 }
 
 /** Pages of a PDF data URL (its page objects), null when it cannot be read. */
@@ -2616,21 +3360,29 @@ function pdfPages(dataUrl: string): number | null {
     const comma = dataUrl.indexOf(',');
     if (comma < 0 || dataUrl.length > 30_000_000) return null;
     try {
-        const bin = atob(dataUrl.slice(comma + 1).replace(/\s+/g, ''));
-        const n = (bin.match(/\/Type\s*\/Page(?![a-zA-Z])/g) ?? []).length;
-        return n > 0 ? n : null;
+        return pdfPagesOfBinary(atob(dataUrl.slice(comma + 1).replace(/\s+/g, '')));
     } catch {
         return null;
     }
 }
 
+/** Pages of a PDF's bytes (a pooled file, PersonPageOptions.pdfPages), as pdfPages reads its data URL. */
+export function pdfPageCount(bytes: Uint8Array): number | null {
+    if (bytes.length > 22_500_000) return null;
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return pdfPagesOfBinary(bin);
+}
+
 function pdfItems(c: Ctx): PdfItem[] {
     if (!c.page.groups.pdf) return [];
-    return (c.person.attachments ?? []).filter(isPdfAttachment).map(a => {
+    return personMedia(c.tree, c.person.id).filter(isPdfAttachment).map(a => {
         const href = safePdf(a);
-        const m = YEAR_IN_TEXT.exec(`${a.note ?? ''} ${a.name}`);
-        const name = stripResearchIds(a.note?.trim() || a.name).text.trim() || a.name;
-        return { name, href, pages: href ? pdfPages(href) : null, year: m ? Number(m[1]) : null };
+        const title = a.title?.trim();
+        const m = YEAR_IN_TEXT.exec(a.date ?? '') ?? YEAR_IN_TEXT.exec(`${title ?? ''} ${a.note ?? ''} ${a.name}`);
+        const name = title || stripResearchIds(a.note?.trim() || a.name).text.trim() || a.name;
+        const pages = !href ? null : poolIdOf(href) ? c.opts.pdfPages?.(href) ?? null : pdfPages(href);
+        return { name, href, pages, year: m ? Number(m[1]) : null };
     });
 }
 
@@ -2649,11 +3401,13 @@ function galleryHtml(c: Ctx): string {
         let pic: string;
         if (c.imgs) {
             pic = `<a class="pp-gal-thumb" href="#obr-${i + 1}" aria-label="${esc(`${P.zoom}: ${it.caption}`)}">${imgHtml(c, it.src, it.caption, 'pp-gal-img')}</a>`;
+        } else if (waitTileHtml(c, it.src, 'pp-gal-thumb', 'span')) {
+            pic = waitTileHtml(c, it.src, 'pp-gal-thumb', 'span');
         } else if (c.app) {
             pic = `<button type="button" class="pp-gal-thumb" data-pp-zoom aria-label="${esc(`${P.zoom}: ${it.caption}`)}">`
-                + `<img class="pp-gal-img" src="${esc(it.src)}" alt="${esc(it.caption)}" loading="lazy"></button>`;
+                + `<img class="pp-gal-img" ${imageAddrAttr(it.src)} alt="${esc(it.caption)}" loading="lazy"></button>`;
         } else {
-            pic = `<span class="pp-gal-thumb"><img class="pp-gal-img" src="${esc(it.src)}" alt="${esc(it.caption)}" loading="lazy"></span>`;
+            pic = `<span class="pp-gal-thumb"><img class="pp-gal-img" ${imageAddrAttr(it.src)} alt="${esc(it.caption)}" loading="lazy"></span>`;
         }
         return `<figure class="pp-gal-item pp-gal-item--${it.kind}${it.wide ? ' pp-gal-item--wide' : ''}">${pic}<figcaption>${galleryCaption(it, P)}</figcaption></figure>`;
     };
@@ -2703,14 +3457,38 @@ function lightboxHtml(c: Ctx): string {
     }).join('');
 }
 
-/** The file's light box of the portrait. */
+/**
+ * The whole photo the person's portrait is cut from, when the file carries it
+ * (an attachment of the person or the couple's photo; a file without
+ * attachments has no portrait source at all).
+ */
+export function portraitWholeImage(tree: Pick<StromData, 'partnerships' | 'media'>, person: Person): string | null {
+    const src = person.photo ? person.photoSource : undefined;
+    if (!src) return null;
+    if (src.attachmentId) {
+        const att = personMediaById(tree, person.id, src.attachmentId);
+        return att && !att.originalOnly && att.mimeType.startsWith('image/') ? safeImage(att.dataUrl) : null;
+    }
+    if (src.partnershipId) return safeImage(tree.partnerships[src.partnershipId]?.photo);
+    return null;
+}
+
+/** The file's light box of the portrait, and of the whole photo it is cut from (Portrait | Whole photo, spec 107 §2). */
 function portraitLightbox(c: Ctx, photo: string | null): string {
     if (!c.imgs || !photo) return '';
     const name = nameOf(c, c.person.id);
-    return `<div class="pp-lb" id="obr-p" role="dialog" aria-label="${esc(name)}">`
+    const wholeSrc = portraitWholeImage(c.tree, c.person);
+    const whole = wholeSrc ? imgHtml(c, wholeSrc, name, 'pp-lb-img') : '';
+    const box = (id: string, img: string, nav: string): string =>
+        `<div class="pp-lb" id="${id}" role="dialog" aria-label="${esc(name)}">`
         + `<div class="pp-lb-top"><span class="pp-lb-count"></span><a class="pp-lb-close" href="#pp-sec-facts" data-pp-lb="close">${esc(c.P.gal.closeZoom)}</a></div>`
-        + imgHtml(c, photo, name, 'pp-lb-img')
-        + `<div class="pp-lb-foot"><span class="pp-lb-cap">${esc(name)}</span></div></div>`;
+        + img
+        + `<div class="pp-lb-foot"><span class="pp-lb-cap">${esc(name)}</span>${nav}</div></div>`;
+    if (!whole) return box('obr-p', imgHtml(c, photo, name, 'pp-lb-img'), '');
+    return box('obr-p', imgHtml(c, photo, name, 'pp-lb-img'),
+        `<span class="pp-lb-navs"><a class="pp-lb-nav" href="#obr-p-full" data-pp-lb="whole">${esc(c.P.wholePhoto)}</a></span>`)
+        + box('obr-p-full', whole,
+            `<span class="pp-lb-navs"><a class="pp-lb-nav" href="#obr-p" data-pp-lb="portrait">${esc(c.P.portrait)}</a></span>`);
 }
 
 // ── In brief (§0.3) ──
@@ -2811,7 +3589,7 @@ function summaryHtml(c: Ctx): string {
     if (job) {
         cells.push([P.summary.years(job.years), job.label]);
     } else {
-        const points = residencePoints(computePersonLifeline(tree, person.id, { childEvents: false }));
+        const points = residencePoints(computePersonLifeline(tree, person.id, { childEvents: false }), person.birthPlace);
         const places = new Set(points.map(p => placeKey(p.place)).filter(Boolean));
         if (places.size >= 3) cells.push([P.summary.places(places.size), P.summary.lifelong]);
     }
@@ -2868,15 +3646,17 @@ function peopleAroundHtml(c: Ctx): string {
         group(P.people.witnesses(y), (u.participants ?? []).filter(p => p.role === 'witness'));
         group(P.people.others(y), (u.participants ?? []).filter(p => p.role !== 'witness'));
     }
-    const god = page.godchildren.filter(gc => tree.persons[gc.id] && !shielded(c, gc.id));
-    if (god.length) {
-        const items = god.slice(0, GODCHILDREN_SHOWN).map(gc => {
+    // "Godparent and witness for" (spec 085 §5b): every linked part, "Anežka Hurdálková · godparent · baptism 1909".
+    const parts = page.participations.filter(pt => pt.subjects.some(pid => tree.persons[pid]) && !pt.subjects.some(pid => shielded(c, pid)));
+    if (parts.length) {
+        const items = parts.slice(0, GODCHILDREN_SHOWN).map(pt => {
             names++;
-            return `<strong>${personLink(c, esc(nameOf(c, gc.id) || '?'), gc.id)}</strong>`
-                + ` <span class="pp-people-note">(${esc(P.people.baptismOf(gc.year !== null ? String(gc.year) : ''))})</span>`;
+            const year = yearText(pt.date);
+            const what = `${derivedRoleWord(pt, person.gender, c.S)} · ${derivedEventWord(pt, c.S)}${year ? ` ${year}` : ''}`;
+            return `<strong>${participationNames(c, pt)}</strong> <span class="pp-people-note">· ${esc(what)}</span>`;
         });
-        if (god.length > GODCHILDREN_SHOWN) items.push(`<span class="pp-people-more">${esc(P.people.more(god.length - GODCHILDREN_SHOWN))}</span>`);
-        rows.push({ label: P.people.godparentOf[genderKey(person)], items });
+        if (parts.length > GODCHILDREN_SHOWN) items.push(`<span class="pp-people-more">${esc(P.people.more(parts.length - GODCHILDREN_SHOWN))}</span>`);
+        rows.push({ label: P.people.godparentWitness[genderKey(person)], items });
     }
     if (names < 2) return '';
     // Names in a row separated by " · " (the separator is text, so a copied or read line keeps it).
@@ -2899,14 +3679,64 @@ function peekTitle(title: string): string {
     return `${(space > SOURCES_PEEK_TITLE / 2 ? cut.slice(0, space) : cut).replace(/[\s,;:.(–-]+$/, '')}…`;
 }
 
+/** A citation of a fact (an event, birth, death, a marriage, a divorce), not the person's own nor a story's. */
+function isFactCite(x: PersonSourceCite): boolean {
+    return !x.story && !('personId' in x.ctx && !x.ctx.eventId && !x.ctx.fact);
+}
+
+/** The fact a citation stands at, as one key (sources citing the same fact share it). */
+function citeFactKey(x: PersonSourceCite): string {
+    const ctx = x.ctx;
+    return `${'personId' in ctx ? `p:${ctx.personId}` : `u:${ctx.partnershipId}`}|${ctx.eventId ?? ''}|${ctx.fact ?? ''}`;
+}
+
+/** The fact of a citation as the window's "Mark as main" carries it (runPersonPageAction reads it back). */
+function citeCtxAttrs(x: PersonSourceCite): string {
+    const ctx = x.ctx;
+    return ('personId' in ctx ? ` data-pp-cite-person="${esc(ctx.personId)}"` : ` data-pp-cite-union="${esc(ctx.partnershipId)}"`)
+        + (ctx.eventId ? ` data-pp-cite-event="${esc(ctx.eventId)}"` : '')
+        + (ctx.fact ? ` data-pp-cite-fact="${esc(ctx.fact)}"` : '');
+}
+
+/** A citation's reliability (spec 077) as the person's sources name it, in the page's language. */
+function qualityTag(c: Ctx, q: number | undefined): string {
+    if (q === undefined) return '';
+    const S = c.S.sources;
+    const word = q >= 3 ? S.quality3 : q === 2 ? S.quality2 : S.quality1;
+    return ` <span class="pp-src-q">${esc(word)}</span>`;
+}
+
 function sourcesHtml(c: Ctx, rows: PersonSourceRow[]): string {
     if (!c.page.groups.sources || !rows.length) return '';
     const { P } = c;
+    // As the person's sources (spec 166 B-N5): a fact's main citation ★ where one may be marked (spec 095 R6, R12),
+    // the reliability once for the row or at each fact where they differ (spec 077), in view mode too (spec 166 C11).
+    const mainShown = !!c.opts.citationMain;
+    // "Mark as main" in the app's window only, where the person may be edited (not in view mode), and only at a
+    // fact with two citations or more (as the viewer's citation bar, spec 095 §2).
+    const offerMain = mainShown && c.app && c.page.canEdit && !c.page.readOnly && !c.page.browse;
+    const perFact = new Map<string, number>();
+    if (offerMain) {
+        for (const row of rows) {
+            for (const k of new Set(row.cites.filter(isFactCite).map(citeFactKey))) perFact.set(k, (perFact.get(k) ?? 0) + 1);
+        }
+    }
     const cards = rows.map(row => {
         const s = row.source;
         const title = stripResearchIds(s.title || '?').text;
-        const sup = row.cites.length ? `${P.sources.supports}: ${row.cites.map(x => x.label).join(' · ')}` : '';
-        const ref = [s.repository, s.reference].map(x => x?.trim()).filter(Boolean).join(' · ');
+        const whole = rowQuality(row);
+        const supCites = row.cites.map(x => {
+            const star = x.main && mainShown
+                ? `&nbsp;<span class="pp-src-main" role="img" aria-label="${esc(c.S.sources.mainMark)}">\u2605\uFE0E</span>` : '';
+            const label = esc(x.label) + star;
+            const own = whole === null && !x.story ? qualityTag(c, x.quality) : '';
+            // A fact and its own reliability wrap as one, never apart on a narrow screen.
+            return own ? `<span class="pp-src-cite">${label}${own}</span>` : label;
+        });
+        const sup = row.cites.length
+            ? `${esc(P.sources.supports)}: ${supCites.join(' · ')}${whole !== null ? qualityTag(c, whole) : ''}` : '';
+        // Archive · call number · folio · image · the rest (an older source: archive · location), spec 075 §4.
+        const ref = sourcePlaceLine(s, 'long', c.opts.lang);
         const body: string[] = [];
         const main = c.mainEx.get(s.id);
         // Each excerpt shown here links its own scan; the card's link below is another page, or none.
@@ -2925,12 +3755,31 @@ function sourcesHtml(c: Ctx, rows: PersonSourceRow[]): string {
         if (s.transcript?.trim()) {
             body.push(`<div><p class="pp-kicker">${esc(P.sources.transcript)}</p><p class="pp-transcript">${esc(stripResearchIds(s.transcript).text)}</p></div>`);
         }
+        // The research's translation of the transcript (a section of the source's note): folded under it.
+        const translation = sourceTranslation(s.note);
+        if (translation) {
+            body.push(`<details class="pp-translation"><summary class="pp-kicker">${esc(P.sources.translation)}</summary><p class="pp-transcript pp-translation-text">${esc(stripResearchIds(translation).text)}</p></details>`);
+        }
         const pageUrl = [s.url, ...(s.excerpts ?? []).map(e => e.pageUrl)].map(safeHttpUrl).find(u => u && !linked.has(u));
         const page = extLink(pageUrl ?? undefined, P.sources.archivePage);
         if (page) body.push(`<p>${page}</p>`);
-        if (c.app) body.push(`<button type="button" class="pp-act" data-pp-action="source" data-pp-source="${esc(s.id)}">${esc(P.sources.open)} ›</button>`);
+        if (c.app) {
+            // "Open source" first, then "Mark as main" at each fact that may get it.
+            const acts = [`<button type="button" class="pp-act" data-pp-action="source" data-pp-source="${esc(s.id)}">${esc(P.sources.open)} ›</button>`];
+            if (offerMain) {
+                const facts = row.cites.filter(isFactCite);
+                for (const x of facts) {
+                    if (x.main || (perFact.get(citeFactKey(x)) ?? 0) < 2) continue;
+                    // A source at several facts: each button names its fact.
+                    const what = facts.length > 1 ? ` · ${esc(x.label)}` : '';
+                    acts.push(`<button type="button" class="pp-act pp-src-setmain" data-pp-action="cite-main" data-pp-source="${esc(s.id)}"${citeCtxAttrs(x)}>`
+                        + `<span aria-hidden="true">\u2606\uFE0E </span>${esc(c.S.sources.setMain)}${what}</button>`);
+                }
+            }
+            body.push(acts.length > 1 ? `<div class="pp-src-acts">${acts.join('')}</div>` : acts[0]);
+        }
         const head = `<span class="pp-src-lines"><span class="pp-src-title">${esc(title)}</span>`
-            + (sup ? `<span class="pp-src-sup">${esc(sup)}</span>` : '')
+            + (sup ? `<span class="pp-src-sup">${sup}</span>` : '')
             + (ref ? `<span class="pp-src-ref">${esc(ref)}</span>` : '') + `</span>`
             + foldState('▸', '▾');
         return `<li class="pp-src">${fold(c, { key: `s:${s.id}`, id: `pp-src-${asciiSlug(s.id) || 'x'}`, cls: 'pp-src-card', head, body: `<div class="pp-src-body">${body.join('')}</div>` })}</li>`;
@@ -2967,11 +3816,16 @@ function researchHtml(c: Ctx, items: ResearchItems, rows: PersonSourceRow[]): st
         + group(P.research.pending, items.pending) + group(P.research.hypotheses, items.hypotheses)
         + group(P.research.certainty, certainty)
         + group(P.research.ids, ids, ' pp-ids');
-    if (!body) return '';
+    // The person's tree check (spec 091 §1): the app's window only, not the saved page (not the person's content).
+    const health = c.app && c.page.health
+        ? `<p class="pp-health"><button type="button" class="pp-act" data-pp-action="health:person">${esc(c.S.health.pageRow)}</button>`
+            + (c.page.health.last ? ` <span class="pp-health-last">${esc(c.S.health.pageLast(c.page.health.last))}</span>` : '') + '</p>'
+        : '';
+    if (!body && !health) return '';
     const head = `<span class="pp-sum-main"><span class="pp-h2-text">${esc(P.sec.research)}</span></span>` + foldState(`${P.expand} ▸`, `${P.collapse} ▾`);
     const intro = `<span class="pp-research-intro">${esc(P.research.intro)}</span>`;
     return `<section class="pp-sec pp-sec--research" id="pp-sec-research">`
-        + fold(c, { key: 'research', id: 'pp-research', cls: 'pp-research', head, heading: true, after: intro, body })
+        + fold(c, { key: 'research', id: 'pp-research', cls: 'pp-research', head, heading: true, after: intro, body: body + health })
         + `</section>`;
 }
 
@@ -3094,12 +3948,22 @@ export function prefixPageIds(html: string, prefix: string, keep: ReadonlySet<st
             `${open}${css.replace(/#([A-Za-z][\w-]*)/g, (m, id: string) => (ids.has(id) ? `#${prefix}--${id}` : m))}${close}`);
 }
 
+/**
+ * The page's header alone (the portrait, the name, the facts): the view
+ * mode's person detail (spec 153 §2), without the research's badges.
+ */
+export function personPageHeaderHtml(page: PersonPageData, opts: PersonPageOptions): string {
+    const c = makeCtx(page, opts);
+    return c ? headerHtml(c, null) : '';
+}
+
 function personPageBodyHtml(page: PersonPageData, opts: PersonPageOptions): string {
+    if (page.omitted) return `<article class="pp"><p class="pp-living-note">${esc(getStringsForLang(page.lang).personPage.omitLeft)}</p></article>`;
     const c = makeCtx(page, opts);
     if (!c) return '<article class="pp"></article>';
-    const rows = personSourceRows(page.tree, page.personId, c.S).filter(r => page.tree.sources?.[r.source.id]);
+    const rows = personSourceRows(page.tree, page.personId, c.S, { stories: true }).filter(r => page.tree.sources?.[r.source.id]);
     const items = researchItems(page, page.lang, c);
-    const differs = page.groups.research ? { birth: items.differsBirth, death: items.differsDeath } : null;
+    const differs = page.groups.research && !page.browse ? { birth: items.differsBirth, death: items.differsDeath } : null;
     const footer = footerHtml(c);
     const cls = ['pp', opts.toggles.history ? '' : 'pp-no-history', opts.toggles.childEvents ? '' : 'pp-no-kids'].filter(Boolean).join(' ');
     const open = `<article class="${cls}" data-pp-close="${esc(c.P.close)}">`;
@@ -3116,10 +3980,15 @@ function personPageBodyHtml(page: PersonPageData, opts: PersonPageOptions): stri
         lang: page.lang, mode: c.app ? 'app' : 'file', kidPlaces,
         ...(opts.mapKinds ? { kinds: new Set(opts.mapKinds) } : {}),
         ...(c.app && opts.selectedPlace ? { selected: opts.selectedPlace } : {}),
+        ...(c.app && opts.mapPath ? { path: opts.mapPath } : {}),
         // The places manager keeps one position per name and no candidates: nothing to tell.
         ambiguous: new Set<string>(),
+        // A shared event's place keeps the person's own point; its row names the others (spec 085 §2g).
+        sharedLine: eventId => sharedLineFor(c, eventId, false),
     });
     if (places) c.placeKeys = placesSectionKeys(page, kidPlaces);
+    // Without the section (at most one own place) the ancestors' path keeps its link on a row of its own.
+    const mapPathRow = !places && c.app && opts.mapPath === 'on' ? mapPathRowHtml(page.lang) : '';
     c.chart = personPageChartInput(page, opts.now);
     // Order of building: the timeline places the main excerpts the sources refer to,
     // the story collects the ids the researchers' section lists.
@@ -3139,7 +4008,10 @@ function personPageBodyHtml(page: PersonPageData, opts: PersonPageOptions): stri
     const boxes = portraitLightbox(c, safeImage(c.person.photo)) + lightboxHtml(c);
     // Last: every image of the page is registered by now.
     const styles = imgStyles(c);
-    const content = `${summary}${family}${ancestors}${story}${question}${places}${timeline}${gallery}${people}${notes}${sources}${research}`;
+    // The person's houses (spec 030 §12): a row of the Places section, a row of its own without the section.
+    const houses = housesRowHtml(c);
+    const placesWithHouses = houses && places ? places.replace(/<\/section>$/, `${houses}</section>`) : places || houses;
+    const content = `${summary}${family}${ancestors}${story}${question}${placesWithHouses}${mapPathRow}${timeline}${gallery}${people}${notes}${sources}${research}`;
     // The file's contents on a phone and in a narrow window (§0.7): a fold under the header.
     const tocM = opts.toc && !c.app ? tocFoldHtml(personPageTocItems(content, page.lang), page.lang) : '';
     return `${open}${styles}${header}${tocM}${content}${footer}${boxes}</article>`;
@@ -3161,7 +4033,7 @@ function tocNavHtml(items: readonly { id: string; label: string }[], lang: Langu
     if (!items.length) return '';
     const P = getStringsForLang(lang).personPage;
     return `<nav class="pp-toc" aria-label="${esc(P.toc)}"><div class="pp-toc-h">${esc(P.toc)}</div><ol>`
-        + items.map(s => `<li><a class="pp-toc-link" href="#${esc(s.id)}">${esc(s.label)}</a></li>`).join('')
+        + items.map(s => `<li><a class="pp-toc-link sel-tab" data-sel-dir="side" href="#${esc(s.id)}"><span class="sel-l" data-label="${esc(s.label)}">${esc(s.label)}</span></a></li>`).join('')
         + '</ol></nav>';
 }
 
@@ -3180,8 +4052,13 @@ export function personPageSections(body: string, lang: Language): PersonPageSect
     const P = getStringsForLang(lang).personPage;
     // The open question is part of the story's reading, not an entry of its own.
     const keys = ['family', 'ancestors', 'story', 'places', 'timeline', 'materials', 'people', 'notes', 'sources', 'research'] as const;
+    // The fan's section named as its heading: with the two-way fan the descendants too.
+    const twoWay = body.includes('class="pp-anc-fan pp-anc-fan--two');
     return keys.filter(k => body.includes(`id="pp-sec-${k}"`))
-        .map(k => ({ key: k, id: `pp-sec-${k}`, label: k === 'people' ? P.people.title : k === 'places' ? P.map.title : P.sec[k] }));
+        .map(k => ({
+            key: k, id: `pp-sec-${k}`,
+            label: k === 'people' ? P.people.title : k === 'places' ? P.map.title : k === 'ancestors' && twoWay ? P.ancestors.titleTwo : P.sec[k],
+        }));
 }
 
 /**
@@ -3233,7 +4110,7 @@ export function personPageDocumentShell(lang: Language, title: string, body: str
     return `<!doctype html><html lang="${esc(lang)}" class="no-js"><head>`
         + `<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">`
         + `<meta name="generator" content="Strom"><title>${esc(title)}</title>`
-        + `<style>${personPageFileCss(fontCss)}${extras.css ?? ''}</style>`
+        + `<style>${personPageFileCss(fontCss, extras.css ?? '')}</style>`
         + `</head><body><script>document.documentElement.className='js'</script>`
         + (extras.beforeMain ?? '')
         + (toc ? `<div class="pp-file-layout">${toc}${main}</div>` : main)
@@ -3286,7 +4163,7 @@ export function estimatePersonPageSize(page: PersonPageData, opts: PersonPageOpt
 function attachedImageCount(html: string): number {
     const seen = new Set<string>();
     for (const m of html.matchAll(/class="pp-img pp-(?:fig|gal)-img img-(\d+)"/g)) seen.add(`n${m[1]}`);
-    for (const m of html.matchAll(/<img class="pp-(?:fig|gal)-img" src="([^"]*)"/g)) seen.add(`s${m[1]}`);
+    for (const m of html.matchAll(/<img class="pp-(?:fig|gal)-img" src="([^"]*)"(?: data-pool-ref="([^"]*)")?/g)) seen.add(m[2] ? `r${m[2]}` : `s${m[1]}`);
     return seen.size;
 }
 

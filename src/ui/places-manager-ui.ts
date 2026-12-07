@@ -21,9 +21,10 @@
  */
 
 import { DataManager } from '../data.js';
+import { collectHouses } from '../houses.js';
 import { TreeRenderer } from '../renderer.js';
 import { strings, getCurrentLanguage } from '../strings.js';
-import { PersonId, PlaceGeo } from '../types.js';
+import { PersonId, PlaceGeo, StromData } from '../types.js';
 import {
     collectPlaces, orphanedPlaceKeys, placeKey, PlaceUsage, sortPlacesForManager, placeFilterText, placeMatchesFilter,
     readPlacesSort, knownStreets, townOfPlace, placeTownGroups, townHousePlaces, splitPlaceHouses, countPlaceUses,
@@ -32,10 +33,12 @@ import {
 import { foldText, KnownStreets } from '../streets.js';
 import { stampedGeo } from '../place-find.js';
 import { fixText, STREET_PLACES_FIX } from '../research-fixes.js';
-import { onComputer } from './research-ui.js';
+import { researchDevice, researchHere } from './research-ui.js';
 import { researchActionLabel } from './research-open-mark.js';
 import { researchLinkMark } from '../research-link.js';
 import { SettingsManager } from '../settings.js';
+import { scopePersonIds as mapScopePersonIds } from '../view-scope.js';
+import { selectionIds } from './view-selection-ui.js';
 import {
     placeStateBadge, placeStateMatches, placeStateRank, placeStateSummary, type PlaceIdentity,
 } from '../place-identity.js';
@@ -46,10 +49,16 @@ import {
 import {
     placeAliasMap, placeSearchNames, placeVariantGroups, type PlaceMemberTag, type PlaceVariantGroup, type PlaceVariantMember,
 } from '../place-groups.js';
-import { placesView, resetPlacesView } from './places-identify-ui.js';
+import { placesView, resetPlacesView, PLACES_STEP_MS, PLACES_UNQUEUE_MS } from './places-identify-ui.js';
+import { runBusy, runHeavy, type BusyCtl } from './busy.js';
 import { uiModule } from './module.js';
 import { normalizeModal } from './modal-skeleton.js';
 import type { MapScope } from './map-ui.js';
+import { helpMark } from './help-mark.js';
+import { guardEdit } from './browse-mode-ui.js';
+
+/** From this many persons the cleanup's working state shows at once (its save runs past 120 ms, B43). */
+const CLEAN_AT_ONCE_PERSONS = 5000;
 
 /** A row of the dialog: a place with its location, when it has one. */
 interface ManagerPlace {
@@ -85,6 +94,13 @@ let managerKnown: KnownStreets = () => undefined;
 let managerYears = new Map<string, [number, number]>();
 /** The research's actions go (the research's bridge here), read once per draw. */
 let managerCanResearch = false;
+/** The towns (placeKey) with a numbered house of the tree, read once per draw ("Houses in this town ›"). */
+let managerHouseTowns = new Set<string>();
+
+/** The towns with a numbered house of the tree, by placeKey. */
+function houseTownKeys(data: StromData): Set<string> {
+    return new Set(collectHouses(data).map(h => h.townKey));
+}
 
 /** The dialog's place by key, as last drawn (the search of a row reads it). */
 export function managerPlaceUsage(key: string): PlaceUsage | undefined {
@@ -141,11 +157,13 @@ function otherUnplacedOfTown(town: string, exceptKey: string): string[] {
 /** What opens at a place the dialog is opened on (the map's bubble, the person card). */
 export type PlaceFocus = 'search' | 'why' | 'row';
 
+/** The open dialog came from the map: its scope is shown and can be changed there (spec 098 §3). */
+let managerFromMap = false;
+
 export const placesManagerMethods = uiModule({
     placesForManager(scope: MapScope): ManagerPlace[] {
         const data = DataManager.getData();
-        const filter: ReadonlySet<PersonId> | undefined =
-            scope === 'tree' ? undefined : TreeRenderer.getVisiblePersonIds();
+        const filter = mapScopePersonIds(scope, () => TreeRenderer.getVisiblePersonIds(), () => selectionIds());
         // By name, as the UI language sorts; the dialog's sort orders its items (sortedManagerItems).
         return sortPlacesForManager([...collectPlaces(data, filter)]
             .map(([key, usage]) => ({ key, usage, geo: data.places?.[key] })), 'name', getCurrentLanguage());
@@ -160,11 +178,17 @@ export const placesManagerMethods = uiModule({
      * @param opts.unplaced open with the "No location" chip on
      * @param opts.focus what opens at `focusKey`: its search (default), its "Why here", or just the row
      *
-     * Opened from the map it follows the map's scope; opened from anywhere else
-     * "this view" would mean nothing, so it covers the whole tree.
+     * Opened from the map it follows the map's scope, shown over its list and
+     * changed there (the map's too); opened from anywhere else "this view"
+     * would mean nothing, so it covers the whole tree.
      */
     showPlacesManager(focusKey?: string, parentDialogId?: string, scope?: MapScope,
         opts: { keepFilter?: boolean; unplaced?: boolean; focus?: PlaceFocus } = {}): void {
+        // View mode (spec 153 §6): Places is not offered.
+        if (!guardEdit('edit')) return;
+        // Opened from the map (it follows the map's scope), the dialog shows that scope and changes it;
+        // a redraw keeps what the open decided.
+        if (!opts.keepFilter) managerFromMap = scope === undefined && !parentDialogId;
         this.placesManagerScope = scope ?? (parentDialogId ? 'tree' : this.mapScope);
         this.placesManagerParent = parentDialogId ?? null;
         const places = this.placesForManager(this.placesManagerScope);
@@ -187,6 +211,8 @@ export const placesManagerMethods = uiModule({
         }
         placesView.usages = managerPlaces;
         managerYears = placeYearSpans(data);
+        managerHouseTowns = houseTownKeys(data);
+        this.placeHousesPrepare();
         const research = this.placesResearchContext();
         managerCanResearch = research.canResearch;
         if (!managerCanResearch) resetPlacesView();
@@ -224,6 +250,7 @@ export const placesManagerMethods = uiModule({
                     <button type="button" class="secondary" id="places-close" data-dismiss>${strings.buttons.close}</button>
                 </div>
             </div>`;
+        overlay.querySelector('#places-close-x')?.before(helpMark('placesManager'));
         document.body.appendChild(overlay);
         // Wrap the body into its scroll container now, not in the skeleton's
         // observer later: moving the rows there afterwards would drop the
@@ -249,8 +276,9 @@ export const placesManagerMethods = uiModule({
         // The summary with its state chips, the context line and the preview of a step for all.
         const top = document.createElement('div');
         top.className = 'places-top';
-        top.innerHTML = `${this.placesSummaryHtml(summary)}<div class="places-context-host"></div><div class="places-bulk-host"></div>`;
+        top.innerHTML = `${managerFromMap ? this.placesScopeHtml() : ''}${this.placesSummaryHtml(summary)}<div class="places-context-host"></div><div class="places-bulk-host"></div>`;
         modal.insertBefore(top, modal.querySelector(':scope > .modal-content'));
+        if (managerFromMap) this.bindPlacesScope(top);
         if (managerCanResearch) modal.insertAdjacentHTML('beforeend', this.placesSelbarHtml());
         const input = bar.querySelector('#places-filter') as HTMLInputElement;
         const setQuery = (q: string): void => {
@@ -289,6 +317,9 @@ export const placesManagerMethods = uiModule({
             if (placesView.menu && !(e.target as HTMLElement).closest('.places-more, .places-more-btn')) this.setPlacesMenu(false);
             const hist = (e.target as HTMLElement).closest<HTMLElement>('[data-place-hist]');
             if (hist) this.placesHistoryAction(hist.dataset.placeHist ?? '', hist.dataset.hkey ?? '');
+            const houses = (e.target as HTMLElement).closest<HTMLElement>('.place-town-houses');
+            if (houses?.dataset.town) this.showTownHouses(houses.dataset.town, 'places-modal');
+            else this.placeHousesClick(e.target as HTMLElement);
         };
         (overlay.querySelector('#places-close-x') as HTMLButtonElement).onclick = close;
         (overlay.querySelector('#places-close') as HTMLButtonElement).onclick = close;
@@ -401,6 +432,14 @@ export const placesManagerMethods = uiModule({
         return sortPlacesForManager(items, this.placesSort, getCurrentLanguage(), rank);
     },
 
+    /**
+     * "Houses in this town ›" of a town with a numbered house: opens the Houses window on it. The research's
+     * states of the town's houses (spec 030 K7.5) are in its "Family houses" line (placeHousesHtml, §5).
+     */
+    placeTownHousesHtml(town: string): string {
+        return `<button type="button" class="place-act place-town-houses" data-town="${this.escapeHtml(town)}">${this.escapeHtml(strings.houses.townHouses)}</button>`;
+    },
+
     renderPlaceGroup(g: DialogGroup, byKey: ReadonlyMap<string, ManagerPlace>): string {
         if (g.variant) return this.renderVariantGroup(g, g.variant, byKey);
         const m = strings.map;
@@ -416,6 +455,7 @@ export const placesManagerMethods = uiModule({
                        <span class="place-count">${this.escapeHtml(meta)}</span>
                        ${g.unplacedCount ? `<span class="place-unplaced-tag">${this.escapeHtml(m.unplacedN(g.unplacedCount))}</span>` : ''}
                    </div>
+                   ${managerHouseTowns.has(placeKey(g.town)) ? `${this.placeHousesHtml(g.town)}<div class="place-acts">${this.placeTownHousesHtml(g.town)}</div>` : ''}
                </div>`;
         const members = g.members.map(mem => byKey.get(mem.key)).filter((p): p is ManagerPlace => !!p);
         return `
@@ -484,7 +524,7 @@ export const placesManagerMethods = uiModule({
         const action = variantRowAction(mem.tag, mem.same, managerCanResearch);
         let act = '';
         if (action === 'unify') act = `<button type="button" class="place-unify-open place-act is-strong">${esc(d.unify(v.head))}</button>`;
-        else if (action === 'resFix' && this.activeResearchLink('fixes')) {
+        else if (action === 'resFix' && (this.activeResearchLink('fixes') || this.deviceStreetFixLink())) {
             // The research's terminal at its tree fixes: the terminal mark (AI too for a fix its agent reads again), never ↗.
             const mark = researchLinkMark('fixes', { fixPaid: !!this.streetPlacesFixNow().fix?.paid });
             act = `<button type="button" class="place-resfix place-act is-research">${researchActionLabel(d.resFix, mark)}</button>`;
@@ -522,8 +562,13 @@ export const placesManagerMethods = uiModule({
         if (unify) unify.onclick = () => this.openPlaceUnify(row, key, head);
         const fix = row.querySelector<HTMLButtonElement>('.place-resfix');
         if (fix) fix.onclick = () => {
+            // A device starts the paid fix itself (K3.15): it has no list of fixes in a terminal to open.
+            if (this.deviceStreetFixLink()) {
+                this.openStreetPlacesFix();
+                return;
+            }
             const url = this.activeResearchLink('fixes');
-            if (url) this.launchResearchLink(url);
+            if (url) this.launchPlacesLink(url);
         };
     },
 
@@ -594,14 +639,16 @@ export const placesManagerMethods = uiModule({
      */
     placeResearchHtml(town: string, keys: readonly string[], strip: boolean): string {
         const m = strings.map;
-        const here = onComputer() && this.researchKnownHere();
+        const here = researchHere() && this.researchKnownHere();
         const { fix, towns } = this.streetPlacesFixNow();
-        if (!here) {
+        // A device whose gateway starts the agent: the paid fix goes from here as on the computer (K3.15).
+        const deviceUrl = here ? null : this.deviceStreetFixLink();
+        if (!here && !deviceUrl) {
             if (!strip) return '';
             const title = fix ? fixText(fix.title, getCurrentLanguage()) : '';
             return `<p class="place-research-note">${this.escapeHtml(m.researchElsewhere(title || m.researchElsewhereFix))}</p>`;
         }
-        const url = this.activeResearchLink('fixes', { fix: STREET_PLACES_FIX });
+        const url = deviceUrl ?? this.activeResearchLink('fixes', { fix: STREET_PLACES_FIX });
         const keySet = new Set(keys);
         const folded = foldText(town);
         const named = !towns || !!fix?.towns?.some(t =>
@@ -618,12 +665,20 @@ export const placesManagerMethods = uiModule({
 
     /** "Fix in the research": the research's terminal at its street-places fix. */
     openStreetPlacesFix(): void {
-        if (this.researchFixesNow()?.reply.fixes.some(f => f.id === STREET_PLACES_FIX)) {
+        // A satellite: the main window opens it (its research's list of fixes is the main window's).
+        if (!this.placesResearchContext().viaMain && this.researchFixesNow()?.reply.fixes.some(f => f.id === STREET_PLACES_FIX)) {
             this.runResearchFix(STREET_PLACES_FIX, 'open');
             return;
         }
-        const url = this.activeResearchLink('fixes', { fix: STREET_PLACES_FIX });
-        if (url) this.launchResearchLink(url);
+        const extra = this.streetPlacesFixNow().fix?.paid ? { fixPaid: true } : {};
+        const url = this.activeResearchLink('fixes', { fix: STREET_PLACES_FIX }, extra);
+        if (url) this.launchPlacesLink(url, null, extra);
+    },
+
+    /** On a device whose gateway starts the agent: the street-places fix's link when the fix is paid (K3.15), else null. */
+    deviceStreetFixLink(): string | null {
+        if (!researchDevice() || !this.streetPlacesFixNow().fix?.paid) return null;
+        return this.activeResearchLink('fixes', { fix: STREET_PLACES_FIX }, { fixPaid: true });
     },
 
     /** A row's checkbox for the selection (shown while selecting). */
@@ -674,20 +729,29 @@ export const placesManagerMethods = uiModule({
         if (id.state === 'running') line = `<p class="place-pin-text">${this.escapeHtml(strings.places.state.runningTitle)}</p>`;
         else if (id.state === 'undet' && id.why) line = `<p class="place-pin-text">${this.escapeHtml(id.why)}</p>`;
         else if (id.state === 'check') {
-            const text = id.checks?.[0] ? checkFindingText(id.checks[0], lang) : id.checkWhy ?? '';
-            if (text) line = `<p class="place-pin-text" data-tone="warn">${this.escapeHtml(text)}</p>`;
+            const f = id.checks?.[0];
+            const text = f ? checkFindingText(f, lang) : id.checkWhy ?? '';
+            // Far from the family, or in another district than the records name: the map may have found a namesake.
+            const same = f && (f.kind === 'far' || f.kind === 'district') ? ` ${strings.places.dialog.checkSameName}` : '';
+            if (text) line = `<p class="place-pin-text" data-tone="warn">${this.escapeHtml(text + same)}</p>`;
         } else if (town && (geo?.townChoices ?? 0) > 1) line = `<span class="place-nearest">${this.escapeHtml(m.nearestTown)}</span>`;
         else if (id.state === 'placed' || id.state === 'verified') {
             const former = placeFormerLine(id, p.usage.display, lang);
             if (former) line = `<p class="place-pin-text place-former">${this.escapeHtml(former)}</p>`;
         }
         const actions = placeRowActions(id, { canResearch: managerCanResearch, hasGeo: !!geo, byTown: !!geo?.byTown });
+        // Check: the location as it stands, on the small map among the tree's places, before Keep or Change.
+        const checkMap = id.state === 'check' && !!geo;
+        const mapOpen = checkMap && placesView.checkMap.has(p.key);
+        const acts = actions.map(a => this.placeActionHtml(a, id, p.key));
+        if (checkMap) acts.push(this.placeCheckMapToggleHtml(mapOpen));
         return `
             <div class="place-pin${id.state === 'none' ? ' place-pin-none' : ''}" data-state="${id.state}">
                 <div class="place-pin-state">${badge}</div>
                 ${label ? `<span class="place-pin-label"><span class="place-pin-mark" aria-hidden="true">⌖</span> ${this.escapeHtml(label)}</span>` : ''}
                 ${line}
-                ${actions.length ? `<span class="place-pin-acts">${actions.map(a => this.placeActionHtml(a, id, p.key)).join('')}</span>` : ''}
+                ${acts.length ? `<span class="place-pin-acts">${acts.join('')}</span>` : ''}
+                ${mapOpen ? this.placeCheckMapHtml(label || p.usage.display) : ''}
             </div>`;
     },
 
@@ -713,6 +777,10 @@ export const placesManagerMethods = uiModule({
                 acts.push(`<button type="button" class="place-split-one place-act">${m.splitOne}</button>`);
             }
         }
+        // "Houses in this town ›": the Houses window on the town (spec 030 §1), for a town of a numbered house;
+        // its "Family houses" line under the place's head (§5).
+        const houseTown = !opts.sub && managerHouseTowns.has(placeKey(g ? g.town : p.usage.display)) ? (g ? g.town : p.usage.display) : null;
+        if (houseTown) acts.push(this.placeTownHousesHtml(houseTown));
         const cls = ['place-row'];
         if (!geo) cls.push('place-row-unplaced');
         if (opts.sub) cls.push('place-row-sub');
@@ -732,6 +800,7 @@ export const placesManagerMethods = uiModule({
                             <span class="place-count">${this.escapeHtml(meta)}</span>
                             ${g?.unplacedCount ? `<span class="place-unplaced-tag">${this.escapeHtml(m.unplacedN(g.unplacedCount))}</span>` : ''}
                         </div>
+                        ${houseTown ? this.placeHousesHtml(houseTown) : ''}
                         <div class="place-acts">${acts.join('')}</div>
                         <div class="place-rename-form" hidden>
                             <label class="place-field-label">${m.newName}
@@ -770,7 +839,10 @@ export const placesManagerMethods = uiModule({
         const search = row.querySelector('.place-search') as HTMLElement;
         const query = row.querySelector('.place-query') as HTMLInputElement;
         const go = row.querySelector('.place-search-go') as HTMLButtonElement;
-        const run = (): void => { void this.searchPlaceFromManager(key, query.value, row); };
+        // B141: the button in its working state while the forms are asked (the run's own waits between them).
+        const run = (): void => {
+            void runBusy(go, () => this.searchPlaceFromManager(key, query.value, row), { label: strings.map.searching, timeoutMs: Infinity });
+        };
         go.onclick = run;
         query.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); run(); } };
 
@@ -783,9 +855,15 @@ export const placesManagerMethods = uiModule({
             query.select();
         };
         for (const b of own<HTMLButtonElement>('.place-remove')) b.onclick = () => this.removePlacePin(key);
-        for (const b of own<HTMLButtonElement>('.place-look')) b.onclick = () => void this.queuePlaces([key], false);
-        for (const b of own<HTMLButtonElement>('.place-check')) b.onclick = () => void this.queuePlaces([key], true);
-        for (const b of own<HTMLButtonElement>('.place-unqueue')) b.onclick = () => void this.unqueuePlaceForms([...(managerPlaces.get(key)?.variants.keys() ?? [])], [key]);
+        // A research step from the row (B147): its button works until the bridge answers, a refusal said under the row.
+        const step = (b: HTMLButtonElement, fn: (ctl: BusyCtl) => Promise<unknown>, timeoutMs = PLACES_STEP_MS): void => {
+            b.onclick = () => void runBusy(b, async ctl => { await fn(ctl); }, { label: strings.busy.sending, timeoutMs, rowOf: row });
+        };
+        for (const b of own<HTMLButtonElement>('.place-look')) step(b, ctl => this.queuePlaces([key], false, ctl));
+        for (const b of own<HTMLButtonElement>('.place-check')) step(b, ctl => this.queuePlaces([key], true, ctl));
+        for (const b of own<HTMLButtonElement>('.place-unqueue')) {
+            step(b, ctl => this.unqueuePlaceForms([...(managerPlaces.get(key)?.variants.keys() ?? [])], [key], { ctl }), PLACES_UNQUEUE_MS);
+        }
         for (const b of own<HTMLButtonElement>('.place-answer')) b.onclick = () => {
             const waiting = placesView.ids.get(key)?.waitingId;
             this.closePlacesManager();
@@ -793,6 +871,9 @@ export const placesManagerMethods = uiModule({
         };
         for (const b of own<HTMLButtonElement>('.place-keep')) b.onclick = () => this.keepPlaceLocation(key);
         for (const b of own<HTMLButtonElement>('.place-why-toggle')) b.onclick = () => this.togglePlaceWhy(row, key);
+        for (const b of own<HTMLButtonElement>('.place-checkmap-toggle')) b.onclick = () => this.togglePlaceCheckMap(row, key);
+        const checkMap = own<HTMLElement>('.place-check-map .place-mini-map')[0];
+        if (checkMap) this.drawPlaceCheckMap(checkMap, key);
         const rename = row.querySelector<HTMLButtonElement>('.place-rename-open');
         if (rename) rename.onclick = () => this.openPlaceRename(row, key);
         const split = row.querySelector('.place-split-one') as HTMLButtonElement | null;
@@ -1208,13 +1289,18 @@ export const placesManagerMethods = uiModule({
 
     /** Sweep coordinate entries nothing in the tree points at any more. Confirms
      *  with the count, then deletes via the normal mutation path (undo + audit
-     *  + Undo toast) and redraws the manager. */
+     *  + Undo toast) under the working state of the button that asked (B43: the
+     *  undo step copies the whole tree and saves it, long for a large one) and
+     *  redraws the manager. */
     async cleanOrphanPlaces(): Promise<void> {
         const count = orphanedPlaceKeys(DataManager.getData()).length;
         if (count === 0) return;
         if (!await this.showConfirm(strings.map.cleanOrphansConfirm(count), strings.danger.cleanPlacesTitle(count),
             { confirmLabel: strings.danger.cleanPlaces, variant: 'danger' })) return;
-        const removed = DataManager.clearOrphanPlaces();
+        const btn = document.getElementById('places-clean-orphans');
+        const atOnce = Object.keys(DataManager.getData().persons).length >= CLEAN_AT_ONCE_PERSONS;
+        const removed = await runHeavy(btn?.isConnected ? btn : null, () => DataManager.clearOrphanPlaces(),
+            { label: strings.map.cleaningOrphans, atOnce }) ?? 0;
         if (removed > 0) this.showToast(strings.map.cleanOrphansDone(removed));
         this.refreshPlacesManager();
     },

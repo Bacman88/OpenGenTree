@@ -14,24 +14,29 @@
  * interrupted send is simply repeated later.
  */
 
+import { allMedia } from '../media.js';
 import { researchMarkFlags } from './research-open-mark.js';
 import { DataManager } from '../data.js';
 import { TreeManager } from '../tree-manager.js';
 import { SettingsManager } from '../settings.js';
 import { StorageManager } from '../storage.js';
-import { MediaOriginal, PersonId, ResearchWriteHeld, StromData, TreeId } from '../types.js';
+import { MediaOriginal, PartnershipId, PersonId, ResearchWriteHeld, StromData, TreeId } from '../types.js';
 import { writeHeldOfCode } from '../research-write-held.js';
 import { storedResearchBridge, researchLinksEnabled, announcedResearchScheme } from '../research-device.js';
-import { parseLiveBridge, withAppVersion, researchSchemeUrl } from '../research-link.js';
+import { parseLiveBridge, withAppVersion, researchSchemeUrl, INTAKE_AUTO_FEATURE } from '../research-link.js';
+import { batchSorting, type BatchSorting } from '../batch.js';
 import { strings, getCurrentLanguage } from '../strings.js';
+import { runBusy } from './busy.js';
 import { sha256OfBlob, normalizeSha256 } from '../sha256.js';
 import {
     QueuedOriginal, Region, queueKey, fitsBudget, exifOrientation, originalTargets, uploadHeaders, mediaReplyId,
-    regionToStored, originalsBudget, DEFAULT_MEDIA_MAX_BYTES,
+    regionToStored, originalsBudget, DEFAULT_MEDIA_MAX_BYTES, takesPortraitOriginals, takesCoupleOriginals,
 } from '../originals.js';
-import { onComputer, fetchWithTimeout, bridgeFailure } from './research-ui.js';
+import { fetchWithTimeout, bridgeFailure, researchReachable } from './research-ui.js';
 import { uiModule } from './module.js';
 import { shownNameOrEmpty } from '../person-name.js';
+import { unionPhotoCaption } from '../union-photo.js';
+import type { MaterialListSnapshot } from '../material-list.js';
 
 /** Head of the file read for its EXIF orientation. */
 const EXIF_HEAD_BYTES = 256 * 1024;
@@ -47,6 +52,22 @@ const SENT_MAX = 2000;
 
 /** Why an original was not queued (the attachment keeps its preview either way). 'sent': straight to a running research. */
 export type QueueOutcome = 'queued' | 'sent' | 'known' | 'knownFilled' | 'notLinked' | 'notTaken' | 'off' | 'safari' | 'encrypted' | 'tooLarge' | 'noRoom' | 'failed' | 'refused';
+
+/**
+ * Whom a file's original goes with: a person, a source, or a couple (the
+ * original of its photo, spec 108 K2.4); `region` is a crop on it as the user
+ * saw it, `material` a file sent on purpose from the material dialog.
+ */
+export interface OriginalTarget {
+    personId?: PersonId;
+    sourceId?: string;
+    partnershipId?: PartnershipId;
+    region?: Region;
+    note?: string;
+    material?: boolean;
+    /** Material for a list of people (spec 137 §6.6): its snapshot at Send. */
+    list?: MaterialListSnapshot;
+}
 
 /** Why only the preview is in the tree (the title of "preview only"). */
 export type PreviewOnlyWhy = 'room' | 'encrypted' | 'off' | 'older' | 'safari';
@@ -92,6 +113,8 @@ let sending = false;
 /** The kick under way (callers wait for it) and whether another pass is wanted after it. */
 let kickRun: Promise<void> | null = null;
 let kickAgain = false;
+/** The next pass waits for another tab's sending to end instead of leaving it to that tab (Send now, B103). */
+let kickWait = false;
 
 /** The research's id for each hash it confirmed, per research (this browser). */
 function sentMap(researchId: string): Record<string, string> {
@@ -131,11 +154,27 @@ export function forgetOriginalsHeld(researchId: string): void {
     originalsHeld.delete(researchId);
 }
 
+/**
+ * Lists of people the research has from this page (spec 137 §6.6), by `<research id>:<list ref>`: the snapshot
+ * (its `at`) it took. A file of the same snapshot does not put the list again; a newer one does.
+ */
+const listsPut = new Map<string, string>();
+
 /** The research's id of a file it took or had (`I…`), by its SHA-256, as its bridge answered in this page. */
 const replyIds = new Map<string, string>();
 
 export function researchReplyId(sha: string): string | null {
     return replyIds.get(sha) ?? null;
+}
+
+/**
+ * Whether the research made a task for the agent of a file it took (spec 130 K1.3: `task` in its reply to
+ * a single file), by its SHA-256, as its bridge answered in this page. Not said for a file it had already.
+ */
+const replyTasks = new Map<string, boolean>();
+
+export function researchReplyTask(sha: string): boolean | undefined {
+    return replyTasks.get(sha);
 }
 
 /** What the research says it added to a file it had: a person, the note (none: nothing new). */
@@ -157,17 +196,19 @@ function noteSent(researchId: string, sha: string, id: string): void {
 /** Every original hash the tree still refers to (attachments and excerpts). */
 function referencedShas(data: StromData): Set<string> {
     const out = new Set<string>();
-    for (const p of Object.values(data.persons)) {
-        for (const a of p.attachments ?? []) {
-            const sha = normalizeSha256(a.original?.sha256);
-            if (sha) out.add(sha);
-        }
+    for (const a of allMedia(data)) {
+        const sha = normalizeSha256(a.original?.sha256);
+        if (sha) out.add(sha);
     }
     for (const s of Object.values(data.sources ?? {})) {
         for (const e of s.excerpts ?? []) {
             const sha = normalizeSha256(e.originalSha);
             if (sha) out.add(sha);
         }
+    }
+    for (const u of Object.values(data.partnerships ?? {})) {
+        const sha = u?.photo ? normalizeSha256(u.photoOriginal?.sha256) : null;
+        if (sha) out.add(sha);
     }
     return out;
 }
@@ -205,13 +246,14 @@ async function allQueued(): Promise<QueuedOriginal[]> {
 
 /**
  * Run `fn` as the only sender across tabs (Web Lock); without locks, as the
- * only one in this tab. False when another tab is sending right now.
+ * only one in this tab. False when another tab is sending right now (`wait`:
+ * after that tab's sending ends, then it runs).
  */
-async function asOnlySender(fn: () => Promise<void>): Promise<boolean> {
+async function asOnlySender(fn: () => Promise<void>, wait = false): Promise<boolean> {
     const locks = (navigator as Navigator & { locks?: LockManager }).locks;
     if (locks?.request) {
         let ran = false;
-        await locks.request('strom-originals', { ifAvailable: true }, async (lock) => {
+        await locks.request('strom-originals', wait ? {} : { ifAvailable: true }, async (lock) => {
             if (!lock) return;
             ran = true;
             await fn();
@@ -230,7 +272,7 @@ export const originalsMethods = uiModule({
      */
     researchOriginalsLink(): { treeId: TreeId; researchId: string } | null {
         const ctx = this.researchSyncLink();
-        if (!ctx || !onComputer() || !researchLinksEnabled()) return null;
+        if (!ctx || !researchReachable() || !researchLinksEnabled()) return null;
         return { treeId: ctx.treeId, researchId: ctx.link.id };
     },
 
@@ -259,7 +301,7 @@ export const originalsMethods = uiModule({
      * send it. `region` is where a crop lies on the file as the user saw it.
      */
     async queueOriginal(original: MediaOriginal, file: Blob,
-        target: { personId?: PersonId; sourceId?: string; region?: Region; note?: string; material?: boolean }): Promise<QueueOutcome> {
+        target: OriginalTarget): Promise<QueueOutcome> {
         const link = this.researchOriginalsLink();
         if (!link) return 'notLinked';
         const accepts = this.researchMediaAccepts(link.researchId);
@@ -296,11 +338,13 @@ export const originalsMethods = uiModule({
             name: original.name, mimeType: original.mimeType, bytes: file.size, blob: file,
             ...(target.personId ? { personId: target.personId } : {}),
             ...(target.sourceId ? { sourceId: target.sourceId } : {}),
+            ...(target.partnershipId ? { partnershipId: target.partnershipId } : {}),
             ...(target.region ? { region: regionToStored(target.region, original.orientation) } : {}),
             orientation: original.orientation ?? 1,
             ...(target.note ? { note: target.note.slice(0, 500) } : {}),
             // Material sent from the dialog is in no attachment: it goes anyway.
             ...(target.material ? { sendAnyway: true } : {}),
+            ...(target.list ? { list: target.list } : {}),
             addedAt: Date.now(), attempts: 0,
         };
         try {
@@ -321,6 +365,29 @@ export const originalsMethods = uiModule({
         const accepts = this.researchAcceptsOf(researchId);
         if (!accepts?.media) return null;
         return { maxBytes: accepts.mediaMaxBytes ?? DEFAULT_MEDIA_MAX_BYTES, region: accepts.mediaRegion };
+    },
+
+    /** A portrait's new file has its original sent to this research (takesPortraitOriginals, spec 108 K2.4). */
+    researchTakesPortraitOriginals(researchId: string): boolean {
+        return takesPortraitOriginals(this.researchAcceptsOf(researchId), this.researchStatusOf(researchId)?.features);
+    },
+
+    /** A couple's photo has its original sent to this research (takesCoupleOriginals, spec 108 K2.4). */
+    researchTakesCoupleOriginals(researchId: string): boolean {
+        return takesCoupleOriginals(this.researchAcceptsOf(researchId), this.researchStatusOf(researchId)?.features);
+    },
+
+    /**
+     * The original of a photo chosen for a portrait or a couple (spec 108 K2.4),
+     * hashed before it is shrunk — only when the open tree's research keeps it
+     * (researchTakesPortraitOriginals / researchTakesCoupleOriginals); else null,
+     * nothing computed, as before.
+     */
+    async preparePhotoOriginal(file: Blob, name: string, kind: 'portrait' | 'couple'): Promise<MediaOriginal | null> {
+        const link = this.researchOriginalsLink();
+        if (!link) return null;
+        const takes = kind === 'couple' ? this.researchTakesCoupleOriginals(link.researchId) : this.researchTakesPortraitOriginals(link.researchId);
+        return takes ? this.prepareOriginal(file, name) : null;
     },
 
 
@@ -421,7 +488,7 @@ export const originalsMethods = uiModule({
      * queue (the row then says "preview only" quietly). An older research is
      * not told: its line sits by the Attachments heading.
      */
-    noteOriginalOutcome(outcome: QueueOutcome, bytes: number, target: { personId?: PersonId; sourceId?: string }): void {
+    noteOriginalOutcome(outcome: QueueOutcome, bytes: number, target: Pick<OriginalTarget, 'personId' | 'sourceId' | 'partnershipId'>): void {
         const link = this.researchOriginalsLink();
         if (!link) return;
         const m = strings.media;
@@ -433,8 +500,8 @@ export const originalsMethods = uiModule({
         let reason: string = outcome;
         let say = reasons[outcome];
         if (outcome === 'queued' && !originalTargets(target, DataManager.getData()).ready) {
-            reason = 'noId';
-            say = () => ({ text: m.queuedNoIdToast });
+            reason = target.partnershipId ? 'noCoupleId' : 'noId';
+            say = () => ({ text: target.partnershipId ? m.queuedNoIdCoupleToast : m.queuedNoIdToast });
         }
         if (!say) return;
         const key = `strom-media-notice:${link.treeId}:${reason}`;
@@ -444,6 +511,18 @@ export const originalsMethods = uiModule({
         } catch { /* no storage: said every time */ }
         const { text, action } = say();
         this.showToast(text, 8000, { closable: true, ...(action ? { action } : {}) });
+    },
+
+    /**
+     * How files sent to this research are sorted (spec 130 K1.3), as at the end of a batch: `older` a research
+     * without `intake.auto` (each file sent makes a task for the agent, as always), `auto` its setting on,
+     * `manual` off — the files wait in Materials until Sort with the agent…. `tasked`: what the replies to the
+     * files just sent said (a task made or not); they decide before `/status.intake`.
+     */
+    researchIntakeSorting(researchId: string, tasked: readonly boolean[] = []): BatchSorting {
+        const status = this.researchStatusOf(researchId);
+        return batchSorting(!!status?.features?.includes(INTAKE_AUTO_FEATURE), status?.intake?.auto,
+            tasked.length ? { sort: tasked.some(Boolean) } : null);
     },
 
     /** The open tree's research takes originals, or says it does not (the line by the Attachments heading). */
@@ -495,7 +574,7 @@ export const originalsMethods = uiModule({
             : line.days >= 3 ? `${q.staleTitle(line.days)} · ${q.staleSub(line.n, formatBytesShort(line.bytes))}`
             : full ? `${q.fullTitle} · ${q.fullSub(formatBytesShort(line.bytes), formatBytesShort(lastBudget))}`
             : q.summary(line.n, formatBytesShort(line.bytes));
-        const icon = sendingNow ? '<span class="media-spinner" aria-hidden="true"></span>'
+        const icon = sendingNow ? '<i class="busy-spin s12" aria-hidden="true"></i>'
             : warn ? '<span class="media-warn-dot" aria-hidden="true"></span>' : '<span class="media-ring" aria-hidden="true"></span>';
         return `<div class="research-sync-line2${warn ? ' is-warn' : ''}">${icon}`
             + `<span class="research-sync-line2-text">${esc(text)}</span>`
@@ -552,6 +631,8 @@ export const originalsMethods = uiModule({
             if (r.treeId !== openTree) return TreeManager.getTreeMetadata(r.treeId)?.name ?? '';
             const person = r.personId ? data.persons[r.personId] : undefined;
             const source = r.sourceId ? data.sources?.[r.sourceId] : undefined;
+            const union = r.partnershipId ? data.partnerships?.[r.partnershipId] : undefined;
+            if (union) return unionPhotoCaption(data, union);
             return person ? shownNameOrEmpty(person) : source?.title ?? '';
         };
         const since = (ms: number): string => new Date(ms).toLocaleDateString(getCurrentLanguage(), { day: 'numeric', month: 'numeric' })
@@ -591,7 +672,12 @@ export const originalsMethods = uiModule({
         row.querySelector('.media-queue-discard-all')?.addEventListener('click', () => { void this.discardAllOriginals(); });
         row.querySelector('.media-queue-undo-btn')?.addEventListener('click', () => { void this.undoDiscardOriginal(); });
         row.querySelector<HTMLButtonElement>('.media-queue-send')?.addEventListener('click', (e) => {
-            if ((e.currentTarget as HTMLElement).dataset.up) void this.researchOriginalsKick().then(() => this.renderOriginalsQueueRow());
+            const btn = e.currentTarget as HTMLElement;
+            // B103: the button's working state until the bridge took the originals (a second click does nothing).
+            if (btn.dataset.up) {
+                void runBusy(btn, () => this.researchOriginalsKick(true), { label: strings.busy.sending, kind: 'write', rowOf: row })
+                    .then(() => this.renderOriginalsQueueRow());
+            }
             else this.researchSyncAction('startResearch');
         });
     },
@@ -694,7 +780,7 @@ export const originalsMethods = uiModule({
      * research has it now.
      */
     async sendOriginalNow(link: { treeId: TreeId; researchId: string }, original: MediaOriginal, file: Blob,
-        target: { personId?: PersonId; sourceId?: string; region?: Region; note?: string; material?: boolean }): Promise<boolean> {
+        target: OriginalTarget): Promise<boolean> {
         // Material: tried whenever the last answer was "up" (a failure leaves it to the queue).
         if (!(target.material ? this.researchBridgeUp(link.researchId) : this.researchBridgeFresh(link.researchId))) return false;
         const bridge = parseLiveBridge(storedResearchBridge(link.researchId)?.base);
@@ -704,13 +790,15 @@ export const originalsMethods = uiModule({
             name: original.name, mimeType: original.mimeType, bytes: file.size, blob: file,
             ...(target.personId ? { personId: target.personId } : {}),
             ...(target.sourceId ? { sourceId: target.sourceId } : {}),
+            ...(target.partnershipId ? { partnershipId: target.partnershipId } : {}),
             ...(target.region ? { region: regionToStored(target.region, original.orientation) } : {}),
             orientation: original.orientation ?? 1,
             ...(target.note ? { note: target.note.slice(0, 500) } : {}),
+            ...(target.list ? { list: target.list } : {}),
             addedAt: Date.now(), attempts: 0,
         };
         const targets = originalTargets(rec, DataManager.getData());
-        if (!targets.ready) return false;
+        if (!targets.ready || (rec.partnershipId && !this.researchTakesCoupleOriginals(link.researchId))) return false;
         // Material goes even when the research has the file (its note and person with it); it says "known" then.
         const result = await this.sendOneOriginal(bridge.base, rec,
             { ...targets, region: this.researchMediaAccepts(link.researchId)?.region ?? false }, { force: !!target.material });
@@ -724,13 +812,17 @@ export const originalsMethods = uiModule({
      * the bridge answers. Called when a file is queued and after each answer
      * of the bridge.
      */
-    researchOriginalsKick(): Promise<void> {
+    researchOriginalsKick(wait = false): Promise<void> {
+        // `wait` (Send now): another tab's sending is waited for, then what is left goes from here.
+        if (wait) kickWait = true;
         // A pass under way: one more after it for what was queued meanwhile; the caller waits for both.
         if (kickRun) { kickAgain = true; return kickRun; }
         kickRun = (async () => {
             do {
                 kickAgain = false;
-                await this.researchOriginalsKickOnce();
+                const w = kickWait;
+                kickWait = false;
+                await this.researchOriginalsKickOnce(w);
             } while (kickAgain);
         })().finally(() => { kickRun = null; });
         return kickRun;
@@ -753,7 +845,7 @@ export const originalsMethods = uiModule({
         return null;
     },
 
-    async researchOriginalsKickOnce(): Promise<void> {
+    async researchOriginalsKickOnce(wait = false): Promise<void> {
         if (sending) return;
         const link = this.researchOriginalsLink();
         if (!link || !this.researchMediaAccepts(link.researchId)) return;
@@ -800,8 +892,9 @@ export const originalsMethods = uiModule({
                         queuedAt.delete(key);
                         continue;
                     }
-                    // A person or source the research does not know yet: after the next send.
-                    if (!targets.ready) continue;
+                    // A person or source the research does not know yet: after the next send. A couple's original
+                    // only to a research that takes one (it may have gone back to an older version meanwhile).
+                    if (!targets.ready || (rec.partnershipId && !this.researchTakesCoupleOriginals(link.researchId))) continue;
                     sendingKey = key;
                     this.renderAttachmentsList();
                     this.refreshResearchSyncUi();
@@ -821,7 +914,7 @@ export const originalsMethods = uiModule({
                     if (sendRun) { sendRun.done++; sendRun.bytes += rec.bytes; }
                     changed = true;
                 }
-            });
+            }, wait);
         } catch (err) {
             console.warn('Sending originals failed', err);
         } finally {
@@ -856,7 +949,7 @@ export const originalsMethods = uiModule({
      * large, hash mismatch), 'retry' (try again later) or 'down' (the bridge
      * does not answer — stop for now).
      */
-    async sendOneOriginal(base: string, rec: QueuedOriginal, targets: { person?: string; source?: string; region?: boolean },
+    async sendOneOriginal(base: string, rec: QueuedOriginal, targets: { person?: string; source?: string; family?: string; region?: boolean },
         opts: { force?: boolean } = {}): Promise<string | 'refused' | 'retry' | 'down' | 'full'> {
         const url = `${base}/media/${rec.sha256}`;
         refusedReplies.delete(rec.sha256);
@@ -875,19 +968,38 @@ export const originalsMethods = uiModule({
                 return 'down';
             }
         }
+        // Material for a list (spec 137 §6.6): the list goes first, once per snapshot.
+        let list = rec.list;
+        if (list) {
+            const put = await this.putMaterialList(base, rec.researchId, list);
+            if (put === 'down') return 'down';
+            // Refused (a list the research cannot take): the file goes as before, with its person alone.
+            if (put === 'refused') list = undefined;
+        }
         const headBefore = await this.researchHeadBeforeWrite(rec.researchId);
         const ctl = typeof AbortController === 'function' ? new AbortController() : null;
         const timer = ctl ? setTimeout(() => ctl.abort(), Math.max(PUT_MIN_TIMEOUT_MS, rec.bytes / 2000)) : null;
         try {
-            const res = await fetch(withAppVersion(url), {
+            const send = (): Promise<Response> => fetch(withAppVersion(url), {
                 method: 'PUT',
                 mode: 'cors',
                 credentials: 'omit',
                 cache: 'no-store',
-                headers: uploadHeaders(rec, targets),
+                headers: uploadHeaders(rec, targets, list),
                 body: rec.blob,
                 signal: ctl?.signal,
             });
+            let res = await send();
+            // The bridge no longer has the list (`404 media.no-list`): the list again, then the file once more.
+            if (res.status === 404 && list) {
+                const lost = await res.clone().json().catch(() => null) as Record<string, unknown> | null;
+                if (lost?.code === 'media.no-list') {
+                    const again = await this.putMaterialList(base, rec.researchId, list, true);
+                    if (again === 'down') return 'down';
+                    if (again === 'refused') list = undefined;
+                    res = await send();
+                }
+            }
             if (res.ok) {
                 const body = await res.json().catch(() => null) as Record<string, unknown> | null;
                 // The research's new head is this write's own (a file, not the tree): the tree stays in step with it.
@@ -900,6 +1012,8 @@ export const originalsMethods = uiModule({
                     const note = added?.note === true;
                     if (person || note) knownAdded.set(rec.sha256, { person, note });
                 }
+                if (body && typeof body.known !== 'string') replyTasks.set(rec.sha256, body.task !== undefined && body.task !== null && body.task !== false);
+                else replyTasks.delete(rec.sha256);
                 const replyId = mediaReplyId(body);
                 if (replyId) replyIds.set(rec.sha256, replyId);
                 return replyId ?? 'ok';
@@ -935,5 +1049,47 @@ export const originalsMethods = uiModule({
         } finally {
             if (timer) clearTimeout(timer);
         }
+    },
+
+    /**
+     * The list of a material's files (spec 137 §6.6): `PUT <token>/lists/<ref>` with its snapshot, once per
+     * snapshot and research in this page (`force`: again, the bridge lost it). 'refused': the research will not
+     * take it (400 / 413 / 403, or a bridge without lists); 'down': not now (no answer, busy, held).
+     */
+    async putMaterialList(base: string, researchId: string, list: MaterialListSnapshot, force = false): Promise<'ok' | 'refused' | 'down'> {
+        const key = `${researchId}:${list.ref}`;
+        if (!force && listsPut.get(key) === list.body.at) return 'ok';
+        const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = ctl ? setTimeout(() => ctl.abort(), PUT_MIN_TIMEOUT_MS) : null;
+        try {
+            const res = await fetch(withAppVersion(`${base}/lists/${encodeURIComponent(list.ref)}`), {
+                method: 'PUT',
+                mode: 'cors',
+                credentials: 'omit',
+                cache: 'no-store',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(list.body),
+                signal: ctl?.signal,
+            });
+            if (res.ok) {
+                listsPut.set(key, list.body.at);
+                return 'ok';
+            }
+            if (res.status === 409 || res.status === 503 || res.status === 507 || res.status >= 500) return 'down';
+            console.warn(`Strom Research refused the list ${list.ref} (HTTP ${res.status})`);
+            return 'refused';
+        } catch {
+            return 'down';
+        } finally {
+            if (timer) clearTimeout(timer);
+        }
+    },
+
+    /** The list before the dialog's files, straight to a running research ('down': not running now, the files wait). */
+    async putMaterialListNow(researchId: string, list: MaterialListSnapshot): Promise<'ok' | 'refused' | 'down'> {
+        if (!this.researchBridgeUp(researchId)) return 'down';
+        const bridge = parseLiveBridge(storedResearchBridge(researchId)?.base);
+        if (!bridge) return 'down';
+        return this.putMaterialList(bridge.base, researchId, list);
     },
 });

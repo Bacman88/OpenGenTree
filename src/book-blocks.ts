@@ -9,25 +9,35 @@
  * person's lineage is not mentioned under initials or hidden names (§3.4).
  */
 
-import { Partnership, PartnershipId, Person, PersonId, Source, StromData, Story, personSourceIds } from './types.js';
+import { unionSign } from './union-sign.js';
+import { Partnership, PartnershipId, Person, PersonId, Source, StromData, Story } from './types.js';
+import { personSourceIds } from './model-values.js';
 import { PrivacyMode } from './privacy.js';
 import { getStringsForLang } from './strings.js';
-import { formatFlexDate, parseFlexDate, yearOf } from './dates.js';
+import { sourceEntryText, sourcePlaceParts } from './source-location.js';
+import { formatFlexDate, joinYearSpans, lifeYears, parseFlexDate, shownYear, widenYearSpan, yearOf, yearSpanOf, yearSpanText, type YearSpan } from './dates.js';
+import { marriageOrderFrom, unionsInOrder } from './marriage-order.js';
 import { sortCoupleEvents } from './events.js';
-import { shownNameOrEmpty } from './person-name.js';
+import { CitationRef, shownCitationsOn } from './citation-order.js';
+import { shownGivenOrSurname, shownNameOrEmpty } from './person-name.js';
 import { feminineFormIn, isGapOnlyName } from './surnames.js';
 import { INDEX_UNCERTAIN, TRANSCRIPTION_GAP, indexLetter, orderIndexKeys } from './family-pages.js';
 import { safeHttpUrl } from './validation.js';
 import { proseHtml, coupleStoryYears } from './story-text.js';
+import { nameSourceCodes, storyBasisSourceIds } from './story-sources.js';
 import { marriedInto, placeSpans, Rod, RodId, rodGenerations, rodNameForms, rodPlaceSpans, sortByBirth } from './lineage.js';
 import { placeKey } from './places.js';
+import { personMedia } from './media.js';
 import {
     PERSON_PAGE_ALL_GROUPS, PersonPageContext, PersonPageOptions, ProtectedPersonPageTree,
-    cleanWorkNote, personBookChartHtml, personBookClipsHtml, personBookResearchHtml, personBookTimelineHtml, personPageDate,
+    cleanWorkNote, personBookChartHtml, personBookClipsHtml, personBookMaterialsHtml, personBookResearchHtml, personBookTimelineHtml, personPageDate,
     preparePersonPageData, stripResearchIds,
 } from './person-page.js';
 import { BookChapter, BookModel } from './book-model.js';
+import { familyTogetherEvents, familyTogetherLineHtml, familyTogetherNote, sharedIndexOf } from './shared-with-line.js';
 import { BookDetail, BookLang, BookParts } from './book-options.js';
+import { houseLabel, type HouseFact, type HouseNumber, type TreeHouse } from './houses.js';
+import type { HouseOutput } from './house-privacy.js';
 
 export type BookMode = 'book' | 'app' | 'file';
 /**
@@ -65,6 +75,12 @@ export class BookSourceNumbers {
 
     citeAll(ids: readonly string[] | undefined): string {
         return [...new Set(ids ?? [])].map(id => this.cite(id)).join('');
+    }
+
+    /** The markers of a fact's citations in the order shown (spec 095 K1.1: the main citation, the event's record first). */
+    citeAt(holder: Person | Partnership, ref: CitationRef, ids: readonly string[] | undefined): string {
+        if (!ids?.length) return '';
+        return this.citeAll(shownCitationsOn({ sources: this.catalog }, holder, ref, ids));
     }
 
     /** The sources a chapter cited, in the order of their numbers. */
@@ -109,12 +125,25 @@ export interface BookCtx {
     tree: StromData;
     /** Living people, judged before protection. */
     living: ReadonlySet<PersonId>;
+    /** People of the last ~100 years kept to their name and role (a book of a house, spec 030 K1.4a). */
+    recent?: ReadonlySet<PersonId>;
+    /**
+     * People a package protects before the book sees the tree (the gift's book is built under Full details over
+     * the package's protected data): their records say nothing in a period, as a protected living person's
+     * (spec 166 B1, B2).
+     */
+    periodHidden?: ReadonlySet<PersonId>;
     model: BookModel;
     sources: BookSourceNumbers;
     now: Date;
     /** A person's history layer (the research's), as the person page gets it. */
     personHistory?: (personId: PersonId) => PersonPageContext['history'];
     extras?: BookStoryExtras;
+    /**
+     * The houses of the book's Houses chapter with a story there that a person lived in (spec 145 T4): links under
+     * the person's story; none without the chapter.
+     */
+    storyHouses?: (personId: PersonId) => readonly { href: string; label: string }[];
     /** People described in full so far: person → the chapter. */
     described: Map<PersonId, number>;
     /** The protected tree as the person page's helpers take it. */
@@ -162,14 +191,9 @@ export function bookName(ctx: BookCtx, id: PersonId | undefined | null): string 
     return esc(p && !p.isPlaceholder ? shownNameOrEmpty(p) || '?' : '?');
 }
 
-/** "1824–1890", "* 1952", "† 1890" or ''. */
+/** "1824–1890", "~1880–1921", "* 1952", "† <1890" or '' (plain text): the years with their uncertainty (spec 166 C19). */
 export function bookYears(p: Person | undefined): string {
-    if (!p) return '';
-    const b = yearOf(p.birthDate), d = yearOf(p.deathDate);
-    if (b !== null && d !== null) return `${b}–${d}`;
-    if (b !== null) return `* ${b}`;
-    if (d !== null) return `† ${d}`;
-    return '';
+    return p ? lifeYears(p.birthDate, p.deathDate) : '';
 }
 
 /** A founder's year as the overview writes it: "1810", "asi 1810" for an approximate date or a span, '' without a date. */
@@ -189,7 +213,12 @@ export function founderNote(ctx: BookCtx, id: PersonId): string {
 
 /** A living person under a privacy other than full: no details. */
 function shielded(ctx: BookCtx, id: PersonId): boolean {
-    return ctx.living.has(id) && ctx.privacy !== 'full';
+    return (ctx.living.has(id) && ctx.privacy !== 'full') || !!ctx.recent?.has(id);
+}
+
+/** Do the person's records stay out of a period (shielded, or protected by the package the book is part of)? */
+function periodShielded(ctx: BookCtx, id: PersonId): boolean {
+    return shielded(ctx, id) || !!ctx.periodHidden?.has(id);
 }
 
 /** May the person's lineage be named (§3.4: not for the living under initials or hidden names)? */
@@ -284,12 +313,12 @@ function couple(ctx: BookCtx, u: Partnership): PersonId[] {
     return ids.sort((a, b) => (ctx.tree.persons[a].gender === 'female' ? 1 : 0) - (ctx.tree.persons[b].gender === 'female' ? 1 : 0));
 }
 
-/** "{first name} and {first name}" from the protected tree, escaped (the book window's side contents). */
+/** "{first name} and {first name}" from the protected tree, escaped (the book window's side contents): the shown given names (spec 166 C20). */
 export function pairFirstNames(ctx: BookCtx, u: Partnership): string {
     const ids = couple(ctx, u);
     const first = (id: PersonId): string => {
         const p = ctx.tree.persons[id];
-        return esc(p?.firstName?.trim() || p?.lastName?.trim() || '?');
+        return esc(p ? shownGivenOrSurname(p) : '?');
     };
     return ids.length ? ids.map(first).join(` ${esc(T(ctx).book.and)} `) : '?';
 }
@@ -309,17 +338,18 @@ function placesHtml(ctx: BookCtx, rod: Rod): string {
     const spans = rodPlaceSpans(ctx.model.index, rod.id, id => shielded(ctx, id));
     if (!spans.length) return '';
     const shown = spans.slice(0, 6);
-    const lo = Math.min(...shown.map(s => s.from));
-    const hi = Math.max(...shown.map(s => s.to));
+    // The axis's ends as the records say them: "~1798" (spec 166 C19).
+    const ends = joinYearSpans(shown)!;
+    const lo = ends.from, hi = ends.to;
     const w = Math.max(1, hi - lo);
     const rows = shown.map(s => {
         const left = ((s.from - lo) / w) * 100;
         const width = Math.max(1.5, ((s.to - s.from) / w) * 100);
-        return `<div class="book-place"><span>${esc(s.name)}</span><span class="book-place-axis"><span class="book-place-bar" style="left:${left.toFixed(1)}%;width:${Math.min(100 - left, width).toFixed(1)}%" title="${s.from}–${s.to}"></span></span>`
+        return `<div class="book-place"><span>${esc(s.name)}</span><span class="book-place-axis"><span class="book-place-bar" style="left:${left.toFixed(1)}%;width:${Math.min(100 - left, width).toFixed(1)}%" title="${esc(yearSpanText(s))}"></span></span>`
             + `<span class="book-place-n">${esc(B.placePersons(s.persons))}</span></div>`;
     }).join('');
     const more = spans.length > 6 ? `<p class="book-muted">${esc(B.morePlaces(spans.length - 6))}</p>` : '';
-    return `<div class="book-places"><h3 class="book-sub">${esc(B.wherePlaces)}</h3>${rows}<div class="book-place-years"><span>${lo}</span><span>${hi}</span></div>${more}</div>`;
+    return `<div class="book-places"><h3 class="book-sub">${esc(B.wherePlaces)}</h3>${rows}<div class="book-place-years"><span>${esc(ends.fromLabel ?? String(lo))}</span><span>${esc(ends.toLabel ?? String(hi))}</span></div>${more}</div>`;
 }
 
 /** The male line as cards by generation, only when it fits the page (max 4 generations of at most 5 cards). */
@@ -357,7 +387,8 @@ export function rodOverviewHtml(rod: Rod, ctx: BookCtx, page: { title?: string }
         }
         rows.push([B.founder[gKey(founder)], `${bookName(ctx, rod.founderId)}${bits.length ? ` (${esc(bits.join(', '))})` : ''}`]);
     }
-    if (rod.period) rows.push([B.period, esc(B.periodValue(rod.period.from, rod.period.to))]);
+    const period = rodPeriodShown(rod, ctx);
+    if (period) rows.push([B.period, esc(B.periodValue(yearSpanText(period)))]);
     if (rodShown(ctx, rod.founderId)) {
         const forms = rod.forms.length ? rod.forms : [rod.surname];
         let text = esc(forms.join(', '));
@@ -420,10 +451,12 @@ export function rodLineageHtml(rod: Rod, ctx: BookCtx, opts: { breakBefore?: boo
         const gen = ctx.model.rodGeneration(id);
         const name = bookName(ctx, id);
         const years = esc(bookYears(p));
-        const own = p.partnerships.filter(uid => families.has(uid)).map(uid => ctx.tree.partnerships[uid]).filter((u): u is Partnership => !!u);
+        // The member's families in the order of the marriages (spec 152), as the tree before protection has it (C16).
+        const own = unionsInOrder(ctx.tree, id, index.data).filter(uid => families.has(uid)).map(uid => ctx.tree.partnerships[uid])
+            .filter((u): u is Partnership => !!u);
         if (!own.length && diedYoung(p)) {
             const parent = index.lineParent.get(id) ?? null;
-            const item = `${esc(p.firstName?.trim() || shownNameOrEmpty(p) || '?')} ${years}`;
+            const item = `${esc(shownGivenOrSurname(p))} ${years}`;
             if (young && young.parent === parent && young.gen === gen) young.items.push(item);
             else { flushYoung(); young = { gen, parent, items: [item] }; }
             continue;
@@ -433,13 +466,13 @@ export function rodLineageHtml(rod: Rod, ctx: BookCtx, opts: { breakBefore?: boo
             const marr = own.map(u => {
                 const other = u.person1Id === id ? u.person2Id : u.person1Id;
                 const op = person(ctx, other);
-                const y = yearOf(u.startDate);
+                const y = shownYear(u.startDate);
                 const otherRod = other && rodShown(ctx, other) ? birthRodNamed(ctx, other) : null;
                 const rodTxt = otherRod && otherRod !== rod.id ? ` ${esc(B.spouseRod(rodLabelOf(ctx, otherRod)))}` : '';
                 // An unknown partner is left out (no "⚭ ?"); the wedding year alone still says there was one.
                 const known = !!op && !op.isPlaceholder;
-                if (!known && y === null) return '';
-                return `<span class="book-marr">⚭ ${[y !== null ? String(y) : '', known ? `${bookName(ctx, other)}${rodTxt}` : ''].filter(Boolean).join(' ')}</span>`;
+                if (!known && !y) return '';
+                return `<span class="book-marr">${unionSign(u)} ${[esc(y), known ? `${bookName(ctx, other)}${rodTxt}` : ''].filter(Boolean).join(' ')}</span>`;
             }).join('');
             const ch = ctx.model.chapterOf.get(own[0].id);
             rows.push(row(gen, `<span class="is-family">${name}${years ? ` ${years}` : ''}</span>${marr}`, ch ? chapterRef(ctx, ch.no) : ''));
@@ -465,6 +498,14 @@ const CONFLICT_FACTS: Record<'birth' | 'baptism' | 'death' | 'burial', string[]>
     birth: ['BIRT'], baptism: ['CHR', 'BAPM'], death: ['DEAT'], burial: ['BURI', 'CREM'],
 };
 
+/**
+ * A dot of the evidence mark, drawn (full, half, empty) at one size: the glyph ◐ comes from a fallback font
+ * larger than ● and ○.
+ */
+function bookDot(kind: 'full' | 'half' | 'empty'): string {
+    return `<span class="book-dot book-dot-${kind}" aria-hidden="true"></span>`;
+}
+
 /** The evidence mark after a fact (§5.8): ● documented / ◐ conflict: {value} in P{n} / ○ not documented. */
 function evidenceMark(ctx: BookCtx, p: Person, fact: keyof typeof CONFLICT_FACTS, status: string | undefined, sourceIds: readonly string[] | undefined, shown: string): string {
     if (!ctx.research) return '';
@@ -475,15 +516,15 @@ function evidenceMark(ctx: BookCtx, p: Person, fact: keyof typeof CONFLICT_FACTS
         const sid = (other?.sourceIds ?? []).find(id => !!ctx.sources.source(id));
         const marker = sid ? ctx.sources.cite(sid).replace(/<[^>]*>/g, '') : '';
         const value = other ? stripResearchIds(other.value).text.trim() : '';
-        return `<span class="book-mark">◐ ${esc(B.evidence.conflict(value, marker || '?'))}</span>`;
+        return `<span class="book-mark">${bookDot('half')}${esc(B.evidence.conflict(value, marker || '?'))}</span>`;
     }
     const sourced = (sourceIds ?? []).some(id => !!ctx.sources.source(id));
     return status === 'proven' || sourced
-        ? `<span class="book-mark">● ${esc(B.evidence.proven)}</span>`
-        : `<span class="book-mark">○ ${esc(B.evidence.unproven)}</span>`;
+        ? `<span class="book-mark">${bookDot('full')}${esc(B.evidence.proven)}</span>`
+        : `<span class="book-mark">${bookDot('empty')}${esc(B.evidence.unproven)}</span>`;
 }
 
-function factsHtml(ctx: BookCtx, p: Person): string {
+function factsHtml(ctx: BookCtx, p: Person, skipShares?: ReadonlySet<string>): string {
     const S = T(ctx);
     const P = S.personPage;
     const g = gKey(p);
@@ -492,48 +533,63 @@ function factsHtml(ctx: BookCtx, p: Person): string {
         [personPageDate(date, ctx.lang), place?.trim() ?? ''].filter(Boolean).map(esc).join(', ');
     if (p.birthDate || p.birthPlace) {
         const shown = where(p.birthDate, p.birthPlace);
-        rows.push([P.born[g], shown + ctx.sources.citeAll(p.birthSourceIds) + evidenceMark(ctx, p, 'birth', p.birthStatus, p.birthSourceIds, shown)]);
+        rows.push([P.born[g], shown + ctx.sources.citeAt(p, { personId: p.id, fact: 'birth' }, p.birthSourceIds) + evidenceMark(ctx, p, 'birth', p.birthStatus, p.birthSourceIds, shown)]);
     }
     const events = p.events ?? [];
     const bapt = events.find(e => e.type === 'baptism' && (e.date || e.place));
     if (bapt && bapt.date !== p.birthDate) {
         const shown = where(bapt.date, bapt.place);
-        rows.push([P.baptised[g], shown + ctx.sources.citeAll(bapt.sourceIds) + evidenceMark(ctx, p, 'baptism', bapt.status, bapt.sourceIds, shown)]);
+        rows.push([P.baptised[g], shown + ctx.sources.citeAt(p, { personId: p.id, eventId: bapt.id }, bapt.sourceIds) + evidenceMark(ctx, p, 'baptism', bapt.status, bapt.sourceIds, shown)]);
     }
     if (p.deathDate || p.deathPlace) {
         const shown = where(p.deathDate, p.deathPlace);
-        rows.push([P.died[g], shown + ctx.sources.citeAll(p.deathSourceIds) + evidenceMark(ctx, p, 'death', p.deathStatus, p.deathSourceIds, shown)]);
+        rows.push([P.died[g], shown + ctx.sources.citeAt(p, { personId: p.id, fact: 'death' }, p.deathSourceIds) + evidenceMark(ctx, p, 'death', p.deathStatus, p.deathSourceIds, shown)]);
     }
     const burial = events.find(e => e.type === 'burial' && (e.date || e.place));
     if (burial) {
         const shown = where(burial.date, burial.place);
-        rows.push([S.events.types.burial, shown + ctx.sources.citeAll(burial.sourceIds) + evidenceMark(ctx, p, 'burial', burial.status, burial.sourceIds, shown)]);
+        rows.push([S.events.types.burial, shown + ctx.sources.citeAt(p, { personId: p.id, eventId: burial.id }, burial.sourceIds) + evidenceMark(ctx, p, 'burial', burial.status, burial.sourceIds, shown)]);
     }
     const jobs = events.filter(e => e.type === 'occupation').map(e => {
         const what = stripResearchIds(e.note?.trim() ?? '').text.trim();
-        const y = yearOf(e.date);
-        return what ? `${esc(what)}${y !== null ? ` (${y})` : ''}${ctx.sources.citeAll(e.sourceIds)}` : '';
+        const y = shownYear(e.date);
+        return what ? `${esc(what)}${y ? ` (${esc(y)})` : ''}${ctx.sources.citeAt(p, { personId: p.id, eventId: e.id }, e.sourceIds)}` : '';
     }).filter(Boolean);
     if (jobs.length) rows.push([P.occupation, jobs.join(', ')]);
     const homes = events.filter(e => e.type === 'residence' && e.place?.trim()).map(e => {
-        const y = yearOf(e.date);
-        return `${esc(e.place!.trim())}${y !== null ? ` (${y})` : ''}${ctx.sources.citeAll(e.sourceIds)}`;
+        const y = shownYear(e.date);
+        return `${esc(e.place!.trim())}${y ? ` (${esc(y)})` : ''}${ctx.sources.citeAt(p, { personId: p.id, eventId: e.id }, e.sourceIds)}`;
     });
     if (homes.length) rows.push([S.events.types.residence, homes.join(', ')]);
+    // A census, military service, naturalization (spec 166 B-N3): "place (year)", else the note, else the year, as a home;
+    // not one the family's "Family together" block tells (spec 085 §2h).
+    for (const type of ['census', 'military', 'naturalization'] as const) {
+        const items = events.filter(e => e.type === type && !(e.shareId && skipShares?.has(e.shareId))).map(e => {
+            const what = e.place?.trim() || stripResearchIds(e.note?.trim() ?? '').text.trim();
+            const y = shownYear(e.date);
+            // A note that names the year already ("Served in France in 1918") is not followed by it again.
+            const text = what ? `${esc(what)}${y && !what.includes(y) ? ` (${esc(y)})` : ''}` : y ? esc(y) : '';
+            return text ? `${text}${ctx.sources.citeAt(p, { personId: p.id, eventId: e.id }, e.sourceIds)}` : '';
+        }).filter(Boolean);
+        if (items.length) rows.push([S.events.types[type], items.join(', ')]);
+    }
     return rows.length ? `<dl class="book-grid">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join('')}</dl>` : '';
 }
 
 function pageOptions(ctx: BookCtx, id: PersonId): PersonPageOptions {
     return {
         personId: id, lang: ctx.lang, mode: 'print', links: 'plain',
-        groups: { ...PERSON_PAGE_ALL_GROUPS, history: ctx.parts.history, childEvents: false, excerpts: ctx.parts.media, materials: false, pdf: false, research: ctx.research },
+        groups: { ...PERSON_PAGE_ALL_GROUPS, history: ctx.parts.history, childEvents: false, excerpts: ctx.parts.media, materials: ctx.parts.materials, pdf: ctx.parts.materials, research: ctx.research },
         privacy: ctx.privacy, toggles: { history: ctx.parts.history, childEvents: false },
         research: ctx.parts.history || ctx.research, now: ctx.now, chartWidth: BOOK_TEXT_WIDTH,
     };
 }
 
 /** One person of a family, by the detail (§4.4); a person described before gets a reference to that chapter. */
-export function personBookHtml(id: PersonId, ctx: BookCtx, opts: { chapter: number; fromRod?: { label: string; chapter?: number } } = { chapter: 0 }): string {
+export function personBookHtml(
+    id: PersonId, ctx: BookCtx,
+    opts: { chapter: number; fromRod?: { label: string; chapter?: number }; skipShares?: ReadonlySet<string> } = { chapter: 0 },
+): string {
     const B = T(ctx).book;
     const p = person(ctx, id);
     if (!p || p.isPlaceholder) return '';
@@ -546,13 +602,19 @@ export function personBookHtml(id: PersonId, ctx: BookCtx, opts: { chapter: numb
     ctx.described.set(id, opts.chapter);
     const from = opts.fromRod && rodShown(ctx, id)
         ? ` <span class="book-from">· ${esc(B.fromRod(opts.fromRod.label))}${opts.fromRod.chapter ? `, ${chapterRef(ctx, opts.fromRod.chapter)}` : ''}</span>` : '';
-    const h3 = `<h3>${head}${shielded(ctx, id) ? '' : ctx.sources.citeAll(p.sourceIds)}${from}</h3>`;
+    const h3 = `<h3>${head}${shielded(ctx, id) ? '' : ctx.sources.citeAt(p, { personId: p.id }, p.sourceIds)}${from}</h3>`;
     if (shielded(ctx, id)) return `<section class="book-person">${h3}</section>`;
     const parts: string[] = [h3];
+    // Other spellings, an alias, the name after the farm, under the name as on the person page (spec 166 C21);
+    // a protected living person has none (the privacy took them).
+    const aka = (p.nameVariants ?? []).map(v => v.trim()).filter(Boolean);
+    if (aka.length) parts.push(`<p class="book-aka">${esc(T(ctx).personPage.alsoKnown)} ${esc(aka.join(', '))}</p>`);
     if (ctx.parts.media && p.photo && /^data:image\//.test(p.photo)) parts.unshift(`<img class="book-photo" src="${esc(p.photo)}" alt="">`);
-    parts.push(factsHtml(ctx, p));
+    parts.push(factsHtml(ctx, p, opts.skipShares));
     const all = ctx.detail === 'all';
-    const needPage = ctx.detail !== 'brief' && (ctx.parts.chart || (all && (ctx.research || ctx.parts.media)));
+    // The person's own images and documents (spec 166 C33) at every detail, from the person page's data as its gallery.
+    const files = ctx.parts.materials && personMedia(ctx.tree, id).length > 0;
+    const needPage = files || (ctx.detail !== 'brief' && (ctx.parts.chart || (all && (ctx.research || ctx.parts.media))));
     if (needPage) {
         const history = ctx.parts.history ? ctx.personHistory?.(id) : undefined;
         const page = preparePersonPageData(ctx.tree, pageOptions(ctx, id), { protected: ctx.protectedTree, ...(history ? { history } : {}) });
@@ -567,11 +629,16 @@ export function personBookHtml(id: PersonId, ctx: BookCtx, opts: { chapter: numb
                 historyMax: ctx.parts.history ? (ctx.detail === 'all' ? 6 : 3) : 0,
                 moreChildren: B.moreChildren,
                 cite: sid => ctx.sources.cite(sid),
+                ...(opts.skipShares?.size ? { skipShares: opts.skipShares } : {}),
             }));
         }
         if (all && ctx.parts.media) {
             const clips = personBookClipsHtml(page, pageOptions(ctx, id), sid => ctx.sources.cite(sid));
             if (clips) parts.push(clips);
+        }
+        if (files) {
+            const mats = personBookMaterialsHtml(page, pageOptions(ctx, id));
+            if (mats) parts.push(mats);
         }
         if (ctx.research && all) {
             const r = personBookResearchHtml(page, pageOptions(ctx, id));
@@ -591,12 +658,35 @@ export function personBookHtml(id: PersonId, ctx: BookCtx, opts: { chapter: numb
 // ─── A family (§5.4) ────────────────────────────────────────────────────────
 
 function storyBlock(ctx: BookCtx, story: Story, who: string, owner: { person: Person } | { couple: Partnership }): string {
-    const body = proseHtml(story.text, { title: story.title, headingLevel: 5, softBreak: 'space', dropStrayMarks: true });
+    // A bare source code ("[S0164]") reads as the source's title.
+    const body = proseHtml(nameSourceCodes(story.text, ctx.tree.sources), { title: story.title, headingLevel: 5, softBreak: 'space', dropStrayMarks: true });
     if (!body) return '';
+    // The sources the story rests on go into the book's numbered list (only with the Sources part);
+    // nothing under the text, no new reference numbers in it (spec 1104).
+    if (ctx.parts.sources) for (const id of storyBasisSourceIds(ctx.tree.sources, story)) ctx.sources.cite(id);
     const banner = ctx.extras?.banner?.(story, owner) ?? '';
     const title = story.title ? ` <span class="book-story-title">${esc(story.title)}</span>` : '';
     const approve = story.status === 'draft' && 'person' in owner ? ctx.extras?.approve?.(owner.person) ?? '' : '';
-    return `<div class="book-story">${banner}<h4>${who}${title}</h4>${body}${approve}</div>`;
+    // The story of a house the person lived in, in the Houses chapter (spec 145 T4).
+    const houses = 'person' in owner ? ctx.storyHouses?.(owner.person.id) ?? [] : [];
+    const houseLinks = houses.length
+        ? `<p class="book-story-houses">${houses.map(h => `<a href="${esc(h.href)}">${esc(h.label)}</a>`).join(' ')}</p>` : '';
+    return `<div class="book-story">${banner}<h4>${who}${title}</h4>${body}${houseLinks}${approve}</div>`;
+}
+
+/**
+ * The couple's photo (spec 107 §8) above the couple's events, the width of
+ * the column, captioned by the union's kind and the wedding's date
+ * ("Marriage, 18 Jun 1924"); only with the book's images (a book without
+ * them, or a couple with a living partner under privacy, has none).
+ */
+function couplePhotoHtml(ctx: BookCtx, u: Partnership): string {
+    if (!ctx.parts.media || !u.photo || !/^data:image\//.test(u.photo)) return '';
+    const S = T(ctx);
+    const kind = u.status === 'partners' ? S.book.partners : S.fields.marriageRow;
+    const caption = [kind, u.startDate ? formatFlexDate(u.startDate, ctx.lang) : ''].filter(Boolean).join(', ');
+    return `<figure class="book-photo book-photo--couple"><img src="${esc(u.photo)}" alt="${esc(caption)}">`
+        + `<figcaption>${esc(caption)}</figcaption></figure>`;
 }
 
 function coupleEventsHtml(ctx: BookCtx, u: Partnership): string {
@@ -616,12 +706,40 @@ function coupleEventsHtml(ctx: BookCtx, u: Partnership): string {
         const note = ev.note?.trim() ? stripResearchIds(ev.note.trim()).text : '';
         const text = [`${[label, whereText].filter(Boolean).join(', ')}.`, list ? B.eventWitnesses(list) : '', note ? (/[.!?…]$/.test(note) ? note : `${note}.`) : ''].filter(Boolean).join(' ');
         const date = ev.date ? formatFlexDate(ev.date, ctx.lang) : S.partnerEvents.noDate;
-        return `<div class="book-ce"><span>${esc(date)}</span><span>${esc(text)}${ctx.sources.citeAll(ev.sourceIds)}</span></div>`;
+        return `<div class="book-ce"><span>${esc(date)}</span><span>${esc(text)}${ctx.sources.citeAt(u, { partnershipId: u.id, eventId: ev.id }, ev.sourceIds)}</span></div>`;
     }).join('');
     return `<div class="book-section book-couple-events"><h3 class="book-sub">${esc(S.partnerEvents.bookTitle)}</h3>${rows}</div>`;
 }
 
-function childRelation(ctx: BookCtx, c: Person, u: Partnership): string {
+/**
+ * "Family together" (spec 085 §2h): the shared events most of whose persons
+ * are in this family (the couple and their children, as far as the reader may
+ * see them; K-D3: a household with a farmhand too), one line each with the
+ * ages and the footnote; the partners' timelines then leave these events out
+ * (`skip`).
+ */
+export function familyTogetherHtml(ctx: BookCtx, u: Partnership): { html: string; skip: ReadonlySet<string> } {
+    const S = T(ctx);
+    const members = [u.person1Id, u.person2Id, ...u.childIds].filter(id => {
+        const p = person(ctx, id);
+        return !!p && !p.isPlaceholder;
+    });
+    const list = familyTogetherEvents(ctx.tree, sharedIndexOf(ctx.tree), members, { hidden: id => shielded(ctx, id) });
+    if (!list.length) return { html: '', skip: new Set() };
+    const rows = list.map(ft => {
+        // The event's note (the household's description) after it, as on the person page (spec 166 N2).
+        const note = familyTogetherNote(ft, t => stripResearchIds(t).text);
+        return `<p class="book-together-line">${familyTogetherLineHtml(ft, S, ctx.lang, esc)}.${ctx.sources.citeAll(ft.event.sourceIds)}`
+            + `${note ? ` <span class="book-together-note">${esc(note)}</span>` : ''}</p>`;
+    });
+    return {
+        html: `<div class="book-section book-together"><h3 class="book-sub">${esc(S.book.familyTogether)}</h3>${rows.join('')}</div>`,
+        skip: new Set(list.map(ft => ft.shareId)),
+    };
+}
+
+/** A child's relation to the couple when not their own ("adopted", "stepchild of Jan Novák"); '' for their own child. */
+export function childRelation(ctx: BookCtx, c: Person, u: Partnership): string {
     const B = T(ctx).book;
     const out: string[] = [];
     for (const type of ['adoptive', 'step', 'foster'] as const) {
@@ -676,7 +794,8 @@ function chapterSourcesHtml(ctx: BookCtx, n: number): string {
     if (!ids.length) return '';
     const rows = ids.map(id => {
         const s = ctx.sources.source(id)!;
-        const short = [s.title, s.reference].filter(x => !!x?.trim()).map(x => esc(x!.trim())).join(', ');
+        // The entry's place without the book (an older source: its location as it is).
+        const short = [s.title, sourceEntryText(s, ', ', ctx.lang)].filter(x => !!x?.trim()).map(x => esc(x!.trim())).join(', ');
         return `<p><span class="book-pn">P${ctx.sources.no.get(id)}</span>${short}</p>`;
     }).join('');
     return `<div class="book-section book-chapter-sources"><h3 class="book-sub">${esc(B.chapterSources)}</h3>${rows}<p class="book-muted">${esc(B.chapterSourcesNote)}</p></div>`;
@@ -690,7 +809,7 @@ export function familyChapterHtml(ch: BookChapter, ctx: BookCtx): string {
     ctx.sources.chapter = ch.no;
     const ids = couple(ctx, u);
     const marriage = marriageText(ctx, u);
-    const line = marriage ? `<div class="book-family-line">${marriage}${ctx.sources.citeAll(u.sourceIds)}</div>` : '';
+    const line = marriage ? `<div class="book-family-line">${marriage}${ctx.sources.citeAt(u, { partnershipId: u.id }, u.sourceIds)}</div>` : '';
     const origins = ids.map(id => {
         const n = ctx.model.birthChapter.get(id);
         if (n === undefined || n === ch.no) return '';
@@ -702,12 +821,13 @@ export function familyChapterHtml(ch: BookChapter, ctx: BookCtx): string {
     }).join('');
     const head = `<header class="book-family-head"><div class="book-kicker">${esc(B.chapterKicker(ch.no, ch.gen))}</div>`
         + `<h2>${pairName(ctx, u)}</h2>${line}${origins}</header>`;
+    const together = familyTogetherHtml(ctx, u);
     const people = ids.map(id => {
         const fromRodId = ch.rodId && ch.memberId !== id ? birthRodNamed(ctx, id) : null;
         const fromRod = fromRodId && fromRodId !== ch.rodId
             ? { label: rodLabelOf(ctx, fromRodId), ...(ctx.model.birthChapter.get(id) ? { chapter: ctx.model.birthChapter.get(id)! } : {}) }
             : undefined;
-        return personBookHtml(id, ctx, { chapter: ch.no, ...(fromRod ? { fromRod } : {}) });
+        return personBookHtml(id, ctx, { chapter: ch.no, ...(fromRod ? { fromRod } : {}), skipShares: together.skip });
     });
     const partners = ctx.detail === 'brief' && people.length === 2
         ? `<div class="book-pair">${people.join('')}</div>` : people.join('');
@@ -728,7 +848,7 @@ export function familyChapterHtml(ch: BookChapter, ctx: BookCtx): string {
     const children = childrenHtml(ctx, u, ch);
     const sources = chapterSourcesHtml(ctx, ch.no);
     ctx.sources.chapter = 0;
-    return `<article class="book-family${ch.sub ? ' is-sub' : ''}" id="${esc(bookId(ctx, `kap-${ch.no}`))}">${head}${events}`
+    return `<article class="book-family${ch.sub ? ' is-sub' : ''}" id="${esc(bookId(ctx, `kap-${ch.no}`))}">${head}${couplePhotoHtml(ctx, u)}${events}${together.html}`
         + `<div class="book-section book-partners">${partners}</div>${storyHtml}${children}${sources}</article>`;
 }
 
@@ -741,10 +861,14 @@ export function smallRodsHtml(list: readonly Rod[], ctx: BookCtx): string {
     const B = S.book;
     const items = [...list].sort((a, b) => a.surname.localeCompare(b.surname, ctx.lang)).map(rod => {
         const founder = person(ctx, rod.founderId);
-        const period = rod.period ? (rod.period.from === rod.period.to ? String(rod.period.from) : `${rod.period.from}–${rod.period.to}`) : '';
+        const shown = rodPeriodShown(rod, ctx);
+        const period = shown ? yearSpanText(shown) : '';
         const head = [`<strong>${esc(rodLabelOf(ctx, rod.id) || '?')}</strong>`, esc(period), esc(B.persons(rod.realMemberCount))].filter(Boolean).join(' · ');
-        const year = founder && !shielded(ctx, rod.founderId) ? (yearOf(founder.birthDate) ?? rod.founderYear) : null;
-        const oldest = founder ? esc(B.smallRodOldest('\u0000', year !== null && year !== undefined ? String(year) : '')).replace('\u0000', bookName(ctx, rod.founderId)) : '';
+        // The founder's birth year as shown ("~1805"), else the year of the earliest record, an estimate (spec 166 C19).
+        const year = !founder || periodShielded(ctx, rod.founderId) ? ''
+            : shownYear(founder.birthDate) || (rod.founderYear === null ? '' : `${rod.founderYearApprox ? '~' : ''}${rod.founderYear}`);
+        // A name ending with a dot ("J. H.") ends the sentence itself: no second dot (spec 166 B2).
+        const oldest = founder ? esc(B.smallRodOldest('\u0000', year)).replace('\u0000', bookName(ctx, rod.founderId)).replace(/\.\.$/, '.') : '';
         let linked = '';
         for (const id of rod.memberIds) {
             if (!rodShown(ctx, id)) continue;
@@ -776,7 +900,9 @@ export function sourcesHtml(ctx: BookCtx): string {
     if (!ids.length) return '';
     const rows = ids.map(id => {
         const s = ctx.sources.source(id)!;
-        const full = [s.title, s.repository, s.reference].filter(x => !!x?.trim()).map(x => esc(x!.trim())).join(', ');
+        // Title, archive, call number, folio, image, the rest (an older source: title, archive, location).
+        const place = sourcePlaceParts(s, ctx.lang);
+        const full = [s.title, ...place.book, ...(place.whole ? [place.whole] : place.entry)].filter(x => !!x?.trim()).map(x => esc(x!.trim())).join(', ');
         const href = safeHttpUrl(s.url);
         const scan = href ? `<span class="book-source-scan">${esc(B.scan)} <a href="${esc(href)}" data-print="${esc(printedUrl(href))}"><span>${esc(href)}</span></a></span>` : '';
         const back = ctx.sources.chapters.get(id) ?? [];
@@ -786,7 +912,36 @@ export function sourcesHtml(ctx: BookCtx): string {
     return `<h2>${esc(B.sources)}</h2><div class="book-sources${ids.length >= 40 ? ' is-long' : ''}">${rows}</div>`;
 }
 
-/** The index of people (§5.10): birth surnames, married-name cross-references, chapters (own family bold). */
+/** A person's chapters as the index gives them: "3, <b>5</b>" (their own family bold), linked. */
+function chapterRefsOf(ctx: BookCtx, id: PersonId, others: ReadonlySet<PersonId>): string {
+    // A chosen person no chapter tells: "Other people" (spec 166 C29).
+    if (others.has(id)) return `<a href="#book-others">${esc(T(ctx).book.otherPersons)}</a>`;
+    const own = ctx.model.ownChapters.get(id) ?? [];
+    const all = [...new Set([...own, ...(ctx.model.birthChapter.has(id) ? [ctx.model.birthChapter.get(id)!] : [])])].sort((a, b) => a - b);
+    return all.map(n => own.includes(n) ? `<b>${link(ctx, { chapter: n }, String(n))}</b>` : link(ctx, { chapter: n }, String(n))).join(', ');
+}
+
+/**
+ * BOOK_INDEX_BY_BIRTH_SURNAME (spec 166 C20): the book's index of people
+ * lists everyone under the BIRTH surname and the given name of birth,
+ * whatever Settings → Surname display shows elsewhere; a married surname is a
+ * note after it ("provd. Nováková", "dříve …" for a person back at her birth
+ * surname) and a cross-reference of its own ("Nováková Marie → Dvořáková
+ * Marie"). Deliberate: a reader looks a woman up under the name she was born
+ * with, as registers and indexes of genealogy do, and a married name still
+ * finds her through the cross-reference. Every other place of the book names
+ * people as shownName does.
+ */
+export const BOOK_INDEX_BY_BIRTH_SURNAME = true;
+
+/** A person's entry name in the book's index: birth surname first (BOOK_INDEX_BY_BIRTH_SURNAME), plain text. */
+export function bookIndexName(p: Pick<Person, 'firstName' | 'lastName'>): { surname: string; given: string; name: string } {
+    const surname = p.lastName?.trim() ?? '';
+    const given = p.firstName?.trim() ?? '';
+    return { surname, given, name: [surname, given].filter(Boolean).join(' ') || '?' };
+}
+
+/** The index of people (§5.10): birth surnames (BOOK_INDEX_BY_BIRTH_SURNAME), married-name cross-references, chapters (own family bold). */
 export function indexHtml(ctx: BookCtx): string {
     const B = T(ctx).book;
     // The letters as the tree pages' index has them (1102): Czech "Ch" its own, a surname starting with an
@@ -796,20 +951,17 @@ export function indexHtml(ctx: BookCtx): string {
     const letterOf = (surname: string): string => (isGapOnlyName(surname) ? '' : indexLetter(surname, ctx.lang));
     const rank = (letter: string): string => (!letter ? '2' : letter === INDEX_UNCERTAIN ? '1' : '0');
     const entries: { key: string; letter: string; html: string }[] = [];
+    const others = new Set(ctx.model.otherIds);
     for (const id of ctx.model.personIds) {
         const p = person(ctx, id);
         if (!p || p.isPlaceholder) continue;
-        const last = p.lastName?.trim() ?? '';
-        const first = p.firstName?.trim() ?? '';
-        const name = [last, first].filter(Boolean).join(' ') || '?';
+        const { surname: last, given: first, name } = bookIndexName(p);
         const married = p.marriedSurname?.trim();
         const marriedNote = married && married !== last ? `, ${(p.primaryName === 'birth' ? B.indexFormer : B.indexMarried)(married)}` : '';
         const years = bookYears(p);
-        const own = ctx.model.ownChapters.get(id) ?? [];
-        const all = [...new Set([...own, ...(ctx.model.birthChapter.has(id) ? [ctx.model.birthChapter.get(id)!] : [])])].sort((a, b) => a - b);
         // Pages of a set (spec 026 §1.7): the name leads to the person's page, no chapters.
         const pages = ctx.mode !== 'book';
-        const refs = pages ? '' : all.map(n => own.includes(n) ? `<b>${link(ctx, { chapter: n }, String(n))}</b>` : link(ctx, { chapter: n }, String(n))).join(', ');
+        const refs = pages ? '' : chapterRefsOf(ctx, id, others);
         const text = pages
             ? `${link(ctx, { person: id }, esc(name))}${esc(marriedNote)}${years ? ` (${esc(years)})` : ''}`
             : `${esc(name)}${esc(marriedNote)}${years ? ` (${esc(years)})` : ''}`;
@@ -841,6 +993,109 @@ export function indexHtml(ctx: BookCtx): string {
     return `<h2>${esc(B.index)}</h2><div class="book-index">${out.join('')}</div>`;
 }
 
+/** One house of the index of houses, as the output may show it (src/house-privacy.ts). */
+export interface BookHouseEntry {
+    house: TreeHouse;
+    /** The name after the farm the output may show ('' none: none given, or kept out under privacy). */
+    name: string;
+    /** Its numbers over time (the tree's, the research's), oldest first. */
+    numbers: readonly HouseNumber[];
+    out: HouseOutput;
+}
+
+/**
+ * The index of houses (spec 030 §8, §10): the houses of the book's people by
+ * town and number (compareHouses), each with its numbers over time and its
+ * name after the farm in italics, then its people with their records there
+ * and their chapters as the index of people gives them; who married in is
+ * marked. As outputs show a house: the living as the privacy names them,
+ * people of the last ~100 years by name and role only (no years, no
+ * records), the research's events of the house only as the filter lets them
+ * through, and a sentence when something is left out. `from` is the first
+ * year of the last ~100 years.
+ */
+export function houseIndexHtml(ctx: BookCtx, entries: readonly BookHouseEntry[], from: number): string {
+    const S = T(ctx);
+    const B = S.book;
+    const H = S.houses;
+    const inBook = new Set(ctx.model.personIds);
+    const others = new Set(ctx.model.otherIds);
+    const pages = ctx.mode !== 'book';
+    // A number's years; those of the last ~100 years stay out (a span reaching them is left open: "1853–").
+    const span = (a: number | undefined, b: number | undefined): string => {
+        if (a === undefined || b === undefined || a >= from) return '';
+        if (b >= from) return `${a}–`;
+        return a === b ? String(a) : `${a}–${b}`;
+    };
+    const factLabel = (f: HouseFact, fem: boolean, marriedIn: boolean): string => {
+        switch (f.kind) {
+            case 'birth': return fem ? H.ev.bornF : H.ev.bornM;
+            case 'death': return fem ? H.ev.diedF : H.ev.diedM;
+            case 'marriage': return marriedIn ? (fem ? H.marriedInF : H.marriedInM) : H.ev.marriage;
+            case 'census': return H.ev.census;
+            case 'residence': return H.ev.residence;
+            default: return H.ev.event;
+        }
+    };
+    let shielded = false;
+    const groups: { town: string; html: string[] }[] = [];
+    for (const e of entries) {
+        const h = e.house;
+        const married = new Map(h.marriedIn.map(m => [m.personId, m]));
+        const rows: string[] = [];
+        for (const op of e.out.persons) {
+            if (!inBook.has(op.personId)) continue;
+            const p = person(ctx, op.personId);
+            if (!p || p.isPlaceholder) continue;
+            const fem = p.gender === 'female';
+            const name = [p.lastName?.trim() ?? '', p.firstName?.trim() ?? ''].filter(Boolean).join(' ') || '?';
+            let what: string;
+            if (op.living || op.recent) {
+                // Name and role only: who married in, or lived in the house (never "owned").
+                shielded = true;
+                const m = married.get(op.personId);
+                what = m ? (m.sex === 'f' ? H.marriedInF : H.marriedInM) : (fem ? B.houseLivedF : B.houseLivedM);
+            } else {
+                const m = married.get(op.personId);
+                const seen = new Set<string>();
+                const bits: string[] = [];
+                for (const f of e.out.facts) {
+                    if (f.personId !== op.personId || seen.has(f.factRef)) continue;
+                    seen.add(f.factRef);
+                    bits.push([factLabel(f, fem, !!m), f.year !== undefined ? String(f.year) : ''].filter(Boolean).join(' '));
+                }
+                // Married in without a wedding at the house: said first, with the wedding's year.
+                if (m && !e.out.facts.some(f => f.personId === op.personId && f.kind === 'marriage')) {
+                    const y = m.year !== undefined && m.year < from ? ` ${m.year}` : '';
+                    bits.unshift(`${m.sex === 'f' ? H.marriedInF : H.marriedInM}${y}`);
+                }
+                what = bits.join(', ');
+            }
+            const text = `${pages ? link(ctx, { person: op.personId }, esc(name)) : esc(name)}${what ? `, ${esc(what)}` : ''}`;
+            const refs = pages ? '' : chapterRefsOf(ctx, op.personId, others);
+            rows.push(refs
+                ? `<div class="book-index-row book-house-person"><span class="book-index-name">${text}</span><span class="book-index-dots"></span><span class="book-index-refs">${refs}</span></div>`
+                : `<div class="book-index-row book-house-person"><span class="book-index-name">${text}</span></div>`);
+        }
+        if (!rows.length) continue;
+        if (e.out.hidden.events || e.out.hidden.facts || e.out.hidden.location) shielded = true;
+        const numbers = e.numbers.length > 1
+            ? `<span class="book-house-numbers">${e.numbers.map(n => esc([houseLabel(n.house), span(n.from, n.to)].filter(Boolean).join(' '))).join(' → ')}</span>` : '';
+        const head = `<div class="book-house-head"><strong>${esc(houseLabel(h.text))}</strong>${e.name ? ` <em>${esc(e.name)}</em>` : ''}${numbers}</div>`;
+        const events = e.out.timeline.map(ev => {
+            return esc([shownYear(ev.date), ev.text].filter(Boolean).join(' '));
+        });
+        const history = events.length ? `<p class="book-house-history"><em>${esc(B.houseIndexHistory)}:</em> ${events.join('; ')}</p>` : '';
+        const html = `<div class="book-house" id="${esc(bookId(ctx, `dum-${h.id.replace(/[^a-z0-9]+/gi, '-')}`))}">${head}${rows.join('')}${history}</div>`;
+        const last = groups[groups.length - 1];
+        if (last && last.town === h.townKey) last.html.push(html);
+        else groups.push({ town: h.townKey, html: [`<div class="book-index-letter">${esc(h.ref.town)}</div>`, html] });
+    }
+    const note = shielded ? `<p class="book-house-index-note">${esc(B.houseIndexProtected(from - 1))}</p>` : '';
+    const body = `${note}<div class="book-index book-house-index">${groups.map(g => g.html.join('')).join('')}</div>`;
+    return pages ? body : `<h2>${esc(B.parts.houseIndex)}</h2>${body}`;
+}
+
 // ─── Pages of a set (spec 026 §1) ───────────────────────────────────────────
 
 /**
@@ -858,6 +1113,8 @@ export interface PageLine {
     memberIds: PersonId[];
     spouseIds: PersonId[];
     generation: ReadonlyMap<PersonId, number>;
+    /** The root is left out ("Leave out the living", spec 151 P2): the members are its descendants only. */
+    rootLeft?: true;
 }
 
 function realIn(ctx: BookCtx, id: PersonId | undefined | null): boolean {
@@ -884,33 +1141,44 @@ export function rodPageLine(rod: Rod, ctx: BookCtx, title?: string): PageLine {
  * A branch (§1.6) as its page lays it out: the generations counted from the
  * root through the members' parent and child links (descendants: I = the
  * ancestor; the children of daughters included, as the selection has them).
+ * `whole` ("Leave out the living", spec 151 P2): the links counted on the
+ * whole tree, `memberIds` the whole selection's; the line keeps those the
+ * page's tree has, its generations from I again when the root is left out.
  */
-export function branchPageLine(ctx: BookCtx, rootId: PersonId, memberIds: readonly PersonId[], spouseIds: readonly PersonId[], title: string): PageLine {
+export function branchPageLine(ctx: BookCtx, rootId: PersonId, memberIds: readonly PersonId[], spouseIds: readonly PersonId[], title: string,
+    whole?: StromData): PageLine {
     const members = new Set(memberIds);
-    const generation = new Map<PersonId, number>([[rootId, 1]]);
+    let generation = new Map<PersonId, number>([[rootId, 1]]);
     const queue: PersonId[] = [rootId];
     for (let i = 0; i < queue.length; i++) {
         const id = queue[i];
-        const p = person(ctx, id);
+        const p = whole ? whole.persons[id] : person(ctx, id);
         if (!p) continue;
         for (const n of [...p.childIds, ...p.parentIds]) {
             if (members.has(n) && !generation.has(n)) { generation.set(n, generation.get(id)! + 1); queue.push(n); }
         }
     }
+    const kept = memberIds.filter(id => realIn(ctx, id) && generation.has(id));
+    const rootLeft = !!whole && !realIn(ctx, rootId);
+    if (rootLeft && kept.length) {
+        const shift = Math.min(...kept.map(id => generation.get(id)!)) - 1;
+        generation = new Map(kept.map(id => [id, generation.get(id)! - shift]));
+    }
     return {
         kind: 'branch', rootId, title,
-        memberIds: memberIds.filter(id => realIn(ctx, id) && generation.has(id)),
+        memberIds: kept,
         spouseIds: spouseIds.filter(id => realIn(ctx, id)),
         generation,
+        ...(rootLeft ? { rootLeft: true as const } : {}),
     };
 }
 
-/** The unions of the line's members, each once, in the members' order. */
+/** The unions of the line's members, each once, in the members' order, each member's in the order of the marriages. */
 function lineUnions(line: PageLine, ctx: BookCtx): Partnership[] {
     const out: Partnership[] = [];
     const seen = new Set<PartnershipId>();
     for (const id of line.memberIds) {
-        for (const uid of person(ctx, id)?.partnerships ?? []) {
+        for (const uid of person(ctx, id) ? unionsInOrder(ctx.tree, id, ctx.model.index.data) : []) {
             const u = ctx.tree.partnerships[uid];
             if (u && !seen.has(uid)) { seen.add(uid); out.push(u); }
         }
@@ -929,14 +1197,10 @@ function lineFamilyCount(line: PageLine, ctx: BookCtx): number {
  * and a union with one say nothing (§5: the period ends with the last
  * unprotected record).
  */
-export function pageLinePeriod(line: PageLine, ctx: BookCtx): { from: number; to: number } | null {
-    let from = Infinity, to = -Infinity;
-    const note = (date: string | undefined): void => {
-        const y = yearOf(date);
-        if (y === null) return;
-        from = Math.min(from, y);
-        to = Math.max(to, y);
-    };
+export function pageLinePeriod(line: PageLine, ctx: BookCtx): YearSpan | null {
+    // Each end as its record says it, "~1798" (spec 166 C19).
+    const dates: (string | undefined)[] = [];
+    const note = (date: string | undefined): void => { dates.push(date); };
     for (const id of [...line.memberIds, ...line.spouseIds]) {
         const p = person(ctx, id);
         if (!p || shielded(ctx, id)) continue;
@@ -949,7 +1213,33 @@ export function pageLinePeriod(line: PageLine, ctx: BookCtx): { from: number; to
         note(u.startDate);
         note(u.endDate);
     }
-    return from <= to ? { from, to } : null;
+    return yearSpanOf(dates);
+}
+
+/**
+ * A lineage's period as an output shows it (spec 166 B1, B2): the years the lineage's own period counts (its
+ * members' records, its families' weddings and events), read from the told tree and by the rule of a line's
+ * period: a protected person's records and a union with a protected partner say nothing, so the period ends
+ * with the last unprotected record.
+ */
+export function rodPeriodShown(rod: Rod, ctx: BookCtx): YearSpan | null {
+    // Each end keeps the uncertainty of its record (spec 166 C19).
+    const dates: (string | undefined)[] = [];
+    const note = (date: string | undefined): void => { dates.push(date); };
+    for (const id of rod.memberIds) {
+        const p = person(ctx, id);
+        if (!p || p.isPlaceholder || periodShielded(ctx, id)) continue;
+        note(p.birthDate);
+        note(p.deathDate);
+        for (const ev of p.events ?? []) note(ev.date);
+    }
+    for (const fid of rod.familyIds) {
+        const u = ctx.tree.partnerships[fid];
+        if (!u || periodShielded(ctx, u.person1Id) || (u.person2Id && periodShielded(ctx, u.person2Id))) continue;
+        note(u.startDate);
+        for (const ev of u.events ?? []) note(ev.date);
+    }
+    return yearSpanOf(dates);
 }
 
 /** A common time axis rounded to 50 years (§1.3), positions in per cent. */
@@ -976,6 +1266,20 @@ function barEnd(ctx: BookCtx, id: PersonId, p: Person): number | null {
     const b = yearOf(p.birthDate);
     if (ctx.living.has(id) && !shielded(ctx, id)) return ctx.now.getFullYear();
     return b;
+}
+
+/**
+ * A person's bar on a line's chart as a span (spec 166 C19): from the birth to the end barEnd gives, each end as
+ * its record shows it ("~1798", ">1880"); null without either year.
+ */
+function personBarSpan(ctx: BookCtx, id: PersonId, p: Person): YearSpan | null {
+    const e = barEnd(ctx, id, p);
+    const born = widenYearSpan(null, p.birthDate);
+    const died = yearOf(p.deathDate) !== null ? widenYearSpan(null, p.deathDate) : null;
+    const end: YearSpan | null = died ?? (e !== null ? { from: e, to: e, fromLabel: String(e), toLabel: String(e) } : null);
+    if (!born) return end;
+    if (!end || end.to < born.from) return born;
+    return { from: born.from, to: end.to, fromLabel: born.fromLabel, toLabel: end.toLabel };
 }
 
 /** The line's places (§1.3, max 6 on the chart, the protected left out). */
@@ -1026,8 +1330,8 @@ export function pageLineHeadHtml(line: PageLine, ctx: BookCtx): string {
     const period = pageLinePeriod(line, ctx);
     const gens = new Set(line.memberIds.map(id => line.generation.get(id) ?? 1)).size;
     const stats = [
-        period ? `<span class="sp-stat"><strong>${period.from}–${period.to}</strong></span>` : '',
-        line.rod ? statHtml(F.nMembers(line.rod.realMemberCount)) : statHtml(F.nDesc(Math.max(0, line.memberIds.length - 1))),
+        period ? `<span class="sp-stat"><strong>${esc(yearSpanText(period))}</strong></span>` : '',
+        line.rod ? statHtml(F.nMembers(line.rod.realMemberCount)) : statHtml(F.nDesc(Math.max(0, line.memberIds.length - (line.rootLeft ? 0 : 1)))),
         statHtml(F.nSpouses(line.rod ? line.rod.realSpouseCount : line.spouseIds.length)),
         statHtml(F.nGens(gens)),
         statHtml(F.nFams(lineFamilyCount(line, ctx))),
@@ -1061,31 +1365,27 @@ export function pageLineHeadHtml(line: PageLine, ctx: BookCtx): string {
 /** "Rod v čase" (§1.3): generations I–N and the places on a common axis rounded to 50 years. */
 function lineTimeHtml(line: PageLine, ctx: BookCtx, spans: ReturnType<typeof placeSpans>): string {
     const F = T(ctx).familyPages;
-    const byGen = new Map<number, { from: number; to: number }>();
+    // Each bar's years keep the estimate of the record its end comes from ("~1798–1861", spec 166 C19).
+    const byGen = new Map<number, YearSpan>();
     for (const id of line.memberIds) {
         const p = person(ctx, id)!;
-        const b = yearOf(p.birthDate);
-        const e = barEnd(ctx, id, p);
-        const from = b ?? e;
-        if (from === null) continue;
+        const one = personBarSpan(ctx, id, p);
+        if (!one) continue;
         const g = line.generation.get(id) ?? 1;
         const cur = byGen.get(g);
-        const to = Math.max(from, e ?? from);
-        byGen.set(g, cur ? { from: Math.min(cur.from, from), to: Math.max(cur.to, to) } : { from, to });
+        byGen.set(g, cur ? joinYearSpans([cur, one])! : one);
     }
     const places = spans.slice(0, 6);
     const all = [...byGen.values(), ...places];
     if (!all.length) return '';
     const ax = timeAxis(Math.min(...all.map(x => x.from)), Math.max(...all.map(x => x.to)));
     const ticks = `<div class="sp-ticks" aria-hidden="true">${ax.ticks.map(t => `<span>${t}</span>`).join('')}</div>`;
-    const bar = (from: number, to: number): string =>
-        `<span class="sp-axis"><span class="sp-bar" style="${ax.pos(from, to)}" title="${from}–${to}"></span></span>`;
-    const genRows = [...byGen.keys()].sort((a, b) => a - b).map(g => {
-        const s = byGen.get(g)!;
-        return `<div class="sp-bar-row"><span class="sp-bar-k sp-bar-gen">${roman(g)}</span>${bar(s.from, s.to)}</div>`;
-    }).join('');
+    const bar = (s: YearSpan): string =>
+        `<span class="sp-axis"><span class="sp-bar" style="${ax.pos(s.from, s.to)}" title="${esc(yearSpanText(s))}"></span></span>`;
+    const genRows = [...byGen.keys()].sort((a, b) => a - b).map(g =>
+        `<div class="sp-bar-row"><span class="sp-bar-k sp-bar-gen">${roman(g)}</span>${bar(byGen.get(g)!)}</div>`).join('');
     const placeRows = places.map(s =>
-        `<div class="sp-bar-row sp-bar-row--place"><span class="sp-bar-k"><span class="sp-bar-name">${esc(s.name)}</span> <span class="sp-bar-n">${s.persons}</span></span>${bar(s.from, s.to)}</div>`).join('');
+        `<div class="sp-bar-row sp-bar-row--place"><span class="sp-bar-k"><span class="sp-bar-name">${esc(s.name)}</span> <span class="sp-bar-n">${s.persons}</span></span>${bar(s)}</div>`).join('');
     const more = spans.length > 6 ? `<p class="sp-faint sp-more">${esc(F.morePlaces(spans.length - 6))}</p>` : '';
     const branch = line.kind === 'branch';
     const gensChart = genRows ? `<div class="sp-chart"><h3 class="sp-h3">${esc(F.gens)}</h3>${genRows}${ticks}</div>` : '';
@@ -1126,8 +1426,9 @@ export function pageLineGenerationsHtml(line: PageLine, ctx: BookCtx): string {
     }
     const gens = [...byGen.keys()].sort((a, b) => a - b).map(g => {
         const ids = byGen.get(g)!;
-        const births = ids.map(id => yearOf(person(ctx, id)?.birthDate)).filter((y): y is number => y !== null);
-        const meta = F.genMeta(ids.length, births.length ? Math.min(...births) : null, births.length ? Math.max(...births) : null);
+        // The births' years as shown, "1825–~1829" (spec 166 C19).
+        const births = yearSpanOf(ids.map(id => person(ctx, id)?.birthDate));
+        const meta = F.genMeta(ids.length, births ? yearSpanText(births) : '');
         const rows = ids.map(id => lineRowHtml(id, line, ctx, members, parentUnion)).join('');
         return `<div class="sp-gen"><h3 class="sp-gen-h"><span class="sp-roman">${roman(g)}</span> <span class="sp-gen-meta">${esc(meta)}</span></h3><div class="sp-rows">${rows}</div></div>`;
     }).join('');
@@ -1154,10 +1455,11 @@ function lineRowHtml(id: PersonId, line: PageLine, ctx: BookCtx, members: Readon
         sub += `<p class="sp-row-sub">${esc(F.childWord[gKey(p)])} · ${fam}</p>`;
     }
     if (young) sub += `<p class="sp-row-note">${esc(F.diedChild[gKey(p)])}</p>`;
-    const unions = p.partnerships.map(uid => ctx.tree.partnerships[uid]).filter((u): u is Partnership => !!u)
-        .map((u, i) => ({ u, i, y: yearOf(u.startDate) }))
-        .sort((a, b) => (a.y ?? Infinity) - (b.y ?? Infinity) || a.i - b.i)
-        .map(x => lineUnionHtml(x.u, id, ctx)).filter(Boolean);
+    // The valid order of the marriages (marriageOrder, spec 152), stand-in families after them; read on the
+    // tree before protection, which keeps the wedding dates privacy takes (spec 166 C16).
+    const unions = marriageOrderFrom(ctx.model.index.data, ctx.tree, id, { standIns: 'last' }).map(uid => ctx.tree.partnerships[uid])
+        .filter((u): u is Partnership => !!u)
+        .map(u => lineUnionHtml(u, id, ctx)).filter(Boolean);
     return `<div class="sp-row${young ? ' sp-row--young' : ''}"><p class="sp-row-main">${name}${yrs}${meta ? `<span class="sp-meta"> · ${esc(meta)}</span>` : ''}</p>`
         + `${sub}${unions.length ? `<ul class="sp-unions">${unions.join('')}</ul>` : ''}</div>`;
 }
@@ -1169,8 +1471,9 @@ function lineUnionHtml(u: Partnership, memberId: PersonId, ctx: BookCtx): string
     const known = realIn(ctx, otherId);
     const bits: string[] = [];
     if (known) {
-        const y = yearOf(u.startDate);
-        const head = y !== null ? `⚭ ${y}` : isWedding(u) ? '⚭' : '';
+        const y = shownYear(u.startDate);
+        // Partners who never married: their sign, not the rings (spec 166 X2).
+        const head = y ? `${unionSign(u)} ${esc(y)}` : isWedding(u) ? '⚭' : '';
         const other = person(ctx, otherId)!;
         const oy = bookYears(other);
         const partner = `${link(ctx, { person: otherId }, bookName(ctx, otherId))}${oy ? ` <span class="sp-yrs">(${esc(oy)})</span>` : ''}${ctx.markLiving?.(otherId) ?? ''}`;

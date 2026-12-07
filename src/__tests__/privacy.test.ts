@@ -3,8 +3,9 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { applyLivingPrivacy, isLivingPerson, inferBirthUpperBounds, presumedDeceasedSet } from '../privacy.js';
+import { applyLivingPrivacy, isLivingPerson, inferBirthUpperBounds, livingPersonIds, presumedDeceasedSet, type LivingSensitive } from '../privacy.js';
 import { strings } from '../strings.js';
+import { addPersonMedia, personMedia, putMedia, treeMedia } from '../media.js';
 import { StromData, Person, PersonId, PartnershipId } from '../types.js';
 
 const NOW = 2026;
@@ -113,6 +114,26 @@ describe('applyLivingPrivacy', () => {
         expect(p.birthDate).toBeUndefined();
     });
 
+    it('when a living person came into the tree goes like their other details (spec 084 §8)', () => {
+        const data = tree({ ...living, addedAt: '2026-11-02T09:00:00.000Z' }, { ...deceased, addedAt: '2026-11-02T09:00:00.000Z' });
+        expect(P(applyLivingPrivacy(data, 'full', NOW))['living'].addedAt).toBe('2026-11-02T09:00:00.000Z');
+        for (const mode of ['initials', 'anonymous', 'minimal'] as const) {
+            const out = applyLivingPrivacy(data, mode, NOW);
+            expect(P(out)['living'].addedAt, mode).toBeUndefined();
+            expect(P(out)['dead'].addedAt, mode).toBe('2026-11-02T09:00:00.000Z');
+        }
+    });
+
+    it('so does the time of a living person\'s last change (spec 136 D4)', () => {
+        const data = tree({ ...living, changedAt: '2026-11-20T09:00:00.000Z' }, { ...deceased, changedAt: '2026-11-20T09:00:00.000Z' });
+        expect(P(applyLivingPrivacy(data, 'full', NOW))['living'].changedAt).toBe('2026-11-20T09:00:00.000Z');
+        for (const mode of ['initials', 'anonymous', 'minimal'] as const) {
+            const out = applyLivingPrivacy(data, mode, NOW);
+            expect(P(out)['living'].changedAt, mode).toBeUndefined();
+            expect(P(out)['dead'].changedAt, mode).toBe('2026-11-20T09:00:00.000Z');
+        }
+    });
+
     it('leaves deceased persons untouched', () => {
         const out = applyLivingPrivacy(tree(deceased), 'anonymous', NOW);
         expect(P(out)['dead']).toEqual(deceased);
@@ -141,16 +162,16 @@ describe('keepDeceasedSources (person page, spec 025 K2.7)', () => {
         const data = tree(
             person('dead', {
                 birthDate: '1900', deathDate: '1970', sourceIds: ['s-dead'], deathSourceIds: ['s-shared'],
-                attachments: [{ id: 'a1', name: 'scan.jpg', mimeType: 'image/jpeg', dataUrl: 'data:,', sizeBytes: 1, sourceId: 's-att' }],
                 events: [{ id: 'e1', type: 'burial', date: '1970', sourceIds: ['s-event'] }],
             }),
             person('living', {
                 birthDate: '1990', sourceIds: ['s-living'], birthSourceIds: ['s-shared'],
-                attachments: [{ id: 'a2', name: 'photo.jpg', mimeType: 'image/jpeg', dataUrl: 'data:,', sizeBytes: 1 }],
             }),
         );
         data.sources = Object.fromEntries(['s-dead', 's-shared', 's-att', 's-event', 's-living', 's-unused']
             .map(id => [id, { id, title: id }]));
+        addPersonMedia(data, 'dead' as PersonId, { id: 'a1', name: 'scan.jpg', mimeType: 'image/jpeg', dataUrl: 'data:,', sizeBytes: 1 }, 's-att');
+        addPersonMedia(data, 'living' as PersonId, { id: 'a2', name: 'photo.jpg', mimeType: 'image/jpeg', dataUrl: 'data:,', sizeBytes: 1 });
         return data;
     }
 
@@ -158,11 +179,11 @@ describe('keepDeceasedSources (person page, spec 025 K2.7)', () => {
         const out = applyLivingPrivacy(withSources(), 'initials', NOW, { keepDeceasedSources: true });
         expect(P(out)['dead'].sourceIds).toEqual(['s-dead']);
         expect(P(out)['dead'].deathSourceIds).toEqual(['s-shared']);
-        expect(P(out)['dead'].attachments).toHaveLength(1);
+        expect(personMedia(out, 'dead' as PersonId)).toHaveLength(1);
         expect(P(out)['dead'].events?.[0].sourceIds).toEqual(['s-event']);
         expect(P(out)['living'].sourceIds).toBeUndefined();
         expect(P(out)['living'].birthSourceIds).toBeUndefined();
-        expect(P(out)['living'].attachments).toBeUndefined();
+        expect(personMedia(out, 'living' as PersonId)).toHaveLength(0);
         // Only the sources someone still cites stay in the catalog.
         expect(Object.keys(out.sources ?? {}).sort()).toEqual(['s-att', 's-dead', 's-event', 's-shared']);
     });
@@ -181,7 +202,7 @@ describe('keepDeceasedSources (person page, spec 025 K2.7)', () => {
         const out = applyLivingPrivacy(withSources(), 'initials', NOW);
         expect(out.sources).toBeUndefined();
         expect(P(out)['dead'].sourceIds).toBeUndefined();
-        expect(P(out)['dead'].attachments).toBeUndefined();
+        expect(personMedia(out, 'dead' as PersonId)).toHaveLength(0);
         expect(P(out)['dead'].events?.[0].sourceIds).toBeUndefined();
     });
 });
@@ -304,8 +325,8 @@ describe('narratives are the most personal text in the file', () => {
 
 /**
  * T35: the † marker. A person with their own death or the Deceased switch,
- * or an age beyond 120 is †; a descendant's death alone never marks an
- * ancestor.
+ * or beyond the rule of the living (110 years, spec 166 K2.8) is †; a
+ * descendant's death alone never marks an ancestor.
  */
 describe('presumedDeceasedSet (T35)', () => {
     const tree = (persons: Person[]): StromData => ({
@@ -323,11 +344,11 @@ describe('presumedDeceasedSet (T35)', () => {
         const set = presumedDeceasedSet(data, NOW);
         expect(set.has('child')).toBe(true);
         expect(set.has('mother')).toBe(false);
-        // Her mother has no dates; born at the latest 1937 − 12 = 1925: not past 120.
+        // Her mother has no dates; born at the latest 1937 − 12 = 1925: not past 110.
         expect(set.has('gm')).toBe(false);
     });
 
-    it('own death data, the Deceased switch and an age beyond 120 still mark', () => {
+    it('own death data, the Deceased switch and an age beyond 110 still mark', () => {
         const data = tree([
             person('dated', { birthDate: '1950', deathDate: '2000' }),
             person('switch', { birthDate: '1950', isDeceased: true }),
@@ -338,7 +359,7 @@ describe('presumedDeceasedSet (T35)', () => {
         expect([...set].sort()).toEqual(['dated', 'old', 'switch']);
     });
 
-    it('an ancestor without a birth year is † when a descendant’s birth puts them past 120', () => {
+    it('an ancestor without a birth year is † when a descendant’s birth puts them past 110', () => {
         const data = tree([
             person('ggp', { childIds: ['gp' as PersonId] }),
             person('gp', { parentIds: ['ggp' as PersonId], childIds: ['kid' as PersonId] }),
@@ -350,5 +371,111 @@ describe('presumedDeceasedSet (T35)', () => {
         expect(set.has('gp')).toBe(true);     // born 1888 at the latest
         expect(set.has('ggp')).toBe(true);    // born 1876 at the latest
         expect(set.has('alive')).toBe(false); // marked as alive
+    });
+
+    it('one line with the living of the outputs and the Table (spec 166 K2.8): 110 years, a burial, the bounds', () => {
+        const year = NOW;
+        const data = tree([
+            // 115 years without a death: † on the card as in the Table and every output (the card once said 120).
+            person('old', { birthDate: String(year - 115) }),
+            person('young', { birthDate: String(year - 105) }),
+            // A burial of record without a date of death.
+            person('buried', { birthDate: '1950', events: [{ id: 'e1', type: 'burial', date: '2010' }] as Person['events'] }),
+            person('ph', { isPlaceholder: true }),
+        ]);
+        const set = presumedDeceasedSet(data, year);
+        expect([...set].sort()).toEqual(['buried', 'old']);
+        const living = livingPersonIds(data, year);
+        for (const id of Object.keys(data.persons)) {
+            if (id === 'ph') { expect(set.has(id) || living.has(id as PersonId)).toBe(false); continue; }
+            expect(set.has(id), id).toBe(!living.has(id as PersonId));
+        }
+    });
+});
+
+describe('two sets of the living shown in full (gift, spec 093 K6.5)', () => {
+    const ALL: LivingSensitive = { birthDates: true, addresses: true, contacts: true, photos: true, notes: true, religion: true, sources: true };
+    const FULL: LivingSensitive = { ...ALL, contacts: false };
+    const OTHERS: LivingSensitive = { birthDates: true, photos: true, addresses: false, contacts: false, notes: false, religion: false, sources: false };
+    const PHOTO = 'data:image/png;base64,AAAA';
+
+    /** a (shown in full) married to b (other living); b and c (other living) a couple too; a's earlier union with the deceased d. */
+    function family(): StromData {
+        const sensitive = (key: string): Partial<Person> => ({
+            birthDate: '1980-04-02', birthAddress: `Street ${key}`, emails: [`${key}@example.invalid`],
+            notes: `Note ${key}`, photo: PHOTO, sourceIds: [`src-${key}`],
+            events: [{ id: `rel-${key}`, type: 'religion', note: `Faith ${key}` }, { id: `res-${key}`, type: 'residence', address: `Home ${key}` }],
+        });
+        const data = tree(
+            person('a', { firstName: 'Quenby', ...sensitive('a'), partnerships: ['ab' as PartnershipId, 'ad' as PartnershipId] }),
+            person('b', { firstName: 'Ysmay', gender: 'female', ...sensitive('b'), partnerships: ['ab' as PartnershipId, 'bc' as PartnershipId] }),
+            person('c', { firstName: 'Pellam', ...sensitive('c'), partnerships: ['bc' as PartnershipId] }),
+            person('d', { firstName: 'Dorcas', gender: 'female', birthDate: '1900', deathDate: '1970', partnerships: ['ad' as PartnershipId] }),
+        );
+        const couple = (id: string, p1: string, p2: string) => ({
+            id: id as PartnershipId, person1Id: p1 as PersonId, person2Id: p2 as PersonId, childIds: [], status: 'married' as const,
+            address: `Couple home ${id}`, note: `Couple note ${id}`, sourceIds: [`src-${id}`], photo: PHOTO,
+        });
+        data.partnerships = { ab: couple('ab', 'a', 'b'), bc: couple('bc', 'b', 'c'), ad: couple('ad', 'a', 'd') } as StromData['partnerships'];
+        data.sources = Object.fromEntries(['a', 'b', 'c', 'ab', 'bc', 'ad'].map(k => [`src-${k}`, { id: `src-${k}`, title: `Register ${k}` }])) as StromData['sources'];
+        for (const k of ['a', 'b']) addPersonMedia(data, k as PersonId, { id: `m-${k}`, name: `${k}.jpg`, mimeType: 'image/jpeg', dataUrl: 'data:,', sizeBytes: 1 });
+        for (const k of ['ab', 'ad']) putMedia(data, { id: `m-${k}`, name: `${k}.jpg`, mimeType: 'image/jpeg', dataUrl: 'data:,', sizeBytes: 1, places: [{ partnershipId: k as PartnershipId }] });
+        return data;
+    }
+    const opts = (extra: object = {}) => ({ keepDeceasedSources: true, fullIds: ['a'], sensitive: FULL, ...extra });
+    const mediaIds = (d: StromData) => treeMedia(d).map(m => m.id).sort();
+
+    it('under full: those in fullIds by `sensitive`, the other living by `othersSensitive`', () => {
+        const out = applyLivingPrivacy(family(), 'full', NOW, opts({ othersSensitive: OTHERS }));
+        const a = P(out).a, b = P(out).b, c = P(out).c;
+        expect([a.birthAddress, a.notes, a.emails, a.sourceIds]).toEqual(['Street a', 'Note a', undefined, ['src-a']]);
+        expect(a.events?.map(e => e.type)).toEqual(['religion', 'residence']);
+        for (const x of [b, c]) {
+            expect(x.firstName).not.toBe(LIVING_LABEL);
+            expect(x.birthDate).toBe('1980-04-02');
+            expect(x.photo).toBe(PHOTO);
+            expect([x.birthAddress, x.notes, x.emails, x.sourceIds, x.events]).toEqual([undefined, undefined, undefined, undefined, undefined]);
+        }
+        expect(Object.keys(out.sources ?? {}).sort()).toEqual(['src-a', 'src-ad']);
+        // Attachments go with the other living's sources (off): b's own; a's stay.
+        expect(mediaIds(out)).toEqual(['m-a', 'm-ad']);
+    });
+
+    it('a couple of one shown in full and one other living takes the stricter set; one with a deceased partner the living one\'s', () => {
+        const out = applyLivingPrivacy(family(), 'full', NOW, opts({ othersSensitive: OTHERS }));
+        const ab = out.partnerships['ab' as PartnershipId];
+        expect([ab.address, ab.note, ab.sourceIds, ab.photo]).toEqual([undefined, undefined, undefined, PHOTO]);
+        const bc = out.partnerships['bc' as PartnershipId];
+        expect([bc.address, bc.note, bc.sourceIds]).toEqual([undefined, undefined, undefined]);
+        const ad = out.partnerships['ad' as PartnershipId];
+        expect([ad.address, ad.note, ad.sourceIds]).toEqual(['Couple home ad', 'Couple note ad', ['src-ad']]);
+        // Stricter by kind: the full set without photos and the others' without addresses hide both.
+        const strict = applyLivingPrivacy(family(), 'full', NOW, opts({ sensitive: { ...ALL, photos: false }, othersSensitive: { ...ALL, addresses: false } }));
+        const sab = strict.partnerships['ab' as PartnershipId];
+        expect([sab.address, sab.photo, sab.note]).toEqual([undefined, undefined, 'Couple note ab']);
+        expect(mediaIds(strict)).not.toContain('m-ab');
+        expect(P(strict).b.birthAddress).toBeUndefined();
+        expect(P(strict).b.photo).toBe(PHOTO);
+        expect(P(strict).a.birthAddress).toBe('Street a');
+        expect(P(strict).a.photo).toBeUndefined();
+    });
+
+    it('without othersSensitive nothing changes: under full every living person by `sensitive`', () => {
+        const out = applyLivingPrivacy(family(), 'full', NOW, opts());
+        for (const k of ['a', 'b', 'c']) {
+            expect(P(out)[k].birthAddress).toBe(`Street ${k}`);
+            expect(P(out)[k].emails).toBeUndefined();
+        }
+        expect(out.partnerships['ab' as PartnershipId].address).toBe('Couple home ab');
+        expect(mediaIds(out)).toEqual(['m-a', 'm-ab', 'm-ad', 'm-b']);
+    });
+
+    it('othersSensitive has no say under the other modes', () => {
+        const out = applyLivingPrivacy(family(), 'initials', NOW, opts({ othersSensitive: ALL }));
+        expect(P(out).a.birthAddress).toBe('Street a');
+        expect(P(out).b.firstName).toBe('Y.');
+        expect(P(out).b.birthAddress).toBeUndefined();
+        expect(P(out).b.photo).toBeUndefined();
+        expect(out.partnerships['ab' as PartnershipId].address).toBeUndefined();
     });
 });

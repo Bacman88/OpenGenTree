@@ -1,5 +1,5 @@
 import { test, expect, Page } from '@playwright/test';
-import { openApp, card, openPersonSubmenu, openTreeActions } from './helpers.js';
+import { openApp, asWindowlessTab, card, openPersonSubmenu, openTreeActions } from './helpers.js';
 
 /**
  * The research's actions from the app (a Strom Research tree, on a computer):
@@ -101,10 +101,10 @@ test.describe('the Research menu', () => {
         await expect(page.locator('#actions-menu-dropdown')).not.toContainText('Research');
         await openResearchMenu(page);
         await expect(page.locator('#actions-menu-dropdown')).not.toHaveClass(/active/);
-        // Frequent first (waiting, agent, the research, the send), then now and then (a version to load, the
-        // phone: offered while the research is not running too, its dialog starts it).
+        // The overview first (spec 057 §7.1), then frequent (waiting, agent, the research, the send), then now and
+        // then (a version to load, the phone: offered while the research is not running too, its dialog starts it).
         await expect(submenuItems(page).locator('.research-item-label'))
-            .toHaveText(['Awaiting action', 'Continue with the agent', 'Open research', 'Send changes', 'Load new version', 'Connect phone…']);
+            .toHaveText(['Research overview', 'Awaiting action', 'Continue with the agent', 'Open research', 'Send changes', 'Load new version', 'Connect phone…']);
         await expect(page.locator('#research-item-waiting')).toHaveAttribute('aria-label', 'Awaiting action: 2');
         const chat = page.locator('#research-item-chat');
         await expect(chat.locator('.research-ai-badge')).toHaveText('AI');
@@ -115,11 +115,11 @@ test.describe('the Research menu', () => {
         await expect(page.locator('#research-item-open')).toHaveAttribute('aria-description', /^Continues in the research on this computer/);
 
         await page.locator('#research-item-open').click();
-        await expect(page.locator('.toast')).toContainText('Opening the research…');
-        await expect(page.locator('.toast')).toContainText('Continue in the terminal window.');
+        // The menu closed: the state of the link in a toast until the research says it took the link.
+        await expect(page.locator('.toast--progress').last()).toContainText('Opening the research…');
         await openResearchMenu(page);
         await page.locator('#research-item-chat').click();
-        await expect(page.locator('.toast')).toContainText('Opening the agent…');
+        await expect(page.locator('.toast--progress').last()).toContainText('Opening the agent…');
         await openResearchMenu(page);
         await page.locator('#research-item-send').click();
         expect(await launched(page)).toEqual([
@@ -132,7 +132,7 @@ test.describe('the Research menu', () => {
     test('an action the research did not announce is missing', async ({ page }) => {
         await setup(page, ['send', 'open']);
         await openResearchMenu(page);
-        await expect(submenuItems(page).locator('.research-item-label')).toHaveText(['Open research', 'Send changes', 'Connect phone…']);
+        await expect(submenuItems(page).locator('.research-item-label')).toHaveText(['Research overview', 'Open research', 'Send changes', 'Connect phone…']);
         await expect(page.locator('#research-menu-signal')).toBeHidden();
     });
 
@@ -142,29 +142,35 @@ test.describe('the Research menu', () => {
         await openResearchMenu(page, { expandMore: true });
         await page.locator('#research-item-version').click();
         expect(await launched(page)).toEqual([`strom-research://app?tree=${UUID}`]);
-        await expect(page.locator('.toast .toast-spinner')).toBeVisible();
-        await expect(page.locator('.toast')).toContainText('Waiting for the new version from the research…');
+        // The wait in its progress toast (waiting buttons §2.8): the one spinner, then the failure with Try again.
+        const wait = page.locator('.toast--progress');
+        await expect(wait.locator('.busy-spin')).toBeVisible();
+        await expect(wait).toContainText('Waiting for the new version from the research…');
         await page.clock.fastForward(20_500);
-        await expect(page.locator('.toast')).toHaveText('The research did not answer. Start it and try again.');
+        await expect(wait).toHaveAttribute('role', 'alert');
+        await expect(wait).toContainText('The research did not answer. Start it and try again.');
+        await expect(wait.getByRole('button', { name: 'Try again' })).toBeVisible();
 
-        // It came in time: the spinner goes, the import takes over.
+        // It came in time: the spinner goes (the failure before with it), the import takes over.
         await openResearchMenu(page, { expandMore: true });
         await page.locator('#research-item-version').click();
-        await expect(page.locator('.toast .toast-spinner')).toBeVisible();
+        await expect(wait.locator('.busy-spin')).toBeVisible();
+        await expect(page.locator('.toast', { hasText: 'did not answer' })).toHaveCount(0);
         await page.evaluate(() => window.Strom.UI.openExternalRequest(new URLSearchParams('import-url=https://example.com/x.ged')));
-        await expect(page.locator('.toast .toast-spinner')).toHaveCount(0);
+        await expect(wait.locator('.busy-spin')).toHaveCount(0);
         await page.clock.fastForward(25_000);
-        await expect(page.locator('.toast')).not.toContainText('did not answer');
+        await expect(page.locator('.toast', { hasText: 'did not answer' })).toHaveCount(0);
     });
 
     test('"Load new version": the version opening in another tab (app in a browser) ends the wait here', async ({ page, context }) => {
         await setup(page);
         await openResearchMenu(page, { expandMore: true });
         await page.locator('#research-item-version').click();
-        await expect(page.locator('.toast .toast-spinner')).toBeVisible();
+        await expect(page.locator('.toast--progress .busy-spin')).toBeVisible();
         const other = await context.newPage();
+        await asWindowlessTab(other);
         await other.goto(`/strom.html?import-url=${encodeURIComponent('http://127.0.0.1:5995/tree.ged')}`);
-        await expect(page.locator('.toast .toast-spinner')).toHaveCount(0);
+        await expect(page.locator('.toast--progress .busy-spin')).toHaveCount(0);
         await other.close();
     });
 
@@ -197,7 +203,7 @@ test.describe('the Research menu', () => {
     test('nothing announced, the research not known here: Start the research, Send changes, and the way to install it', async ({ page }) => {
         await setup(page, []);
         await openResearchMenu(page);
-        await expect(submenuItems(page)).toHaveText(['Start the research', 'Send changes', 'Connect phone…', 'Not installed? Install…']);
+        await expect(submenuItems(page)).toHaveText(['Research overview', 'Start the research', 'Send changes', 'Connect phone…', 'Not installed? Install…']);
         await page.locator('#research-item-start').click();
         expect(await launched(page)).toEqual([`strom-research://open?tree=${UUID}`]);
         await openResearchMenu(page, { expandMore: true });
@@ -209,14 +215,14 @@ test.describe('the Research menu', () => {
         await setup(page, []);
         await page.evaluate(([uuid, base]) => localStorage.setItem(`strom-research-bridge:${uuid}`, JSON.stringify({ base })), [UUID, BRIDGE]);
         await openResearchMenu(page);
-        await expect(submenuItems(page)).toHaveText(['Start the research', 'Send changes', 'Connect phone…', 'What is Strom Research']);
+        await expect(submenuItems(page)).toHaveText(['Research overview', 'Start the research', 'Send changes', 'Connect phone…', 'What is Strom Research']);
     });
 
     test('links switched off in Settings: neither start nor install is offered', async ({ page }) => {
         await setup(page, []);
         await page.evaluate(() => localStorage.setItem('strom-research-links-off', '1'));
         await openResearchMenu(page);
-        await expect(submenuItems(page)).toHaveText(['Send changes', 'Connect phone…', 'What is Strom Research']);
+        await expect(submenuItems(page)).toHaveText(['Research overview', 'Send changes', 'Connect phone…', 'What is Strom Research']);
     });
 
     test('research known here: another tree has no "Ancestor research" (no way to its website)', async ({ page }) => {
@@ -279,7 +285,7 @@ test.describe('live research: Awaiting action', () => {
         await recordLaunches(page);
         // Order of the sections: at work → waiting → changes.
         const headings = await panel.locator('.live-section__title').allTextContents();
-        expect(headings).toEqual(['At work', 'Awaiting action · 2', 'Latest changes']);
+        expect(headings).toEqual(['At work', 'Awaiting action · 2', 'Diary']);
         await expect(panel.locator('.live-waiting .live-time').first()).toHaveText(/just now|min/);
         await expect(panel).toContainText('Answer in the research.');
         const answers = panel.locator('.live-waiting-answer');
@@ -302,9 +308,10 @@ test.describe('live research: Awaiting action', () => {
         await expect(page.locator('#research-menu-following .research-sync-title')).toHaveText('Following live');
         await expect(page.locator('#research-menu-following .research-sync-sub')).toHaveText('tree is locked');
         await expect(page.locator('#research-menu-following')).toHaveAttribute('aria-label', 'Following live');
-        // The first level as design 2d with the overview under the agent: the tree is the research's own, nothing of it to send (menu 1020 §2.7).
+        // The first level: the overview and Stop following first (spec 057 §7.1), then design 2d — the tree is the
+        // research's own, nothing of it to send (menu 1020 §2.7).
         await expect(page.locator('#research-menu > .research-menu-group > .tree-switcher-action .research-item-label'))
-            .toHaveText(['Awaiting action', 'Continue with the agent', 'Research overview', 'Open research', 'Other actions']);
+            .toHaveText(['Research overview', 'End following', 'Awaiting action', 'Continue with the agent', 'Open research', 'Other actions']);
         await expect(page.locator('#research-item-send')).toHaveCount(0);
         await page.locator('#research-item-waiting').click();
         await expect(panel).not.toHaveClass(/collapsed/);
@@ -342,7 +349,7 @@ test.describe('person menu: Research ›', () => {
         await personMenu(page, 'Jan');
         await openPersonSubmenu(page, 'research');
         await page.locator('.context-submenu [data-action="research-ask"]').click();
-        await expect(page.locator('.toast')).toContainText('Opening the agent…');
+        await expect(page.locator('.toast--progress').last()).toContainText('Opening the agent…');
         expect(await launched(page)).toEqual([
             `strom-research://research?tree=${UUID}&person=P0012&direction=ancestors`,
             `strom-research://chat?tree=${UUID}&person=P0012`,
@@ -368,7 +375,7 @@ test.describe('person menu: Research ›', () => {
         await dialog.getByText('With family').click();
         await dialog.getByRole('button', { name: 'Add in the research, opens in the research' }).click();
         await expect(dialog).toHaveCount(0);
-        await expect(page.locator('.toast')).toContainText('Opening the research…');
+        await expect(page.locator('.toast--progress').last()).toContainText('Opening the research…');
 
         await personMenu(page, 'Jan');
         await openPersonSubmenu(page, 'research');

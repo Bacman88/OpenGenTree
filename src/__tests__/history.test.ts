@@ -175,17 +175,21 @@ describe('where a person lived', () => {
         events: [residence('1870', 'Horní Lhota'), residence('1880', 'Lhotka')],
         deathDate: '1900', deathPlace: 'Lhotka',
     })]);
-    const pts = residencePoints(computePersonLifeline(d, 'a'));
-    it('takes the nearest dated point; a tie takes the earlier one', () => {
-        expect(placesInYear(pts, 1850)).toEqual(['Lhota']);
-        expect(placesInYear(pts, 1854)).toEqual(['Lhota']);     // 16 vs 16 → earlier
-        expect(placesInYear(pts, 1855)).toEqual(['Horní Lhota']);
-        expect(placesInYear(pts, 1830)).toEqual(['Lhota']);
-        expect(placesInYear(pts, 1950)).toEqual(['Lhotka']);
+    const pts = residencePoints(computePersonLifeline(d, 'a'), 'Lhota');
+    it('each place from its first record − LIVED_MARGIN to its last + LIVED_MARGIN (the research\'s rule)', () => {
+        expect(placesInYear(pts, 1833)).toEqual(['Lhota']);      // 1838 − 5
+        expect(placesInYear(pts, 1832)).toEqual([]);
+        expect(placesInYear(pts, 1843)).toEqual(['Lhota']);      // 1838 + 5
+        expect(placesInYear(pts, 1850)).toEqual([]);             // no record near: nowhere
+        expect(placesInYear(pts, 1865)).toEqual(['Horní Lhota']);
+        // After the death (the last point) only LIVED_MARGIN years without the life's end; the life's bounds cut it anyway.
+        expect(placesInYear(pts, 1905)).toEqual(['Lhotka']);
+        expect(placesInYear(pts, 1906)).toEqual([]);
+        expect(placesInYear(pts, 1905, { death: 1900, deceased: true })).toEqual([]);
     });
-    it('a year right on a move gives both places', () => {
-        expect(placesInYear(pts, 1870)).toEqual(['Lhota', 'Horní Lhota']);
-        expect(placesInYear(pts, 1900)).toEqual(['Lhotka']);    // same place, no move
+    it('the margins of two places may meet: both places', () => {
+        expect(placesInYear(pts, 1875)).toEqual(['Horní Lhota', 'Lhotka']);
+        expect(placesInYear(pts, 1890)).toEqual(['Lhotka']);    // between two records at the same place
     });
 });
 
@@ -249,20 +253,21 @@ describe('computePersonHistory', () => {
         expect(r.items.every(i => i.age === '')).toBe(true);
     });
 
-    it('without a death year the life ends at the last dated point', () => {
+    it('without a death year the life ends LIVED_MARGIN after an old last dated point (lifeEndYear)', () => {
         const living = person('y', { birthDate: '1850', birthPlace: 'Lhota', events: [residence('1867', 'Lhota')] });
         const r = computePersonHistory(data([living]), 'y', payload(base), 'cs');
-        expect(r.items.map(i => i.ev.id)).toEqual(['cz-bohemia-0002', 'L0001']);
+        expect(r.items.map(i => i.ev.id)).toEqual(['cz-bohemia-0002', 'L0001', 'cz-bohemia-0004']);
     });
 
-    it('without a death year the life ends at the last year of a period (resided FROM … TO …), not at its start', () => {
+    it('without a death year the life counts from the last year of a period (resided FROM … TO …), not from its start', () => {
         const vaclav = person('v', { birthDate: '1880', birthPlace: 'Ves', events: [residence('1901/1910', 'Horní Lhota')] });
         const p = payload({
             events: [regionEvent('cz-bohemia-0005', 1907), regionEvent('cz-bohemia-0006', 1914)],
             places: { 'Horní Lhota': { events: ['cz-bohemia-0005', 'cz-bohemia-0006'] } },
         });
         const r = computePersonHistory(data([vaclav]), 'v', p, 'cs');
-        expect(r.items.map(i => i.ev.id)).toEqual(['cz-bohemia-0005']);
+        // The life ends 1915 (1910 + LIVED_MARGIN): 1914 is in it, so is the place.
+        expect(r.items.map(i => i.ev.id)).toEqual(['cz-bohemia-0005', 'cz-bohemia-0006']);
         expect(r.items[0].age).toBe('věk 27');
     });
 
@@ -558,7 +563,7 @@ describe('history manager payload (1028)', () => {
     });
 
     it('hides a whole region and an event in the whole tree', () => {
-        const anna = person('anna', { birthDate: '1838', birthPlace: 'Lhota', deathDate: '1890' });
+        const anna = person('anna', { birthDate: '1838', birthPlace: 'Lhota', deathDate: '1890', deathPlace: 'Lhota' });
         const d = data([anna]);
         const base = {
             events: [regionEvent('cz-bohemia-0001', 1866), regionEvent('cz-bohemia-0002', 1870), localEvent('L0001', 1866)],

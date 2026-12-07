@@ -140,14 +140,15 @@ test.describe('tree overview', () => {
         await expect(anc.getByRole('button', { name: 'Line ends (3)' })).toBeVisible();
     });
 
-    test('Fix opens the validation details and Escape comes back to the overview', async ({ page }) => {
+    test('Fix opens the Data issues of the tree check and Escape comes back to the overview', async ({ page }) => {
         const treeId = await setup(page);
         const dialog = await openOverview(page, treeId);
         await section(dialog, 'focus').getByRole('button', { name: 'Fix' }).click();
-        await expect(page.locator('#tree-validation-modal')).toBeVisible();
-        await expect(dialog).toBeHidden();
+        await expect(page.locator('#tree-health-modal')).toBeVisible();
+        // The overview stays under the report (as under the statistics), the report on its Data issues.
+        await expect(page.locator('#tree-health-modal [data-kst-sec="errors"] .tov-sec-head')).toHaveAttribute('aria-expanded', 'true');
         await page.keyboard.press('Escape');
-        await expect(page.locator('#tree-validation-modal')).toBeHidden();
+        await expect(page.locator('#tree-health-modal')).toBeHidden();
         await expect(dialog).toBeVisible();
     });
 
@@ -282,8 +283,10 @@ test.describe('tree overview', () => {
         await expect(section(page.locator('#tree-overview-modal'), 'quality')).toHaveAttribute('data-ready', 'true');
         // Structure: one family; the quick actions (nothing to clean up: disabled).
         await expect(quality.locator('[data-block="structure"] .tov-struct-line')).toHaveText('4 unions. All people are connected into one family.');
-        await expect(quality.locator('[data-block="actions"] .tov-btn')).toHaveText(
-            ['Validation details', 'Clean up orphaned places (0)', 'Split into families']);
+        // Their names (Validation details carries its working words, hidden, from the start: §1.2).
+        await expect.poll(() => quality.locator('[data-block="actions"] .tov-btn').evaluateAll(bs =>
+            bs.map(b => ((b.querySelector('.b-idle') ?? b).textContent ?? '').trim())))
+            .toEqual(['Data issues ›', 'Clean up orphaned places (0)', 'Split into families']);
         await expect(quality.getByRole('button', { name: 'Clean up orphaned places (0)' })).toBeDisabled();
         // People without a source: the highlight with Cite.
         await evidence.locator('[data-kind="noSource"]').click();
@@ -364,7 +367,9 @@ test.describe('tree overview', () => {
         await page.locator('#actions-tree-row').hover();
         const rows = page.locator('#actions-tree-submenu .tree-switcher-action[data-action^="overview"]');
         await expect(rows).toHaveText(['Tree overview', 'Data quality']);
-        await expect(rows.nth(1)).toHaveClass(/is-quiet/);
+        // Data quality reads like its neighbour, not muted as if it were off (T43).
+        const [overviewColor, qualityColor] = await rows.evaluateAll(els => els.map(el => getComputedStyle(el).color));
+        expect(qualityColor).toBe(overviewColor);
         await page.keyboard.press('Escape');
 
         // The tree manager's ⋯ → Tree overview: the manager steps aside and comes back on Escape.
@@ -427,10 +432,10 @@ test.describe('tree overview', () => {
         // The error card offers the validation details instead of Fix: reading them changes nothing.
         const card = section(dialog, 'focus').locator('.tov-card[data-card="validation"]');
         await expect(card.getByRole('button', { name: 'Fix' })).toHaveCount(0);
-        const details = card.getByRole('button', { name: 'Validation details' });
+        const details = card.getByRole('button', { name: 'Data issues ›' });
         await expect(details).not.toHaveAttribute('aria-disabled', 'true');
         await details.click();
-        await expect(page.locator('#tree-validation-modal')).toBeVisible();
+        await expect(page.locator('#tree-health-modal')).toBeVisible();
         await page.keyboard.press('Escape');
         await expect(dialog).toBeVisible();
         await expect(section(dialog, 'focus').getByRole('button', { name: 'Open tree and show' })).toHaveCount(2);
@@ -828,7 +833,7 @@ test.describe('tree overview: ask the family, certainty, the Data quality shortc
         await expect(block.locator('.tov-block-title')).toHaveText('Certainty of research facts');
         // After Data completeness.
         expect(await section(dialog, 'quality').locator('[data-block]').evaluateAll(els => els.map(el => (el as HTMLElement).dataset.block)))
-            .toEqual(['consistency', 'completeness', 'certainty', 'evidence', 'structure', 'actions']);
+            .toEqual(['check', 'consistency', 'completeness', 'certainty', 'evidence', 'structure', 'actions']);
         await expect(block.locator('.tov-cert-leg')).toHaveText(['Proven', 'Probable', 'Possible', 'Lead']);
         await expect(block.locator('.tov-cert-label')).toHaveText(['Birth', 'Death', 'Marriage']);
         const birth = block.locator('.tov-cert-row[data-fact="birth"]');
@@ -946,7 +951,7 @@ test.describe('tree overview: ask the family, certainty, the Data quality shortc
         await expect(section(dialog, 'quality').locator('.tov-sec-head')).toBeInViewport();
         await page.keyboard.press('Escape');
 
-        // In the manager, for a tree that is not open: muted at text level, opens Data quality read only.
+        // In the manager, for a tree that is not open: drawn like its neighbours, opens Data quality read only.
         await importTree(page, { persons: { x: { id: 'x', firstName: 'Ida', lastName: 'Berg', gender: 'female', isPlaceholder: false, partnerships: [], parentIds: [], childIds: [] } }, partnerships: {} }, 'Berg', 'x');
         await page.evaluate(() => window.Strom.UI.showTreeManagerDialog());
         const row = page.locator('.tree-manager-item', { hasText: 'Lindqvist' });
@@ -958,15 +963,9 @@ test.describe('tree overview: ask the family, certainty, the Data quality shortc
             item.locator('.tree-row-menu-label').evaluate(el => el.getBoundingClientRect().x),
         ]);
         expect(qualityX).toBe(overviewX);
-        const [quietColor, textLight] = await item.evaluate(el => [getComputedStyle(el).color, (() => {
-            const probe = document.createElement('span');
-            probe.style.color = 'var(--text-light)';
-            document.body.appendChild(probe);
-            const c = getComputedStyle(probe).color;
-            probe.remove();
-            return c;
-        })()]);
-        expect(quietColor).toBe(textLight);
+        // The same colour as Tree overview above it (T43).
+        const overviewColor = await row.locator('.tree-row-menu.open .tree-row-menu-item[data-action="overview"]').evaluate(el => getComputedStyle(el).color);
+        expect(await item.evaluate(el => getComputedStyle(el).color)).toBe(overviewColor);
         await item.click();
         dialog = page.locator('#tree-overview-modal .modal.tov');
         await expect(dialog.locator('.tov-inactive')).toBeVisible();
@@ -983,7 +982,9 @@ test.describe('tree overview: ask the family, certainty, the Data quality shortc
         const sheet = page.locator('.bottom-sheet-tree-actions');
         const item = sheet.locator('.tree-actions-row[data-action="overview-quality"]');
         await expect(item).toHaveText('Data quality');
-        await expect(item).toHaveClass(/is-quiet/);
+        // The same colour as Tree overview above it, not muted as if it were off (T43).
+        const overviewColor = await sheet.locator('.tree-actions-row[data-action="overview"]').evaluate(el => getComputedStyle(el).color);
+        expect(await item.evaluate(el => getComputedStyle(el).color)).toBe(overviewColor);
         expect(Math.round((await item.boundingBox())!.height)).toBeGreaterThanOrEqual(48);
         await item.click();
         const dialog = page.locator('#tree-overview-modal .modal.tov');
@@ -1117,7 +1118,7 @@ test.describe('tree overview: the jump to a section, the findings', () => {
         await context.close();
     });
 
-    test('the leads are one line under the problems; it opens the validation on the Leads; the comma stays next to the name', async ({ page }) => {
+    test('the leads are one line under the problems; it opens the Data issues on the Leads; the comma stays next to the name', async ({ page }) => {
         const data = family();
         const baptism = (id: string, date: string): P => ({
             id, type: 'baptism', date, participants: [{ id: `pt_${id}`, role: 'godparent', name: 'Ivar Dahl' }],
@@ -1157,14 +1158,14 @@ test.describe('tree overview: the jump to a section, the findings', () => {
         });
         expect(Math.abs(gap)).toBeLessThan(1.5);
 
-        // The line opens the validation with the Problems closed and the Leads open.
+        // The line opens the Data issues filtered to the Leads (091): the other sections not drawn.
         await leads.locator('.tov-link').click();
-        const validation = page.locator('#tree-validation-modal');
+        const validation = page.locator('#tree-health-modal');
         await expect(validation).toBeVisible();
-        await expect(validation.locator('.vq-section[data-section="problem"] > .vq-section-head')).toHaveAttribute('aria-expanded', 'false');
+        await expect(validation.locator('.kst-filter [data-filter="trace"]')).toHaveAttribute('aria-pressed', 'true');
         await expect(validation.locator('.vq-section[data-section="trace"] > .vq-section-head')).toHaveAttribute('aria-expanded', 'true');
         await expect(validation.locator('.vq-section[data-section="trace"] .vq-group')).toHaveCount(2);
-        await expect(validation.locator('.vq-section[data-section="problem"] .vq-group')).toHaveCount(0);
+        await expect(validation.locator('.vq-section[data-section="error"], .vq-section[data-section="warning"]')).toHaveCount(0);
         await page.keyboard.press('Escape');
         await expect(validation).toBeHidden();
 
@@ -1176,5 +1177,119 @@ test.describe('tree overview: the jump to a section, the findings', () => {
         await page.evaluate(() => window.Strom.UI.setLanguage('de' as never));
         const de = section(await openOverview(page, treeId, { section: 'quality', scroll: true }), 'quality');
         await expect(de.locator('.tov-leads')).toHaveText('2 Hinweise ›');
+    });
+});
+
+test.describe('Research › to the Research overview (spec 057 §7.5)', () => {
+    /** The open tree tied to an invented research (not followed, no bridge known). */
+    async function researchTree(page: Page, width: number, height: number, data = family()): Promise<string> {
+        await page.setViewportSize({ width, height });
+        await openApp(page);
+        const treeId = await importTree(page, data, 'Lindqvist', data.defaultPersonId);
+        await page.evaluate((id) => {
+            window.Strom.TreeManager.setResearchLink(id as never, {
+                id: '6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d', fingerprint: 'x', syncedAt: new Date().toISOString(),
+            });
+        }, treeId);
+        return treeId;
+    }
+
+    /** "Research ›" at the right of the head of Where to focus; a click closes the dialog and opens the Research overview. */
+    async function followLink(page: Page, dialog: Locator, minHeight: number): Promise<void> {
+        const head = section(dialog, 'focus').locator('.tov-sec-h');
+        const link = head.locator('.tov-research-link');
+        await expect(link).toHaveText('Research ›');
+        await expect(link.locator('.research-open-mark, .ai-badge')).toHaveCount(0);
+        const h = (await head.boundingBox())!;
+        const b = (await link.boundingBox())!;
+        expect(b.x + b.width).toBeGreaterThan(h.x + h.width - 40);
+        expect(b.height).toBeGreaterThanOrEqual(minHeight);
+        // The head still opens and closes the section.
+        await expect(head.locator('.tov-sec-head')).toHaveAttribute('aria-expanded', 'true');
+        expect(await dialog.locator('.tov-scroll').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+        await link.click();
+        await expect(page.locator('#tree-overview-modal')).toHaveCount(0);
+        await expect(page.locator('#research-overview')).toBeVisible();
+        expect(await page.evaluate(() => window.Strom.UI.isFollowingActiveResearch())).toBe(false);
+    }
+
+    test('a research tree at 1440: the link in the head of Where to focus opens the Research overview', async ({ page }) => {
+        const treeId = await researchTree(page, 1440, 900);
+        await followLink(page, await openOverview(page, treeId), 30);
+    });
+
+    test('phone 390: the link is 44 px to a finger and opens the Research overview', async ({ browser }) => {
+        const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+        const page = await context.newPage();
+        const treeId = await researchTree(page, 390, 844);
+        await followLink(page, await openOverview(page, treeId), 44);
+        await context.close();
+    });
+
+    test('no research: no link; another tree\'s overview: no link; an empty research tree: the link in the dialog\'s head', async ({ page }) => {
+        const plain = await setup(page);
+        let dialog = await openOverview(page, plain);
+        await expect(dialog.locator('.tov-research-link')).toHaveCount(0);
+        await page.keyboard.press('Escape');
+        const research = await importTree(page, { persons: {}, partnerships: {} }, 'Prázdný výzkum');
+        await page.evaluate((id) => {
+            window.Strom.TreeManager.setResearchLink(id as never, {
+                id: '7b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e', fingerprint: 'x', syncedAt: new Date().toISOString(),
+            });
+        }, research);
+        // Another tree (not the open one) has no research overview here.
+        dialog = await openOverview(page, plain);
+        await expect(dialog.locator('.tov-research-link')).toHaveCount(0);
+        await page.keyboard.press('Escape');
+        dialog = await openOverview(page, research);
+        await expect(dialog.locator('.tov-sec')).toHaveCount(0);
+        const link = dialog.locator('.tov-titlebar .tov-research-link');
+        await expect(link).toHaveText('Research ›');
+        await link.click();
+        await expect(page.locator('#research-overview')).toBeVisible();
+    });
+});
+
+test.describe('the tree check of a large tree (C102, waiting buttons §8)', () => {
+    test('Data issues says "Checking…" at the button before the check, its width kept, then opens the report', async ({ page }) => {
+        test.setTimeout(90_000);
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await openApp(page);
+        const { data, rootId } = syntheticTree({ persons: 5200, seed: 11 });
+        const treeId = await page.evaluate(async ({ data, rootId }) => {
+            const S = window.Strom;
+            const id = await S.DataManager.importAsNewTree(data, 'Synthetic');
+            S.TreeRenderer.setFocus(rootId);
+            await S.TreeRenderer.renderAsync();
+            return id as string;
+        }, { data, rootId });
+        const dialog = await openOverview(page, treeId);
+        const quality = dialog.locator('.tov-sec[data-section="quality"]');
+        const head = quality.locator('.tov-sec-head');
+        if (await head.getAttribute('aria-expanded') !== 'true') await head.click();
+        const button = quality.locator('.tov-sec-body').getByRole('button', { name: 'Data issues ›', exact: true });
+        await expect(button).toBeVisible();
+        // What the button says before the dialog opens (the check blocks the page: watched, not polled).
+        await button.evaluate((b) => {
+            const w = window as unknown as { __said: string[] };
+            w.__said = [];
+            new MutationObserver(() => {
+                if (b.getAttribute('aria-busy') === 'true' && !document.getElementById('tree-health-modal')) {
+                    w.__said.push(`${b.querySelector('.b-busy')?.textContent ?? ''}|${Math.round(b.getBoundingClientRect().width)}`);
+                }
+            }).observe(b, { attributes: true, childList: true, subtree: true, characterData: true });
+        });
+        const rest = Math.round((await button.boundingBox())!.width);
+        await button.click();
+        await expect(page.locator('#tree-health-modal')).toBeVisible();
+        const said = await page.evaluate(() => (window as unknown as { __said: string[] }).__said);
+        // The button's own short words (drawn with it: the count would widen it by half in German, §1.2).
+        expect(said.some(t => t.startsWith('Checking…|'))).toBe(true);
+        for (const t of said) expect(Math.abs(Number(t.split('|')[1]) - rest)).toBeLessThanOrEqual(1);
+        // Back in the overview, the button is itself again.
+        await page.keyboard.press('Escape');
+        await expect(dialog).toBeVisible();
+        await expect(button).not.toHaveAttribute('aria-busy', 'true');
+        await expect(button).not.toHaveAttribute('aria-disabled', 'true');
     });
 });

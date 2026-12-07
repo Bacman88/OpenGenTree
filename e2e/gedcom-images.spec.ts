@@ -1,6 +1,6 @@
 import { test, expect, Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
-import { openApp } from './helpers.js';
+import { openApp, mergeCreateNewTree, chooseExportPrivacy } from './helpers.js';
 
 /**
  * Images through GEDCOM, the way a user does it: a tree with a portrait, a
@@ -75,7 +75,7 @@ async function exportGedcom(page: Page): Promise<string> {
     await page.evaluate(() => window.Strom.UI.exportTargetTreeGedcom());
     const pwd = page.locator('#export-password-modal');
     await expect(pwd).toBeVisible();
-    await pwd.locator('#export-privacy-mode').selectOption('full');
+    await chooseExportPrivacy(pwd, 'full');
     // Photos, attachments and sources are on by default — the user's default path.
     for (const id of ['#export-content-photos', '#export-content-attachments', '#export-content-sources']) {
         await expect(pwd.locator(id)).toBeChecked();
@@ -89,16 +89,11 @@ async function exportGedcom(page: Page): Promise<string> {
 
 async function importGedcom(page: Page, gedPath: string, name: string, withImages: boolean): Promise<void> {
     await page.locator('#gedcom-input').setInputFiles(gedPath);
-    const result = page.locator('#gedcom-result-modal');
+    const result = page.locator('#merge-modal');
     await expect(result).toBeVisible();
     const images = result.locator('#gedcom-import-images');
     if ((await images.isChecked()) !== withImages) await images.setChecked(withImages);
-    await result.locator('#gedcom-new-tree-btn').click();
-    const dialog = page.locator('#import-tree-modal');
-    await expect(dialog).toBeVisible();
-    await dialog.locator('#import-tree-name').fill(name);
-    await dialog.getByRole('button', { name: 'Import' }).click();
-    await expect(dialog).toBeHidden();
+    await mergeCreateNewTree(page, result, name);
 }
 
 /** The imported person (by name) with the images the open tree holds for it. */
@@ -108,18 +103,21 @@ async function readBack(page: Page, first: string, last: string) {
         const p = Object.values(data.persons).find(x => x.firstName === f && x.lastName === l)!;
         const sources = Object.values(data.sources ?? {});
         const src = sources.find(s => (p.sourceIds ?? []).includes(s.id));
-        return {
+        // The pictures whole: the tree holds a stored one as its pool reference (spec 135).
+        return window.Strom.Images.expandedData({
             photo: p.photo ?? null,
             photoName: p.photoOriginalName ?? null,
-            attachments: (p.attachments ?? []).map(a => ({
+            // The portrait's own record (data v25): the same picture, apart from the attachments.
+            portraitRecords: window.Strom.DataManager.personMedia(p.id).filter(a => a.dataUrl === p.photo).length,
+            attachments: window.Strom.DataManager.personMedia(p.id).filter(a => a.dataUrl !== p.photo).map(a => ({
                 name: a.name, mimeType: a.mimeType, dataUrl: a.dataUrl, note: a.note ?? null,
-                linkedToSource: !!src && a.sourceId === src.id,
+                linkedToSource: !!src && a.places.some(pl => 'sourceId' in pl && pl.sourceId === src.id),
             })),
             source: src ? {
                 title: src.title, reference: src.reference ?? null, transcript: src.transcript ?? null,
                 excerpts: (src.excerpts ?? []).map(e => ({ dataUrl: e.dataUrl, width: e.width, height: e.height })),
             } : null,
-        };
+        });
     }, [first, last] as const);
 }
 
@@ -141,6 +139,7 @@ test('GEDCOM export carries the images and a re-import brings them back', { tag:
     const back = await readBack(page, tree.first, tree.last);
     expect(back.photo).toBe(img.photo);
     expect(back.photoName).toBe('jan.jpg');
+    expect(back.portraitRecords).toBe(1);
     expect(back.attachments).toEqual([{
         name: 'matrika-fol12.jpg', mimeType: 'image/jpeg', dataUrl: img.scan, note: 'Kniha narozených 12', linkedToSource: true,
     }]);
@@ -169,6 +168,7 @@ test('importing the same GEDCOM without images keeps the data, leaves the images
     await importGedcom(page, gedPath, 'Without images', false);
     const back = await readBack(page, tree.first, tree.last);
     expect(back.photo).toBeNull();
+    expect(back.portraitRecords).toBe(0);
     expect(back.attachments).toEqual([]);
     expect(back.source?.title).toBe('Křest Jana 1850');
     expect(back.source?.transcript).toBe('Johann, ehelicher Sohn');

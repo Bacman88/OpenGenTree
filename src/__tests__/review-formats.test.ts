@@ -16,6 +16,7 @@ import { extractSubtree } from '../subtree.js';
 import { StorageManager } from '../storage.js';
 import { StromData, Person, Partnership, PersonId, PartnershipId, Gender } from '../types.js';
 import { strings } from '../strings.js';
+import { addPersonMedia, personMedia } from '../media.js';
 
 // ---------- helpers ----------
 
@@ -169,7 +170,7 @@ describe('V15: merging the same GEDCOM twice does not double its content', () =>
         const jan = byFirst(d, 'Jan');
         expect(jan.events?.filter(e => e.type === 'baptism')).toHaveLength(1);
         expect(jan.events?.filter(e => e.type === 'occupation')).toHaveLength(1);
-        expect(jan.attachments).toHaveLength(1);
+        expect(personMedia(d, jan.id)).toHaveLength(1);
         expect(Object.keys(d.sources ?? {})).toHaveLength(1);
         const srcId = Object.keys(d.sources!)[0];
         expect(jan.events?.find(e => e.type === 'baptism')?.sourceIds).toEqual([srcId]);
@@ -334,6 +335,12 @@ describe('S10: date phrases', () => {
         expect(ev.date).toBe('~1900');
         expect(ev.note).toBe(strings.gedcomNotes.datePhrase('INT 1900 (per census)'));
     });
+    it('a month and year in figures is the date, with no note (T42)', () => {
+        const d = conv(GED('0 @I1@ INDI\n1 NAME Jan /Novák/\n1 SEX M\n1 BAPM\n2 DATE Cca 07/1987')).data;
+        const ev = byFirst(d, 'Jan').events![0];
+        expect(ev.date).toBe('~1987-07');
+        expect(ev.note).toBeUndefined();
+    });
 });
 
 describe('S11 / S14: family structure', () => {
@@ -395,7 +402,7 @@ describe('S12: a single-parent family keeps witnesses and story', () => {
 });
 
 describe('S17: nothing dropped silently', () => {
-    it('an inline SOUR becomes a source; EVEN keeps its value; ABBR titles; DATA is reported', () => {
+    it('an inline SOUR becomes a source; EVEN keeps its value; ABBR titles; DATA > EVEN is read (spec 095)', () => {
         const r = conv(GED([
             '0 @I1@ INDI', '1 NAME Jan /E/', '1 SEX M',
             '1 SOUR Vzpomínky babičky, sepsané 1950 v Lho', '2 CONC tě',
@@ -411,7 +418,9 @@ describe('S17: nothing dropped silently', () => {
         expect(custom.customLabel).toBe('Neštěstí');
         expect(custom.note).toBe('Velký požár');
         expect(jan.events!.find(e => e.type === 'baptism')!.sourceIds).toHaveLength(1);
-        expect(r.stats.droppedTagSummary).toContain('DATA ×1');
+        // The record's `1 DATA / 2 EVEN DEAT` is the events it records (Source.events), no longer left out.
+        expect(Object.values(r.data.sources!).find(s => s.title === 'Kniha zemřelých')!.events).toEqual(['DEAT']);
+        expect(r.stats.droppedTagSummary).not.toContain('DATA');
     });
 });
 
@@ -426,7 +435,7 @@ describe('embedded media types', () => {
         ].join('\n')));
         const jan = byFirst(r.data, 'Jan');
         expect(jan.photo).toBe('data:image/png;base64,iVBORw==');
-        expect(jan.attachments?.map(a => a.mimeType)).toEqual(['application/pdf']);
+        expect(personMedia(r.data, jan.id).map(a => a.mimeType)).toEqual(['application/pdf']);
         expect(r.stats.skippedMedia).toBe(2);
     });
 });
@@ -507,8 +516,8 @@ describe('export -> import round-trip', () => {
     it('S16: content options leave the embedded media out', () => {
         const d = tree([P('a', 'Jan', 'Novák', {
             photo: 'data:image/jpeg;base64,AAAA',
-            attachments: [{ id: 'x', name: 'scan', mimeType: 'image/png', dataUrl: 'data:image/png;base64,BBBB', sizeBytes: 3 }],
         })]);
+        addPersonMedia(d, 'a' as PersonId, { id: 'x', name: 'scan', mimeType: 'image/png', dataUrl: 'data:image/png;base64,BBBB', sizeBytes: 3 });
         const full = exportToGedcom(d).content;
         expect(full).toContain('base64');
         const lean = exportToGedcom(d, undefined, {

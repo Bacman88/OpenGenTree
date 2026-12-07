@@ -10,6 +10,7 @@ import { describe, it, expect } from 'vitest';
 import { parseGedcom, convertToStrom } from '../ged-parser.js';
 import { exportToGedcom } from '../ged-exporter.js';
 import { validateTreeData } from '../validation.js';
+import { addPersonMedia, personMedia, mediaSourceId } from '../media.js';
 import { StromData, PersonId, PartnershipId } from '../types.js';
 
 function importGed(ged: string): StromData {
@@ -403,11 +404,11 @@ describe('GEDCOM media (OBJE) and standard sources', () => {
         const person = Object.values(r.data.persons)[0];
         person.photo = PNG;
         person.photoOriginalName = 'grandpa.png';
-        person.attachments = [{
+        const att1 = addPersonMedia(r.data, person.id, {
             id: 'att1', name: 'oddaci-list.pdf', mimeType: 'application/pdf',
             dataUrl: 'data:application/pdf;base64,' + 'UERGREFUQQ=='.repeat(60),
             sizeBytes: 480,
-        }];
+        });
         const out = exportToGedcom(r.data).content;
         for (const line of out.split('\n')) expect(line.length).toBeLessThanOrEqual(255);
 
@@ -415,10 +416,11 @@ describe('GEDCOM media (OBJE) and standard sources', () => {
         const p2 = Object.values(again.data.persons)[0];
         expect(p2.photo).toBe(PNG);
         expect(p2.photoOriginalName).toBe('grandpa.png');
-        expect(p2.attachments).toHaveLength(1);
-        expect(p2.attachments![0].name).toBe('oddaci-list.pdf');
-        expect(p2.attachments![0].mimeType).toBe('application/pdf');
-        expect(p2.attachments![0].dataUrl).toBe(person.attachments[0].dataUrl);
+        const files2 = personMedia(again.data, p2.id);
+        expect(files2).toHaveLength(1);
+        expect(files2[0].name).toBe('oddaci-list.pdf');
+        expect(files2[0].mimeType).toBe('application/pdf');
+        expect(files2[0].dataUrl).toBe(att1.dataUrl);
     });
 
     it('big images export in linear time and come back whole (40 MB export took 45 s)', () => {
@@ -427,15 +429,16 @@ describe('GEDCOM media (OBJE) and standard sources', () => {
         const person = Object.values(r.data.persons)[0];
         // ~6 MB of base64 in three attachments: the quadratic chunker needed minutes.
         const big = (seed: string) => 'data:image/jpeg;base64,' + (seed + 'AbCdEfGh+/').repeat(200_000);
-        person.attachments = ['A', 'B', 'C'].map((k, i) => ({
+        ['A', 'B', 'C'].forEach((k, i) => addPersonMedia(r.data, person.id, {
             id: `att${i}`, name: `scan-${k}.jpg`, mimeType: 'image/jpeg', dataUrl: big(k), sizeBytes: 1,
         }));
         const t = performance.now();
         const out = exportToGedcom(r.data).content;
         expect(performance.now() - t).toBeLessThan(3000);
         for (const line of out.split('\n')) expect(line.length).toBeLessThanOrEqual(255);
-        const p2 = Object.values(conv(out).data.persons)[0];
-        expect(p2.attachments!.map(a => a.dataUrl)).toEqual(person.attachments.map(a => a.dataUrl));
+        const again = conv(out).data;
+        const p2 = Object.values(again.persons)[0];
+        expect(personMedia(again, p2.id).map(a => a.dataUrl)).toEqual(personMedia(r.data, person.id).map(a => a.dataUrl));
     });
 
     it('long Czech and emoji text splits on byte limits without losing a character', () => {
@@ -458,17 +461,17 @@ describe('GEDCOM media (OBJE) and standard sources', () => {
         const r = conv(ged);
         const person = Object.values(r.data.persons)[0];
         const srcId = Object.keys(r.data.sources!)[0];
-        person.attachments = [{
+        addPersonMedia(r.data, person.id, {
             id: 'att1', name: 'strana-57.jpg', mimeType: 'image/png', dataUrl: PNG, sizeBytes: 60,
-            note: 'Levá strana, zápis č. 12\nkmotr soused', sourceId: srcId,
-        }];
+            note: 'Levá strana, zápis č. 12\nkmotr soused',
+        }, srcId);
         const out = exportToGedcom(r.data).content;
         expect(out).toContain('2 _SOUR @S1@');
 
         const again = conv(out);
-        const att = Object.values(again.data.persons)[0].attachments![0];
+        const att = personMedia(again.data, Object.values(again.data.persons)[0].id)[0];
         expect(att.note).toBe('Levá strana, zápis č. 12\nkmotr soused');
-        expect(att.sourceId).toBe(Object.keys(again.data.sources!)[0]);
+        expect(mediaSourceId(att)).toBe(Object.keys(again.data.sources!)[0]);
     });
 
     it('external OBJE file paths are collected for bulk media attachment', () => {
@@ -477,7 +480,7 @@ describe('GEDCOM media (OBJE) and standard sources', () => {
             '1 OBJE', '2 FORM jpeg', '2 FILE C:\\photos\\jan.jpg',
         ].join('\n'));
         const r = conv(ged);
-        expect(Object.values(r.data.persons)[0].attachments).toBeUndefined();
+        expect(personMedia(r.data, Object.values(r.data.persons)[0].id)).toHaveLength(0);
         // External refs are no longer dropped: they are collected so the
         // import summary can offer bulk media attachment (M3).
         expect(r.externalMedia).toHaveLength(1);
@@ -636,9 +639,10 @@ describe('MyHeritage export quirks (M1, real-export shapes)', () => {
         expect(r.stats.droppedTagSummary).not.toMatch(/_UPD|RIN|_UID/);
     });
 
-    it('RESI e-mail lands in the event note with @@ unescaped', () => {
+    it('a RESI of an e-mail alone is the person\'s contact with @@ unescaped, no residence (spec 134 K0.10)', () => {
         const jana = Object.values(importGed(MH).persons).find(p => p.firstName === 'Jana')!;
-        expect(jana.events!.find(e => e.type === 'residence')!.note).toBe('E-mail: jana@example.com');
+        expect(jana.emails).toEqual(['jana@example.com']);
+        expect(jana.events?.some(e => e.type === 'residence')).toBeFalsy();
     });
 
     it('ENGA becomes the couple\'s engagement event', () => {
@@ -784,9 +788,17 @@ describe('name variants survive the round-trip (K3)', () => {
         expect(person.nameVariants).toEqual(['Fischek', 'u Kovare']);
     });
 
-    it('writes them back as further NAME lines', () => {
+    it('writes them back as further NAME lines, each "also known as" (spec 166 C21)', () => {
         const ged = exportGed(importGed(GED));
-        expect(ged).toMatch(/1 NAME Josef \/Fisek\/\n1 NAME Fischek\n1 NAME u Kovare/);
+        expect(ged).toMatch(/1 NAME Josef \/Fisek\/\n1 NAME Fischek\n2 TYPE aka\n1 NAME u Kovare\n2 TYPE aka\n/);
+    });
+
+    it('reads variants typed "aka" back as variants, never as the name after marriage or the birth one (spec 166 C21)', () => {
+        const once = importGed(GED);
+        const again = Object.values(importGed(exportGed(once)).persons)[0];
+        expect(again.nameVariants).toEqual(['Fischek', 'u Kovare']);
+        expect(again.lastName).toBe('Fisek');
+        expect(again.marriedSurname).toBeUndefined();
     });
 
     it('survives import → export → import unchanged', () => {
@@ -814,14 +826,17 @@ describe('register-harvest tags: CHR, EVEN+TYPE, CENS', () => {
 0 TRLR
 `;
 
-    it('imports CHR as baptism, EVEN+TYPE and CENS as labelled custom events', () => {
+    it('imports CHR as baptism, EVEN+TYPE as a labelled custom event, CENS as a census', () => {
         const data = importGed(GED);
         const person = Object.values(data.persons)[0];
         const byType = (t: string) => (person.events ?? []).filter(e => e.type === t);
         expect(byType('baptism')).toHaveLength(1);
         expect(byType('baptism')[0].place).toBe('Lipany');
+        expect(byType('census')).toHaveLength(1);
+        expect(byType('census')[0]).toMatchObject({ date: '1869', place: 'Lipany 12' });
+        expect(byType('census')[0].customLabel).toBeUndefined();
         const custom = byType('custom');
-        expect(custom.map(e => e.customLabel).sort()).toEqual(['Census', 'Rychtář']);
+        expect(custom.map(e => e.customLabel).sort()).toEqual(['Rychtář']);
         const rychtar = custom.find(e => e.customLabel === 'Rychtář')!;
         expect(rychtar.date).toBe('1888');
         expect(rychtar.place).toBe('Lipany');
@@ -835,6 +850,12 @@ describe('register-harvest tags: CHR, EVEN+TYPE, CENS', () => {
         const ged = exportGed(once);
         expect(ged).toContain('1 EVEN');
         expect(ged).toContain('2 TYPE Rychtář');
+    });
+
+    it('a census goes out under its own tag, not as a labelled EVEN', () => {
+        const ged = exportGed(importGed(GED));
+        expect(ged).toMatch(/^1 CENS\n2 DATE 1869\n2 PLAC Lipany 12$/m);
+        expect(ged).not.toContain('2 TYPE Census');
     });
 });
 
@@ -1112,10 +1133,12 @@ describe('register entries: what hangs under BIRT, DEAT and MARR', () => {
     it('keeps the citation of the birth and death entry on those fields', () => {
         const data = importGed(GED);
         const jan = Object.values(data.persons).find(p => p.firstName === 'Jan')!;
-        // BIRT and DEAT cite the same entry: one source, cited by both fields.
+        // BIRT and DEAT cite the same book; DEAT names no page, so it gets none (not BIRT's).
         expect(jan.birthSourceIds).toHaveLength(1);
-        expect(jan.deathSourceIds).toEqual(jan.birthSourceIds);
+        expect(jan.deathSourceIds).toHaveLength(1);
         expect(data.sources![jan.birthSourceIds![0]].title).toBe('Matrika narozených Lipany 1840-1870');
+        expect(data.sources![jan.deathSourceIds![0]].title).toBe('Matrika narozených Lipany 1840-1870');
+        expect(data.sources![jan.deathSourceIds![0]].reference ?? '').toBe('');
         // The PAGE under the citation becomes the source reference.
         expect(data.sources![jan.birthSourceIds![0]].reference).toBe('sign. LIP-N5, fol. 123');
         // …and they go back under BIRT and DEAT.

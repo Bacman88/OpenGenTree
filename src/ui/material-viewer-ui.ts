@@ -12,21 +12,31 @@
  * See src/ui/module.ts for the composition pattern.
  */
 
+import { isPendingImageUrl } from '../research-image-refs.js';
+import { imageLoads } from '../image-loads.js';
+import { materialImageWait } from './materials-ui.js';
+import { mediaPersonId, treeMedia } from '../media.js';
 import { setResearchOpenLabel } from './research-open-mark.js';
 import { DataManager } from '../data.js';
 import { TreeRenderer } from '../renderer.js';
 import { Person, PersonId } from '../types.js';
 import { strings, getCurrentLanguage } from '../strings.js';
-import { researchPersonRef, researchLinkMark } from '../research-link.js';
+import { researchLinkMark } from '../research-link.js';
 import { announcedResearchScheme } from '../research-device.js';
+import { deviceBlobUrl, openBridgeFile } from '../device/device-bridge.js';
+import { parseDeviceBridge } from '../research-link.js';
 import {
     MaterialItem, cachedMaterialList, materialFileItem, materialType, materialKindLabel, materialFolder,
     materialFromKey, fileExt, fileUrl, thumbUrl, materialSystemLink, getCachedThumb, researchMakesThumb,
-    batchFolderLabel, materialDate,
+    batchFolderLabel, materialDate, attachmentItem,
 } from '../materials.js';
-import { pdfBlobFromDataUrl } from '../attachments.js';
+import { iconSvg } from '../icons.js';
+import { detailsKeys, materialDetailsEdit, materialDetailsFields, materialDetailsOf } from './material-details-ui.js';
+import { attachmentResizeState } from '../attachments.js';
+import { isPoolRef } from '../image-ref.js';
+import { openPdfValue, wireImageDownload } from './image-file.js';
 import { formatBytesShort } from './originals-ui.js';
-import { openViewerList, closeImageViewer, viewerListOpen, redrawViewerList, relayoutViewer, ViewerSlots } from './image-viewer.js';
+import { openViewerList, closeImageViewer, viewerListOpen, viewerListIndex, redrawViewerList, relayoutViewer, goViewerList, ViewerSlots } from './image-viewer.js';
 import { MaterialOpenCtx, MaterialsContext, appendBreakable, materialItemSha, materialTileLetters, treeAttachmentsKey } from './materials-ui.js';
 import { uiModule } from './module.js';
 
@@ -48,9 +58,102 @@ interface ViewerState {
     expanded: boolean;
     /** The tree's attachments when it was last drawn (a commit that changed them redraws). */
     drawnAttachments: string;
+    /** The item whose title, kind and date are being edited (its key; spec 102 §2). */
+    editing: string | null;
+    /** "Where used" shows all its places (§3; "+ N more" clicked). */
+    usesOpen: boolean;
+    /** Go through (spec 102 §8c): the files saved, the shown file's unsaved change (saved when going on). */
+    review: { saved: Set<string>; pending: (() => Promise<void>) | null; index: number } | null;
+    /** The stage waits for a file of the tree still on its way (spec 116 §5): its coming draws the stage again. */
+    stageWaits?: boolean;
+}
+
+/**
+ * A text field's caret (or selection) reaches its start / end: ← / → go
+ * along the review only from there (the whole title selected goes on).
+ */
+function caretAt(el: EventTarget | null, end: boolean): boolean {
+    if (!(el instanceof HTMLInputElement) || el.type !== 'text') return true;
+    return end ? (el.selectionEnd ?? 0) === el.value.length : (el.selectionStart ?? 0) === 0;
+}
+
+function inTextField(el: EventTarget | null): boolean {
+    return el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement && el.type === 'text');
 }
 
 let viewer: ViewerState | null = null;
+
+/** The edit fields' selectors whose typed text a redraw keeps. */
+const DRAFT_FIELDS = ['.mat-edit-title', '.mat-edit-date', '.mat-edit-note'];
+
+/** What was typed or chosen in the panel's edit fields (only what differs from what they were drawn with), and the focus. */
+interface EditDraft {
+    key: string;
+    values: [string, string][];
+    kind?: string;
+    focus?: { sel: string; start: number | null; end: number | null; dir: 'forward' | 'backward' | 'none' | null };
+}
+
+function viewerEditForm(): HTMLElement | null {
+    return document.querySelector<HTMLElement>('#image-viewer-panel .mv-edit-form');
+}
+
+function pressedKind(form: HTMLElement): string {
+    return form.querySelector<HTMLElement>('.mat-edit-kind-opt[aria-pressed="true"]')?.dataset.kind ?? '';
+}
+
+function takeEditDraft(st: ViewerState): EditDraft | null {
+    const form = st.editing ? viewerEditForm() : null;
+    if (!form || !st.editing) return null;
+    const values: [string, string][] = [];
+    for (const sel of DRAFT_FIELDS) {
+        const el = form.querySelector<HTMLInputElement | HTMLTextAreaElement>(sel);
+        if (el && el.value !== el.defaultValue) values.push([sel, el.value]);
+    }
+    const seg = form.querySelector<HTMLElement>('.mat-edit-kind');
+    const kind = seg && pressedKind(form) !== (seg.dataset.drawnKind ?? '') ? pressedKind(form) : undefined;
+    const active = document.activeElement;
+    let focus: EditDraft['focus'];
+    if (active instanceof HTMLElement && form.contains(active)) {
+        const sel = DRAFT_FIELDS.find(f => active.matches(f))
+            ?? (active.matches('.mat-edit-kind-opt') && active.dataset.kind ? `.mat-edit-kind-opt[data-kind="${active.dataset.kind}"]` : undefined);
+        const text = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement ? active : null;
+        if (sel) focus = { sel, start: text?.selectionStart ?? null, end: text?.selectionEnd ?? null, dir: text?.selectionDirection ?? null };
+    }
+    return values.length || kind !== undefined || focus ? { key: st.editing, values, ...(kind !== undefined ? { kind } : {}), ...(focus ? { focus } : {}) } : null;
+}
+
+function putEditDraft(st: ViewerState, draft: EditDraft | null): void {
+    const form = draft && st.editing === draft.key ? viewerEditForm() : null;
+    if (!form || !draft) return;
+    for (const [sel, value] of draft.values) {
+        const el = form.querySelector<HTMLInputElement | HTMLTextAreaElement>(sel);
+        if (!el) continue;
+        el.value = value;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    if (draft.kind !== undefined && pressedKind(form) !== draft.kind) {
+        form.querySelector<HTMLButtonElement>(draft.kind ? `.mat-edit-kind-opt[data-kind="${draft.kind}"]` : '.mat-edit-kind-opt[aria-pressed="true"]')?.click();
+    }
+    const f = draft.focus;
+    const el = f ? form.querySelector<HTMLElement>(f.sel) : null;
+    if (!f || !el) return;
+    el.focus({ preventScroll: true });
+    if ((el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) && f.start !== null && f.end !== null) {
+        el.setSelectionRange(f.start, f.end, f.dir ?? undefined);
+    }
+}
+
+/**
+ * The details drawn anew (the list or the tree changed: an answer of the
+ * research, a commit): what is being typed in the edit fields stays, with the
+ * focus and the caret (an answer while going through replaced the title under the hand).
+ */
+function redrawKeepingDraft(st: ViewerState): void {
+    const draft = takeEditDraft(st);
+    redrawViewerList();
+    putEditDraft(st, draft);
+}
 
 function h<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] {
     const el = document.createElement(tag);
@@ -59,26 +162,10 @@ function h<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: s
     return el;
 }
 
-function fullName(p: Person): string {
-    return `${p.firstName} ${p.lastName}`.trim();
-}
-
-/** REFN → the tree's person. */
-function treePersonsByRefn(): Map<string, Person> {
-    const out = new Map<string, Person>();
-    for (const p of DataManager.getAllPersons()) {
-        const refn = researchPersonRef(p.refn);
-        if (refn && !out.has(refn)) out.set(refn, p);
-    }
-    return out;
-}
-
 /** The person whose attachment this is (null: it is gone). */
 export function attachmentOwner(attachmentId: string): Person | null {
-    for (const p of DataManager.getAllPersons()) {
-        if (p.attachments?.some(a => a.id === attachmentId)) return p;
-    }
-    return null;
+    const id = mediaPersonId(DataManager.getMedia(attachmentId));
+    return id ? DataManager.getPerson(id) : null;
 }
 
 function receivedTime(iso: string): string {
@@ -100,21 +187,18 @@ function isViewableImage(item: MaterialItem): boolean {
 /** The attachment's own image (a data URL), when it has one. */
 function attachmentImage(item: MaterialItem): string | null {
     const att = item.attachment;
-    return att && !att.originalOnly && att.mimeType.startsWith('image/') && att.dataUrl ? att.dataUrl : null;
+    // A stand-in of a file still on its way is never an image to show (spec 116 §5).
+    return att && !att.originalOnly && att.mimeType.startsWith('image/') && att.dataUrl && !isPendingImageUrl(att.dataUrl) ? att.dataUrl : null;
 }
 
-function attachmentPdf(item: MaterialItem): { dataUrl: string; mimeType: string } | null {
+export function attachmentPdf(item: MaterialItem): { dataUrl: string; mimeType: string } | null {
     const att = item.attachment;
-    return att && !att.originalOnly && att.dataUrl && att.mimeType === 'application/pdf' ? { dataUrl: att.dataUrl, mimeType: att.mimeType } : null;
+    return att && !att.originalOnly && att.dataUrl && !isPendingImageUrl(att.dataUrl) && att.mimeType === 'application/pdf' ? { dataUrl: att.dataUrl, mimeType: att.mimeType } : null;
 }
 
-function openPdfBlob(pdf: { dataUrl: string; mimeType: string }): boolean {
-    const blob = pdfBlobFromDataUrl(pdf.dataUrl, pdf.mimeType);
-    if (!blob) return false;
-    const url = URL.createObjectURL(blob);
-    window.open(url, '_blank');
-    setTimeout(() => URL.revokeObjectURL(url), PDF_URL_LIFETIME_MS);
-    return true;
+/** Open the tree's PDF (a data URL, or a pooled one read as a Blob) in a new tab; false: not a PDF to open. */
+export function openPdfBlob(pdf: { dataUrl: string; mimeType: string }): boolean {
+    return openPdfValue(pdf.dataUrl, pdf.mimeType, undefined, PDF_URL_LIFETIME_MS);
 }
 
 function releaseUrls(state: ViewerState | null): void {
@@ -170,7 +254,19 @@ function viewerCard(letters: string, text: string, buttons: CardButton[], previe
         const img = h('img');
         img.alt = '';
         img.onerror = () => { tile.textContent = letters; };
-        img.src = preview;
+        if (parseDeviceBridge(preview)) {
+            // A preview of the bridge on a device (spec 094 P3): its bytes through the tunnel, never asked of
+            // the device base itself (the gateway does not serve it); the viewer lets the URL go when it closes.
+            const held = viewer;
+            void deviceBlobUrl(preview).then((url) => {
+                if (!url) { tile.textContent = letters; return; }
+                if (held && viewer === held) held.urls.push(url);
+                else setTimeout(() => URL.revokeObjectURL(url), 60_000);
+                img.src = url;
+            });
+        } else {
+            img.src = preview;
+        }
         tile.appendChild(img);
     } else {
         tile.textContent = letters;
@@ -212,7 +308,7 @@ export const materialViewerMethods = uiModule({
         const ctx = this.materialsContext();
         const sha = materialItemSha(item);
         if (!item.file || !ctx?.caps.bridgeUp || !ctx.base || !sha || !item.here) return false;
-        window.open(fileUrl(ctx.base, sha), '_blank', 'noopener');
+        openBridgeFile(fileUrl(ctx.base, sha));
         return true;
     },
 
@@ -220,20 +316,65 @@ export const materialViewerMethods = uiModule({
     openMaterialViewer(items: MaterialItem[], index: number, ctx: MaterialOpenCtx): void {
         if (!items[index]) return;
         this.closeMaterialsItemMenu();
-        const state: ViewerState = { items: [...items], ctx, urls: [], expanded: false, drawnAttachments: treeAttachmentsKey() };
+        const review = ctx.where === 'review';
+        const state: ViewerState = {
+            items: [...items], ctx, urls: [], expanded: false, drawnAttachments: treeAttachmentsKey(), editing: null, usesOpen: false,
+            review: review ? { saved: new Set(), pending: null, index } : null,
+        };
         viewer = state;
         openViewerList(
-            { count: state.items.length, index, show: (i, slots) => this.drawMaterialInViewer(i, slots) },
+            {
+                count: state.items.length, index,
+                show: (i, slots) => this.drawMaterialInViewer(i, slots),
+                // F2: the shown item's title, kind and date; P: Link to… (spec 102 §4).
+                key: (e) => {
+                    if (e.altKey || e.ctrlKey || e.metaKey || viewer !== state) return false;
+                    // Going through, the fields stay open: P and S work outside a text field (spec 102 §8c).
+                    if (state.editing && !(state.review && !inTextField(e.target))) return false;
+                    if (e.key === 'p' || e.key === 'P' || ((e.key === 's' || e.key === 'S') && state.review)) {
+                        const id = e.key === 'p' || e.key === 'P' ? 'attach' : 'makeSource';
+                        const btn = document.querySelector<HTMLElement>(`#image-viewer-panel .mv-act[data-action="${id}"]`);
+                        if (!btn || btn.getAttribute('aria-disabled') === 'true') return false;
+                        btn.click();
+                        return true;
+                    }
+                    if (e.key !== 'F2') return false;
+                    const item = state.items[viewerListIndex()];
+                    if (!item || materialDetailsEdit(item, this.materialsContext()) !== 'on') return false;
+                    this.editMaterialInViewer(item.key);
+                    return true;
+                },
+            },
             () => {
                 releaseUrls(state);
                 if (viewer === state) viewer = null;
+                if (state.review) {
+                    // Ended (Esc, ×, the last file): what was not saved stays as it was.
+                    state.review.pending = null;
+                    const saved = state.review.saved.size;
+                    this.showToast(strings.materials.bulkDone(saved, state.items.length), 5000, { closable: true, kind: 'materials' });
+                    state.ctx.done?.(saved);
+                }
             },
         );
     },
 
+    /** Go through: save the shown file's change (if any) and go to the next one; after the last the review ends. */
+    async reviewNext(delta: 1 | -1, save: boolean): Promise<void> {
+        const st = viewer;
+        if (!st?.review) return;
+        const pending = st.review.pending;
+        st.review.pending = null;
+        if (save && pending) await pending();
+        if (viewer !== st) return;
+        const at = viewerListIndex();
+        if (delta > 0 && at >= st.items.length - 1) { closeImageViewer(); return; }
+        goViewerList(delta);
+    },
+
     /** The remembered list changed: the shown item's details again (its image stays). */
     materialViewerListChanged(): void {
-        if (viewer && viewerListOpen()) redrawViewerList();
+        if (viewer && viewerListOpen()) redrawKeepingDraft(viewer);
     },
 
     /** A commit or an undo: the details again when the tree's attachments changed. */
@@ -242,19 +383,41 @@ export const materialViewerMethods = uiModule({
         const key = treeAttachmentsKey();
         if (key === viewer.drawnAttachments) return;
         viewer.drawnAttachments = key;
-        redrawViewerList();
+        // The shown file was on its way: it came (its image) or did not (Try again) — the stage too.
+        if (viewer.stageWaits) redrawViewerList({ stage: true });
+        else redrawKeepingDraft(viewer);
     },
 
     /** The item as it is now (the remembered list changed after an action; an attachment may be gone). */
     freshMaterialItem(item: MaterialItem): MaterialItem {
         let attachment = item.attachment;
-        if (attachment && !attachmentOwner(attachment.id)) attachment = undefined;
-        if (!item.file) return item;
+        // The tree's file as it is now (its title, kind or date may have changed).
+        if (attachment) {
+            // A file still on its way is the tree's too (spec 116 §5: the view's record, its stand-in).
+            const now = DataManager.getMedia(attachment.id) ?? imageLoads.view(DataManager.getData()).media?.[attachment.id];
+            attachment = now?.places.length ? now : undefined;
+        }
+        if (!item.file) return attachment ? { ...attachmentItem(attachment, item.persons), ...(item.uses !== undefined ? { uses: item.uses } : {}) } : item;
+        // Linked here (spec 102 §4) or restored: the tree's record of the same original joins it.
+        if (!attachment && item.file.sha) {
+            const sha = item.file.sha.toLowerCase();
+            attachment = treeMedia(DataManager.getData()).find(a => a.original?.sha256?.toLowerCase() === sha);
+        }
         const ctx = this.materialsContext();
         const list = ctx ? cachedMaterialList(ctx.treeId) : null;
         const file = list?.files.find(f => f.id === item.file!.id);
-        if (!list || !file) return attachment === item.attachment ? item : { ...materialFileItem(item.file, { batches: [] }, attachment), batch: item.batch };
-        return materialFileItem(file, list, attachment);
+        const built = !list || !file
+            ? (attachment === item.attachment ? item : { ...materialFileItem(item.file, { batches: [] }, attachment), batch: item.batch })
+            : materialFileItem(file, list, attachment);
+        // The file of a source (spec 102 §7): its sources as the research says them now.
+        const of = ctx?.caps.list && ctx.caps.sourceOf ? (file ?? item.file).uses?.of : undefined;
+        const fresh = of?.length ? { ...built, sourceOf: of } : built;
+        // Taken out of the tree and not back yet: still hidden "removed".
+        const wasId = item.removedId ?? item.attachment?.id;
+        const out = !attachment && wasId ? DataManager.getMedia(wasId) : undefined;
+        if (out && !out.places.length && out.removed) return { ...fresh, removedId: out.id, hidden: { reason: 'removed' } };
+        if (fresh.removedId && attachment) { const { removedId: _r, hidden: _h, ...rest } = fresh; return rest; }
+        return fresh;
     },
 
     drawMaterialInViewer(index: number, slots: ViewerSlots): void {
@@ -263,9 +426,160 @@ export const materialViewerMethods = uiModule({
         const item = this.freshMaterialItem(st.items[index]);
         st.items[index] = item;
         const ctx = this.materialsContext();
-        slots.pos(strings.materials.viewerPos(index + 1, st.items.length, st.ctx.label ?? ''));
+        let pending: (() => Promise<void>) | null = null;
+        if (st.review) {
+            // Another file: the one before keeps what was typed in it (← → and a swipe save as well).
+            if (st.review.index !== index) {
+                pending = st.review.pending;
+                st.review.pending = null;
+                st.review.index = index;
+            }
+            // "Esc ends" only where there is a keyboard: a touch screen's line would run under the zoom buttons.
+            const esc = window.matchMedia('(pointer: coarse)').matches ? '' : ` · ${strings.materials.reviewEsc}`;
+            slots.pos(`${strings.materials.reviewHead(index + 1, st.items.length, st.ctx.label ?? '')}${esc}`);
+            st.editing = materialDetailsEdit(item, ctx) === 'on' ? item.key : null;
+            st.expanded = true;
+        } else slots.pos(strings.materials.viewerPos(index + 1, st.items.length, st.ctx.label ?? ''));
+        if (st.editing && st.editing !== item.key) st.editing = null;
         if (!slots.redraw) this.drawMaterialStage(item, ctx, slots, st);
         this.drawMaterialPanel(item, ctx, slots.panel, st);
+        // Saved after this file is drawn: the save's redraw draws the panel anew instead of a second copy.
+        if (pending) void pending();
+        // Going through: the title field ready for typing (on a computer; a phone's keyboard waits for a tap).
+        if (st.review && st.editing === item.key && !slots.redraw && !window.matchMedia?.('(pointer: coarse)').matches) {
+            const ready = (): void => {
+                if (viewer !== st || viewerListIndex() !== index) return;
+                const title = slots.panel.querySelector<HTMLInputElement>('.mat-edit-title');
+                if (!title || document.activeElement === title) return;
+                title.focus();
+                title.select();
+            };
+            // At once when going on (←, →, Enter, Skip), so a key pressed right after reaches the field
+            // and not the viewer behind it (a → there would move the image instead of going on).
+            ready();
+            // The first file is drawn before the overlay takes the focus: after it, once more.
+            setTimeout(ready, 0);
+        }
+    },
+
+    /** The panel's title becomes its fields (✎, F2, "Add a title"). */
+    editMaterialInViewer(key: string): void {
+        const st = viewer;
+        if (!st) return;
+        st.editing = key;
+        st.expanded = true;
+        redrawViewerList();
+        const title = document.querySelector<HTMLInputElement>('#image-viewer-panel .mat-edit-title');
+        title?.focus();
+        title?.select();
+    },
+
+    /** Back from editing: the panel again, the focus on ✎. */
+    endMaterialEdit(): void {
+        const st = viewer;
+        if (!st) return;
+        st.editing = null;
+        redrawViewerList();
+        document.querySelector<HTMLElement>('#image-viewer-panel .mv-edit')?.focus();
+    },
+
+    /** The edit's fields with Save / Cancel (Enter, Esc; Esc does not close the viewer). */
+    materialEditForm(item: MaterialItem): HTMLElement {
+        const m = strings.materials;
+        const { note: _note, ...before } = materialDetailsOf(item);
+        const fields = materialDetailsFields(before);
+        const form = h('div', 'mv-edit-form');
+        form.appendChild(fields.root);
+        const bar = h('div', 'mv-edit-bar');
+        const save = h('button', 'mv-act is-primary', strings.buttons.save);
+        save.type = 'button';
+        save.dataset.action = 'saveDetails';
+        const cancel = h('button', 'mv-act', strings.buttons.cancel);
+        cancel.type = 'button';
+        cancel.dataset.action = 'cancelDetails';
+        const st = viewer;
+        if (st?.review) return this.reviewEditForm(item, form, fields, before, bar, save, cancel);
+        bar.append(save, cancel, h('span', 'mv-keys', m.keysHint));
+        form.appendChild(bar);
+        const run = async () => {
+            if (save.getAttribute('aria-busy') === 'true') return;
+            const after = fields.read();
+            if (!after) return;
+            save.setAttribute('aria-busy', 'true');
+            const ok = await this.saveMaterialDetails(item, before, after);
+            save.removeAttribute('aria-busy');
+            if (ok && viewer?.editing === item.key) this.endMaterialEdit();
+        };
+        save.addEventListener('click', () => void run());
+        cancel.addEventListener('click', () => this.endMaterialEdit());
+        detailsKeys(form, () => void run(), () => this.endMaterialEdit());
+        return form;
+    },
+
+    /**
+     * The fields while going through (8c): "Save and next →" (under Without
+     * source: "Create a source from this file…" first), "Skip"; Enter or →
+     * at the field's end save and go on, ← goes back (saving), Esc ends.
+     */
+    reviewEditForm(item: MaterialItem, form: HTMLElement, fields: ReturnType<typeof materialDetailsFields>, before: ReturnType<typeof materialDetailsOf>, bar: HTMLElement, save: HTMLButtonElement, skip: HTMLButtonElement): HTMLElement {
+        const m = strings.materials;
+        const st = viewer!;
+        const review = st.review!;
+        save.textContent = m.saveNext;
+        save.dataset.action = 'saveNext';
+        skip.textContent = m.skipFile;
+        skip.dataset.action = 'skip';
+        const touch = window.matchMedia?.('(pointer: coarse)').matches;
+        const keys = h('span', touch ? 'mv-keys is-swipe' : 'mv-keys', touch ? m.reviewSwipe : m.reviewKeys);
+        if (st.ctx.noSource && this.canEditSources() && !DataManager.isReadOnly()) {
+            const make = h('button', 'mv-act is-primary', m.makeSource);
+            make.type = 'button';
+            make.dataset.action = 'reviewSource';
+            save.classList.remove('is-primary');
+            make.addEventListener('click', () => void (async () => {
+                await review.pending?.();
+                review.pending = null;
+                const fresh = this.freshMaterialItem(item);
+                if (await this.makeSourceFromMaterial(fresh, { personId: this.materialContextPerson() }) && viewer === st) {
+                    review.saved.add(item.key);
+                    void this.reviewNext(1, false);
+                }
+            })());
+            bar.append(make);
+        }
+        bar.append(save, skip, keys);
+        form.appendChild(bar);
+        // What would be saved now (none when nothing changed or the date cannot be read).
+        const pending = async (): Promise<void> => {
+            const after = fields.read();
+            if (!after) return;
+            const changed = after.title !== before.title || after.kind !== before.kind || after.date !== before.date;
+            if (!changed) return;
+            if (await this.saveMaterialDetails(item, before, after)) review.saved.add(item.key);
+        };
+        review.pending = pending;
+        save.addEventListener('click', () => void this.reviewNext(1, true));
+        skip.addEventListener('click', () => void this.reviewNext(1, false));
+        form.dataset.ownKeys = '';
+        form.addEventListener('keydown', (e) => {
+            if (e.isComposing) return;
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                review.pending = null;
+                closeImageViewer();
+            } else if (e.key === 'Enter' && e.target instanceof HTMLInputElement) {
+                e.preventDefault();
+                e.stopPropagation();
+                if (fields.read()) void this.reviewNext(1, true);
+            } else if ((e.key === 'ArrowRight' || e.key === 'ArrowLeft') && !e.shiftKey && caretAt(e.target, e.key === 'ArrowRight')
+                && !(e.target as HTMLElement).closest('.mat-edit-kind')) {
+                e.preventDefault();
+                e.stopPropagation();
+                void this.reviewNext(e.key === 'ArrowRight' ? 1 : -1, true);
+            }
+        });
+        return form;
     },
 
     /** The image, or the card for a file the browser does not show (§4.1, §8.1). */
@@ -279,13 +593,27 @@ export const materialViewerMethods = uiModule({
         const attImage = attachmentImage(item);
         const pdf = attachmentPdf(item);
         const type = materialType(item.mime, itemName(item));
-        const systemLink = inArchive && ctx && sha && ctx.caps.links !== false
+        const systemLink = inArchive && ctx && sha && ctx.caps.openLinks !== false
             ? materialSystemLink(ctx.researchId, sha, announcedResearchScheme()) : null;
         const openSystem: CardButton[] = systemLink ? [{ label: m.openSystem, run: () => this.launchResearchLink(systemLink), research: researchLinkMark('media') !== 'none' }] : [];
         const startUrl = this.researchStartUrl();
         const start: CardButton[] = startUrl ? [{ label: strings.sync.startResearch, run: () => this.researchSyncAction('startResearch'), primary: true, research: this.researchSyncActionMark('startResearch') !== 'none' }] : [];
         const fallback = () => slots.card(viewerCard(letters, m.openSystemText(ext), openSystem));
 
+        // A file of the tree still on its way (spec 116 §5, as §4.4): "Loading the photo…", or not come with Try again.
+        const waits = materialImageWait(item);
+        st.stageWaits = waits !== 'none';
+        if (waits === 'loading' || waits === 'failed') {
+            const id = item.attachment?.id;
+            slots.wait(waits, waits === 'failed' && id ? () => imageLoads.retry([`media:${id}`]) : undefined);
+            return;
+        }
+
+        // A family tree file (spec 117 §5): no preview, its letters and its kind.
+        if (item.tree) {
+            slots.card(viewerCard(letters, m.treeFile, []));
+            return;
+        }
         // Only in the tree: its own copy.
         if (!inArchive) {
             if (attImage) slots.image(attImage, null, fallback);
@@ -329,7 +657,7 @@ export const materialViewerMethods = uiModule({
         }
         if (type === 'pdf') {
             if (pdf) slots.card(viewerCard('PDF', m.pdfText, [{ label: m.openPdf, run: () => openPdfBlob(pdf), primary: true }]));
-            else if (up && sha) slots.card(viewerCard('PDF', m.pdfText, [{ label: m.openPdf, run: () => { window.open(fileUrl(ctx!.base!, sha), '_blank', 'noopener'); }, primary: true }]));
+            else if (up && sha) slots.card(viewerCard('PDF', m.pdfText, [{ label: m.openPdf, run: () => openBridgeFile(fileUrl(ctx!.base!, sha)), primary: true }]));
             else slots.card(viewerCard('PDF', m.opensWhenRunning, [...start, ...openSystem]));
             return;
         }
@@ -360,74 +688,65 @@ export const materialViewerMethods = uiModule({
         const up = !!ctx?.caps.bridgeUp && !!ctx?.base;
         const sha = materialItemSha(item);
         panel.classList.toggle('is-expanded', st.expanded);
-        panel.setAttribute('aria-labelledby', 'mv-title');
+        const edit = materialDetailsEdit(item, ctx);
+        const editing = st.editing === item.key && edit === 'on';
+        if (editing) {
+            panel.removeAttribute('aria-labelledby');
+            panel.setAttribute('aria-label', item.title);
+        } else {
+            panel.removeAttribute('aria-label');
+            panel.setAttribute('aria-labelledby', 'mv-title');
+        }
 
-        // Title, the file's name (when it differs), the phone's one line.
+        // Title with ✎ (or its fields while editing), the phone's one line.
         const head = h('div', 'mv-head');
-        const title = h('h2', 'mv-title');
-        appendBreakable(title, item.title);
-        title.id = 'mv-title';
-        head.appendChild(title);
         const name = itemName(item);
-        if (name && name !== item.title) head.appendChild(h('div', 'mv-name', name));
+        if (editing) {
+            head.appendChild(this.materialEditForm(item));
+        } else {
+            const titleRow = h('div', 'mv-title-row');
+            const title = h('h2', 'mv-title');
+            appendBreakable(title, item.title);
+            title.id = 'mv-title';
+            titleRow.appendChild(title);
+            if (edit === 'on' || edit === 'off') {
+                const pen = h('button', 'mv-edit');
+                pen.type = 'button';
+                pen.innerHTML = iconSvg('pencil', { size: 14 });
+                pen.setAttribute('aria-label', m.editTitle);
+                pen.title = edit === 'off' ? m.actionsWhenRunning : m.editTitle;
+                if (edit === 'off') pen.setAttribute('aria-disabled', 'true');
+                const key = item.key;
+                pen.addEventListener('click', () => { if (edit === 'on') this.editMaterialInViewer(key); });
+                titleRow.appendChild(pen);
+            }
+            head.appendChild(titleRow);
+            if (!item.titled && edit === 'on') {
+                const add = h('button', 'link-button mv-add-title', m.addTitle);
+                add.type = 'button';
+                const key = item.key;
+                add.addEventListener('click', () => this.editMaterialInViewer(key));
+                head.appendChild(add);
+            }
+            if (edit === 'older') head.appendChild(h('p', 'mv-sentence is-muted mv-older-edit', m.olderEdit));
+        }
         const summary = [materialKindLabel(item), item.date ? materialDate(item.date) : '', item.origin === 'tree' ? '' : batchFolderLabel(item)].filter(Boolean).join(' · ');
         head.appendChild(h('div', 'mv-summary', summary));
+        // The attachment the owner's portrait is cut from (spec 107 §4).
+        const portraitOwner = item.origin === 'tree' && item.attachment ? attachmentOwner(item.attachment.id) : null;
+        const isPortraitSource = !!portraitOwner && !!item.attachment && this.portraitSourceAttachmentShown(portraitOwner) === item.attachment.id;
+        if (isPortraitSource) {
+            const tag = h('span', 'attachment-tag mv-portrait-tag', strings.attachments.portraitTag);
+            tag.title = strings.attachments.portraitTagTitle;
+            head.appendChild(tag);
+        }
 
-        // People.
+        // Where it is used (§3; it took the place of the people's chips).
         const body = h('div', 'mv-body');
-        const persons = h('div', 'mv-persons');
-        persons.appendChild(h('span', 'mv-label', m.f.persons));
-        const chips = h('div', 'mv-chips');
-        const byRefn = treePersonsByRefn();
-        const known = ctx ? cachedMaterialList(ctx.treeId)?.people ?? {} : {};
-        const people: { refn: string | null; person: Person | null; name: string }[] = [];
-        if (item.origin === 'tree' && item.attachment) {
-            const owner = attachmentOwner(item.attachment.id);
-            if (owner) people.push({ refn: researchPersonRef(owner.refn), person: owner, name: fullName(owner) });
-        } else {
-            for (const refn of item.persons) {
-                const person = byRefn.get(refn) ?? null;
-                people.push({ refn, person, name: person ? fullName(person) || known[refn] || refn : known[refn] || refn });
-            }
-        }
-        const canRemove = inArchive && !!ctx?.caps.assign;
-        for (const p of people) {
-            const chip = h('span', 'mv-chip');
-            if (p.person) {
-                const link = h('button', 'mv-chip-link', p.name);
-                link.type = 'button';
-                const id = p.person.id;
-                link.addEventListener('click', () => this.focusMaterialPerson(id));
-                chip.appendChild(link);
-            } else {
-                const plain = h('span', 'mv-chip-name', p.name);
-                plain.title = agent ? m.personNotInTreeResearch : m.personNotInTree;
-                plain.tabIndex = 0;
-                chip.appendChild(plain);
-            }
-            if (p.refn && item.viaBatch.includes(p.refn)) chip.appendChild(h('span', 'mv-chip-via', m.viaBatch));
-            if (canRemove && p.refn) {
-                const x = h('button', 'mv-chip-x', '×');
-                x.type = 'button';
-                x.setAttribute('aria-label', m.removePerson(p.name));
-                x.title = up ? m.removeFromThis : m.actionsWhenRunning;
-                if (!up) x.setAttribute('aria-disabled', 'true');
-                const refn = p.refn;
-                x.addEventListener('click', () => {
-                    if (x.getAttribute('aria-disabled') === 'true' || x.getAttribute('aria-busy') === 'true') return;
-                    // The research takes seconds to commit: the × waits (a second click sends nothing).
-                    x.setAttribute('aria-busy', 'true');
-                    this.materialAction('removeFromPerson', [item], {
-                        person: refn, where: 'viewer', anchor: chip, settled: () => x.removeAttribute('aria-busy'),
-                    });
-                });
-                chip.appendChild(x);
-            }
-            chips.appendChild(chip);
-        }
-        if (people.length === 0) chips.appendChild(h('span', 'mv-none', m.noPerson));
-        persons.appendChild(chips);
-        body.appendChild(persons);
+        body.appendChild(this.materialUsesBlock(item, ctx, {
+            expanded: st.usesOpen, where: 'viewer',
+            expand: () => { st.usesOpen = true; redrawViewerList(); },
+        }));
 
         // The fields that are known.
         const fields = h('dl', 'mv-fields');
@@ -439,8 +758,15 @@ export const materialViewerMethods = uiModule({
             else dd.appendChild(value);
             fields.appendChild(dd);
         };
-        field(m.f.kind, materialKindLabel(item));
-        if (item.date) field(m.f.date, materialDate(item.date));
+        // The file's name under a title (spec 102 §2); kind and date are the fields while editing.
+        if (item.titled && name) {
+            field(m.f.file, name);
+            (fields.lastElementChild as HTMLElement).classList.add('mv-file');
+        }
+        if (!editing) {
+            field(m.f.kind, materialKindLabel(item));
+            if (item.date) field(m.f.date, materialDate(item.date));
+        }
         if (item.batch) {
             const batchId = item.batch.id;
             const link = h('button', 'link-button', item.batch.name);
@@ -463,18 +789,30 @@ export const materialViewerMethods = uiModule({
         if (item.bytes) {
             const type = (fileExt(name) || '').toUpperCase();
             const att = item.attachment;
-            const resized = item.origin === 'tree' && att && !att.originalOnly && !att.original && att.mimeType.startsWith('image/');
-            field(m.f.size, [formatBytesShort(item.bytes), type, resized ? m.resized : ''].filter(Boolean).join(' · '));
+            // Said only of a picture that was downscaled; one whose size cannot be read says the limit.
+            const resized = item.origin === 'tree' && att ? attachmentResizeState(att) : null;
+            const note = resized === 'resized' ? m.resized : resized === 'unknown' ? m.resizedAtMost : '';
+            field(m.f.size, [formatBytesShort(item.bytes), type, note].filter(Boolean).join(' · '));
+        }
+        // Why the agent left it unassigned (spec 102 §4.4): the reader's own words, else the reason.
+        if (item.agentLeft) {
+            const why = item.agentLeft.why as keyof typeof m.agentSort.unproposed | undefined;
+            // Not about the family, or no reason kept (the agent proposed nothing): never "left out" (spec 147 K6).
+            const said = item.agentLeft.said || (item.agentLeft.why === 'unrelated' ? m.reason.unrelated : why && m.agentSort.unproposed[why]);
+            field(m.agentSort.unassignedWhy, said || m.agentSort.unproposed['nothing-said']);
         }
         if (agent && inArchive) {
             if (item.state === 'processed') field(m.f.state, m.agentDone);
-            else if (item.state === 'new') field(m.f.state, m.agentWaiting);
+            else if (item.state === 'new') field(m.f.state, ctx ? this.materialWaitingLabel(ctx.researchId) : m.agentWaiting);
         }
         if (fields.childElementCount) body.appendChild(fields);
 
         // Where it is kept (§2.4), and an older research.
-        if (item.origin === 'tree') body.appendChild(h('p', 'mv-sentence', `${agent ? m.onlyTreeResearch : m.onlyTree} ${m.treeOnePerson}`));
-        else if (item.origin === 'both') body.appendChild(h('p', 'mv-sentence', m.alsoTree));
+        if (item.origin === 'both') body.appendChild(h('p', 'mv-sentence', agent ? m.keptArchiveResearch : m.keptArchive));
+        else if (item.origin === 'tree') body.appendChild(h('p', 'mv-sentence', m.keptApp));
+        // The file of a source that comes to the tree (spec 102 §7): in the tree through the source.
+        else if (inArchive && item.sourceOf?.some(s => s.inTree)) body.appendChild(h('p', 'mv-sentence', m.agentSort.keptViaSource));
+        else if (inArchive) body.appendChild(h('p', 'mv-sentence', agent ? m.archiveOnlyResearch : m.archiveOnly));
         if (inArchive && ctx?.caps.list && !ctx.caps.assign) body.appendChild(h('p', 'mv-sentence is-muted', m.assignNewer));
 
         // The phone's "All details".
@@ -506,49 +844,93 @@ export const materialViewerMethods = uiModule({
         };
         const download = (href: string, file: string) => {
             const a = h('a', 'mv-act', m.download);
+            a.dataset.action = 'download';
+            // The tree's own copy: a data URL as the link, a pooled one saved from its bytes on the click.
+            if (href.startsWith('data:') || isPoolRef(href)) {
+                wireImageDownload(a, href, file);
+                actions.appendChild(a);
+                return;
+            }
             a.href = href;
             a.download = file;
-            a.dataset.action = 'download';
-            if (!href.startsWith('data:')) {
-                a.target = '_blank';
-                a.rel = 'noopener';
-                // Another origin: the link alone would only open it (it stays for a middle click or a copy).
-                a.addEventListener('click', (e) => {
-                    if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
-                    e.preventDefault();
-                    if (a.getAttribute('aria-busy') === 'true') return;
-                    a.setAttribute('aria-busy', 'true');
-                    void downloadFromBridge(href, file).finally(() => a.removeAttribute('aria-busy'));
-                });
-            }
+            a.target = '_blank';
+            a.rel = 'noopener';
+            // Another origin: the link alone would only open it (it stays for a middle click or a copy).
+            a.addEventListener('click', (e) => {
+                if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+                e.preventDefault();
+                if (a.getAttribute('aria-busy') === 'true') return;
+                a.setAttribute('aria-busy', 'true');
+                void downloadFromBridge(href, file).finally(() => a.removeAttribute('aria-busy'));
+            });
             actions.appendChild(a);
         };
-        if (inArchive) {
-            if (ctx?.caps.assign) {
-                action(m.assign, () => this.materialAction('assign', [item], { where: 'viewer' }), { primary: true, write: true, id: 'assign' });
+        // Link to… (spec 102 §4): the tree's file in the tree; material outside it needs the bridge (Q2).
+        const inTree = !!item.attachment?.places?.length;
+        // A family tree file (spec 117 §5): Delete permanently… is its only action.
+        const canAttach = item.tree ? false : inTree ? DataManager.canEditMedia(item.attachment!.id, { exceptFollow: true }) : inArchive && !!ctx?.caps.assign && !item.removedId && !DataManager.isReadOnly();
+        // Create a source from this file…: as Link to…, but not while the tree follows a research (Link to… waits in its dialog, 1123).
+        const canMakeSource = item.tree ? false : inTree ? DataManager.canEditMedia(item.attachment!.id) : canAttach;
+        // The person the materials were opened for (their card, the window filtered to them) is chosen at the start (1121).
+        if (canAttach) action(m.attach, () => this.openAttachDialog([item], { personId: st.ctx.personId ?? this.materialContextPerson() }), { primary: true, write: !inTree, id: 'attach' });
+        // Create a source from this file… (spec 102 §5): the second action, the same conditions as Link to….
+        if (canMakeSource && this.canEditSources()) action(m.makeSource, () => void this.makeSourceFromMaterial(item, { personId: this.materialContextPerson() }), { write: !inTree, id: 'makeSource' });
+        if (inArchive && !item.tree) {
+            if (item.removedId && item.hidden) {
+                // Taken out of the tree: back with its places (the tree's own write).
+                if (!DataManager.isReadOnly()) action(m.restore, () => this.restoreRemovedMaterials([item]), { id: 'restore' });
+            } else if (ctx?.caps.assign && !inTree && !DataManager.isReadOnly()) {
                 if (item.hidden) action(m.restore, () => this.materialAction('restore', [item], { where: 'viewer' }), { write: true, id: 'restore' });
                 else action(m.hide, () => this.materialAction('hide', [item], { where: 'viewer' }), { write: true, id: 'hide' });
             }
-            const link = ctx && sha && ctx.caps.links !== false ? materialSystemLink(ctx.researchId, sha, announcedResearchScheme()) : null;
-            if (link) action(m.openSystem, () => this.launchResearchLink(link), { id: 'openSystem', research: researchLinkMark('media') !== 'none' });
+            const link = ctx && sha && ctx.caps.openLinks !== false ? materialSystemLink(ctx.researchId, sha, announcedResearchScheme()) : null;
+            // A read-only tree (spec 102 §12g): only Download.
+            if (link && !DataManager.isReadOnly()) action(m.openSystem, () => this.launchResearchLink(link), { id: 'openSystem', research: researchLinkMark('media') !== 'none' });
             if (up && sha && item.here) download(fileUrl(ctx!.base!, sha), name);
             else if (item.attachment?.dataUrl && !item.attachment.originalOnly) download(item.attachment.dataUrl, item.attachment.name);
         } else if (item.attachment) {
             const att = item.attachment;
             if (att.dataUrl && !att.originalOnly) download(att.dataUrl, att.name);
-            const owner = attachmentOwner(att.id);
-            if (owner && !DataManager.isPersonLocked(owner.id)) {
-                action(m.deleteFromTree, () => {
-                    closeImageViewer();
-                    void this.deleteAttachment(att.id, owner.id);
-                }, { danger: true, id: 'deleteFromTree' });
+        }
+        // Use as portrait (spec 107 §4): the tree's file for its owner (the tree's own write); a research's picture
+        // for the person the materials were opened for (1121), over the bridge unless the tree has the file.
+        const portrait = item.origin === 'tree'
+            ? (item.attachment ? this.materialPortraitOffer(item, attachmentOwner(item.attachment.id)?.id ?? null, ctx?.caps ?? null) : null)
+            : this.materialPortraitOffer(item, st.ctx.personId ?? this.materialContextPerson(), ctx?.caps ?? null);
+        if (portrait && !DataManager.isBrowse() && !isPortraitSource && !this.materialPortraitShown(item, portrait.personId)) {
+            const forId = portrait.personId;
+            action(m.useAsPortrait, () => {
+                closeImageViewer();
+                void this.useMaterialAsPortrait(forId, item);
+            }, { id: 'useAsPortrait', write: portrait.bridge });
+            // Opened for that person: right after the first action, among those a phone's collapsed sheet shows (1121).
+            if (forId === (st.ctx.personId ?? this.materialContextPerson()) && actions.childElementCount > 2) {
+                actions.insertBefore(actions.lastElementChild!, actions.children[1]);
             }
         }
-        if (writes && !up) foot.appendChild(h('p', 'mv-off', m.actionsWhenRunning));
+        if (inTree && DataManager.canEditMedia(item.attachment!.id)) {
+            action(m.removeFromTree, () => void this.openRemoveFromTreeDialog(item, { leave: () => closeImageViewer() }), { danger: true, id: 'removeFromTree' });
+        }
+        // Delete permanently… (spec 102 §9): the last action, behind `material.delete`, never in a tree that is read only.
+        if (inArchive && ctx?.caps.delete && !DataManager.isReadOnly()) {
+            const leave = { leave: () => closeImageViewer(), ctx: { where: 'viewer' as const } };
+            action(m.del.forever, () => void (item.tree ? this.openTreeFileDelete(item, leave) : this.openDeleteDialog([item], leave)), { danger: true, write: true, id: 'delete' });
+        }
+        if ((writes || edit === 'off') && !up) foot.appendChild(h('p', 'mv-off', m.actionsWhenRunning));
         if (actions.childElementCount) foot.appendChild(actions);
 
         panel.append(head, body, h('div', 'mv-gap'), more);
+        // A file still on its way: its details only, no actions until it comes (spec 116 §5).
+        if (materialImageWait(item) !== 'none') {
+            head.querySelector('.mv-edit')?.remove();
+            return;
+        }
         if (foot.childElementCount) panel.appendChild(foot);
+    },
+
+    /** The person the materials were opened from (their card is open), for Link to…'s event and union targets. */
+    materialContextPerson(): PersonId | null {
+        return document.getElementById('person-modal')?.classList.contains('active') ? this.currentId ?? null : null;
     },
 
     /** A tree person's chip: the viewer and the window close and the tree focuses on them (the menu does not open). */

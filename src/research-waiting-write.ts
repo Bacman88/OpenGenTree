@@ -14,37 +14,63 @@
  * back when the write fails.
  */
 
-import { LiveWaiting, ResearchAccepts, researchTaskRef, isResearchHead, cleanText, withAppVersion, waitingNote } from './research-link.js';
-import { waitingPhase, waitingTaskActions, WaitingPhase } from './research-waiting.js';
+import {
+    LiveWaiting, ResearchAccepts, WaitingInbox, researchTaskRef, isResearchHead, cleanText, withAppVersion, waitingNote, imageNumber, imageNumbers,
+    sanitizeWaitingInbox, MAX_IMAGE_NUMBER, WAITING_RETRY_FEATURE, parseDeviceBridge,
+} from './research-link.js';
+import { waitingPhase, waitingTaskActions, WaitingPhase, fileExt } from './research-waiting.js';
 import { uploadHeaders, mediaReplyId, DEFAULT_MEDIA_MAX_BYTES } from './originals.js';
 import { sha256OfBlob } from './sha256.js';
 import { ResearchWriteHeld, writeHeldOfCode } from './research-write-held.js';
+import { noteOwnWrite } from './research-own-writes.js';
+import { sanitizeAuditPreview, type AuditPreview } from './research-audit.js';
 
 /** The bridge takes "sent" / "unsent" for an item and for a place. */
 export const WAITING_SENT_FEATURE = 'waiting.sent';
+/**
+ * The bridge takes the day a request really went out (`{do: "sent", at: "YYYY-MM-DD"}`, an item's or a place's) and
+ * a sent item's day changed afterwards; its items say `sentDay` (spec 149). Without it: sent = today, as before.
+ */
+export const WAITING_SENT_DAY_FEATURE = 'waiting.sentDay';
 /** The bridge gives the text of all a place's queries. */
 export const WAITING_NOTE_FEATURE = 'waiting.note';
+/** The bridge takes the person's answer to a task (`POST <token>/waiting/<T…>` `{do: "answer"}`, research 1.27, spec 048). */
+export const WAITING_ANSWER_FEATURE = 'waiting.answer';
+/** A waiting task goes back to the agent from the app (`{do: "retry"}` at an item or a place; items say `retry`; spec 089). */
+export { WAITING_RETRY_FEATURE };
 
 /** What the bridge takes from "Awaiting action" (each false: the task link, when the research offers it). */
 export interface WaitingWrites {
     sent: boolean;
+    /** The day of a Sent is chosen, and a sent item's day changed (`waiting.sentDay`, spec 149). */
+    sentDay: boolean;
     note: boolean;
     file: boolean;
+    /** The person's answer to a task (`waiting.answer`). */
+    answer: boolean;
+    /** Images of a book a task waits for (`accepts.media.taskImages`). */
+    images: boolean;
+    /** A task back to the agent, one or a place's (`waiting.retry`, spec 089). */
+    retry: boolean;
 }
 
 export function waitingWrites(env: {
     features: readonly string[] | null | undefined;
-    accepts: Pick<ResearchAccepts, 'mediaTask'> | null | undefined;
+    accepts: Pick<ResearchAccepts, 'mediaTask' | 'mediaTaskImages'> | null | undefined;
 }): WaitingWrites {
     return {
         sent: !!env.features?.includes(WAITING_SENT_FEATURE),
+        sentDay: !!env.features?.includes(WAITING_SENT_FEATURE) && !!env.features?.includes(WAITING_SENT_DAY_FEATURE),
         note: !!env.features?.includes(WAITING_NOTE_FEATURE),
         file: env.accepts?.mediaTask === true,
+        answer: !!env.features?.includes(WAITING_ANSWER_FEATURE),
+        images: env.accepts?.mediaTaskImages === true,
+        retry: !!env.features?.includes(WAITING_RETRY_FEATURE),
     };
 }
 
 /** No writes at all (no bridge answering here). */
-export const NO_WAITING_WRITES: WaitingWrites = { sent: false, note: false, file: false };
+export const NO_WAITING_WRITES: WaitingWrites = { sent: false, sentDay: false, note: false, file: false, answer: false, images: false, retry: false };
 
 /** Kinds the bridge marks sent (anything else: 409 `waiting.not-sendable`). */
 const SENDABLE_KINDS: ReadonlySet<string> = new Set(['letter', 'family', 'other']);
@@ -106,11 +132,23 @@ export function waitingFileTaken(file: { type: string; name: string }): boolean 
  * - `network`: no answer (not running, unreachable, not in time);
  * - `invalid`: not sent at all (an id or key it does not take);
  * - `unknown`: any other answer (another 409 too).
+ * An answer (spec 048): `changed` (409 `waiting.changed`, `at`: what the item says now) — the task waits for
+ * something else since the item was read, nothing written; `no-answer` (409 `waiting.no-answer`) — answered in
+ * the terminal (a check). A task's image: `image-exists` (409, `image`: saved already, again with Replace),
+ * `image-unwanted` (409, `want`: the numbers it asks for), `image-unknown` (409, `missing`: which one it is
+ * is not known — again with a number), `pdf` (415 `waiting.pdf`: no page of the PDF can be read), `no-images`
+ * (409 `waiting.no-images`: the task waits for no images of a book), `image-same` (409 `waiting.image-same`,
+ * `same`/`as`/`sameRecordset`/`sameImage`: the file is the same as another image taken already — nothing taken).
  */
 export type WaitingWriteCode =
     | 'none' | 'not-sendable' | 'no-file' | 'locked' | 'app-only' | 'bad-body' | 'busy' | 'failed' | 'too-large' | 'type' | 'full' | 'network' | 'invalid' | 'unknown'
     // Held until something is settled in the research (sealed elsewhere, files not downloaded, its disk full; 017 U7).
-    | 'held';
+    | 'held'
+    // The day of a Sent the bridge does not take (400 `waiting.bad-date`: not a day of the calendar, or one still to come; spec 149).
+    | 'bad-date'
+    | 'changed' | 'no-answer' | 'image-exists' | 'image-unwanted' | 'image-unknown' | 'image-same' | 'pdf' | 'no-images'
+    // A task's finding (spec 109): none to fix or keep any more (409 `audit.none`); a task the fix touched changed since (409 `audit.changed`, unfix).
+    | 'audit-none' | 'audit-changed';
 
 export interface WaitingWriteRefused {
     ok: false;
@@ -123,6 +161,23 @@ export interface WaitingWriteRefused {
     reason: string;
     /** `held`: what holds it and the research's sentence in its language (shown as it is). */
     held?: ResearchWriteHeld;
+    /** `changed`: the item's `at` now (the `expect` of a new try; absent: not said). */
+    at?: string;
+    /** `image-exists`: the number saved already. */
+    image?: number;
+    /** `image-unwanted`: the numbers the task asks for. */
+    want?: number[];
+    /** `image-unknown`: the numbers still missing. */
+    missing?: number[];
+    /** `image-same`: the research's id of the image the file is the same as ("M0123"). */
+    same?: string;
+    /** `image-same`: where that image is, as the research says it ("B0003:9"; for the details only). */
+    as?: string;
+    /** `image-same`: that image's book ("B0003") and number there. */
+    sameRecordset?: string;
+    sameImage?: number;
+    /** `audit-changed`: the tasks changed since the fix ("T0004"). */
+    changed?: string[];
 }
 
 export interface WaitingSentDone {
@@ -139,6 +194,8 @@ export interface WaitingSentDone {
     /** An item's answer: the task, and the phase it is in now (both or neither). */
     task?: string;
     phase?: WaitingPhase;
+    /** The day it is recorded as sent ("2026-11-24"; `waiting.sentDay`; absent: not said). */
+    sentDay?: string;
 }
 
 export type WaitingSentResult = WaitingSentDone | WaitingWriteRefused;
@@ -203,11 +260,36 @@ function refusal(status: number, body: unknown, retryAfter: string | null | unde
     const gone = code === 'waiting.none' || code === 'group.none';
     if (status === 404) return out(gone ? 'none' : 'unknown');
     if (status === 409) {
-        return out(gone ? 'none' : code === 'waiting.not-sendable' ? 'not-sendable' : code === 'waiting.no-file' ? 'no-file' : 'unknown');
+        if (code === 'waiting.changed') {
+            const at = cleanText(r.at, 40);
+            return { ...out('changed'), ...(at ? { at } : {}) };
+        }
+        if (code === 'waiting.image-exists') {
+            const image = imageNumber(r.image);
+            return { ...out('image-exists'), ...(image !== null ? { image } : {}) };
+        }
+        if (code === 'waiting.image-unwanted') return { ...out('image-unwanted'), want: imageNumbers(r.want, 1000) };
+        if (code === 'waiting.image-unknown') return { ...out('image-unknown'), missing: imageNumbers(r.missing) };
+        if (code === 'waiting.image-same') {
+            const image = imageNumber(r.image);
+            const same = typeof r.same === 'string' && /^[IM]\d{1,7}$/.test(r.same.trim()) ? r.same.trim() : '';
+            const as = cleanText(r.as, 80);
+            const book = typeof r.sameRecordset === 'string' && /^B\d{1,7}$/.test(r.sameRecordset.trim()) ? r.sameRecordset.trim() : '';
+            const sameImage = imageNumber(typeof r.sameImage === 'string' && /^\d{1,6}$/.test(r.sameImage) ? Number(r.sameImage) : r.sameImage);
+            return {
+                ...out('image-same'), ...(image !== null ? { image } : {}), ...(same ? { same } : {}), ...(as ? { as } : {}),
+                ...(book ? { sameRecordset: book } : {}), ...(sameImage !== null ? { sameImage } : {}),
+            };
+        }
+        if (code === 'audit.none') return out('audit-none');
+        if (code === 'audit.changed') return { ...out('audit-changed'), changed: taskList(r.changed) };
+        return out(gone ? 'none' : code === 'waiting.not-sendable' ? 'not-sendable' : code === 'waiting.no-file' ? 'no-file'
+            : code === 'waiting.no-answer' ? 'no-answer' : code === 'waiting.no-images' ? 'no-images' : 'unknown');
     }
+    if (status === 415 && code === 'waiting.pdf') return out('pdf');
     if (status === 423) return out('locked');
     if (status === 403) return out('app-only');
-    if (status === 400) return out('bad-body');
+    if (status === 400) return out(code === 'waiting.bad-date' ? 'bad-date' : 'bad-body');
     if (status === 413) return out('too-large');
     if (status === 415) return out('type');
     if (status === 503) return out('busy');
@@ -230,7 +312,11 @@ export function waitingSentReply(status: number, body: unknown, retryAfter?: str
         const task = researchTaskRef(r.task);
         const phase = r.phase === 'todo' || r.phase === 'sent' ? r.phase : null;
         const parent = isResearchHead(r.parent);
-        return { ok: true, sent: taskList(moved), head: isResearchHead(r.head) ?? '', ...(parent ? { parent } : {}), ...(task && phase ? { task, phase } : {}) };
+        const sentDay = calendarDay(r.sentDay);
+        return {
+            ok: true, sent: taskList(moved), head: isResearchHead(r.head) ?? '', ...(parent ? { parent } : {}), ...(task && phase ? { task, phase } : {}),
+            ...(sentDay ? { sentDay } : {}),
+        };
     }
     return refusal(status, body, retryAfter);
 }
@@ -273,6 +359,192 @@ export function waitingFileReply(status: number, body: unknown, retryAfter?: str
     return refusal(status, body, retryAfter);
 }
 
+export interface WaitingAnswerDone {
+    ok: true;
+    /** The task answered (back in the queue). */
+    task: string;
+    /** The research's version after the write, and the one it was made on ('' / absent: not said). */
+    head: string;
+    parent?: string;
+}
+
+export type WaitingAnswerResult = WaitingAnswerDone | WaitingWriteRefused;
+
+/** The bridge's answer to the person's answer, typed (200: the task back in the queue). */
+export function waitingAnswerReply(status: number, body: unknown, retryAfter?: string | null): WaitingAnswerResult {
+    if (status >= 200 && status < 300) {
+        const r = asRecord(body);
+        if (!r) return refusal(0, null, null);
+        const parent = isResearchHead(r.parent);
+        return { ok: true, task: researchTaskRef(r.task) ?? '', head: isResearchHead(r.head) ?? '', ...(parent ? { parent } : {}) };
+    }
+    return refusal(status, body, retryAfter);
+}
+
+// ==================== BACK TO THE AGENT (spec 089) ====================
+
+/**
+ * Why a task (or a place's tasks) did not go back to the agent:
+ * - `changed` (409 `waiting.changed`, `at`: what the item says now): it waits for something else since read;
+ * - `not` (409 `retry.not`): the task cannot go back (no `retry` at its item);
+ * - `limit` (409 `retry.limit`, `until`): back three times in 24 hours, again from `until`;
+ * - `none` (404 `waiting.none`, `group.none`): it waits no more, or nothing waits in the place;
+ * - `app-only` (403): the bridge took the request for not the app's;
+ * - `bad` (400, or not sent at all: a task or key it does not take);
+ * - `down`: no answer, or any other answer (busy, locked, failed, another code).
+ */
+export type WaitingRetryCode = 'changed' | 'not' | 'limit' | 'none' | 'app-only' | 'bad' | 'down';
+
+export interface WaitingRetryRefused {
+    ok: false;
+    code: WaitingRetryCode;
+    /** The HTTP status (0: no answer, or not sent). */
+    status: number;
+    /** The bridge's own sentence (for the details only; '' = none). */
+    reason: string;
+    /** `limit`: from when it can go back again (ISO; absent: not said). */
+    until?: string;
+    /** `changed`: the item's `at` now (absent: not said). */
+    at?: string;
+}
+
+export interface WaitingRetryDone {
+    ok: true;
+    /** The task back in the queue ('' = not said). */
+    task: string;
+    /** The research's version after the write ('' = not said), and the one it was made on. */
+    head: string;
+    parent?: string;
+}
+
+export type WaitingRetryResult = WaitingRetryDone | WaitingRetryRefused;
+
+export interface GroupRetryDone {
+    ok: true;
+    /** The tasks back in the queue (empty: none of the place could go back; nothing written). */
+    retried: string[];
+    /** The place's key as the research said it ('' = not said). */
+    group: string;
+    head: string;
+    parent?: string;
+}
+
+export type GroupRetryResult = GroupRetryDone | WaitingRetryRefused;
+
+/** A refusal of a write back to the agent, by its HTTP status and the bridge's code. */
+function retryRefusal(status: number, body: unknown): WaitingRetryRefused {
+    const r = asRecord(body) ?? {};
+    const code = typeof r.code === 'string' ? r.code : '';
+    // The params come beside the code (as `at` of `waiting.changed`) or in `params`.
+    const params = asRecord(r.params) ?? {};
+    const reason = cleanText(typeof r.text === 'string' && r.text ? r.text : r.error, 400);
+    const out = (c: WaitingRetryCode): WaitingRetryRefused => ({ ok: false, code: c, status, reason });
+    const time = (v: unknown): string => {
+        const t = cleanText(v, 40);
+        return t && Number.isFinite(Date.parse(t)) ? t : '';
+    };
+    if (status === 409) {
+        if (code === 'waiting.changed') {
+            const at = cleanText(r.at ?? params.at, 40);
+            return { ...out('changed'), ...(at ? { at } : {}) };
+        }
+        if (code === 'retry.limit') {
+            const until = time(r.until ?? params.until);
+            return { ...out('limit'), ...(until ? { until } : {}) };
+        }
+        if (code === 'retry.not') return out('not');
+        if (code === 'waiting.none' || code === 'group.none') return out('none');
+        return out('down');
+    }
+    if (status === 404) return out(code === 'waiting.none' || code === 'group.none' || !code ? 'none' : 'down');
+    if (status === 403) return out('app-only');
+    if (status === 400) return out('bad');
+    return out('down');
+}
+
+/** The bridge's answer to a task back to the agent, typed (200: the task back in the queue, first). */
+export function waitingRetryReply(status: number, body: unknown): WaitingRetryResult {
+    if (status >= 200 && status < 300) {
+        const r = asRecord(body);
+        if (!r) return { ok: false, code: 'down', status: 0, reason: '' };
+        const parent = isResearchHead(r.parent);
+        return { ok: true, task: researchTaskRef(r.task) ?? '', head: isResearchHead(r.head) ?? '', ...(parent ? { parent } : {}) };
+    }
+    if (status === 0) return { ok: false, code: 'down', status: 0, reason: '' };
+    return retryRefusal(status, body);
+}
+
+/** The bridge's answer to a place's tasks back to the agent, typed (`retried`: those it took back; may be none). */
+export function groupRetryReply(status: number, body: unknown): GroupRetryResult {
+    if (status >= 200 && status < 300) {
+        const r = asRecord(body);
+        if (!r) return { ok: false, code: 'down', status: 0, reason: '' };
+        const parent = isResearchHead(r.parent);
+        return { ok: true, retried: taskList(r.retried), group: cleanText(r.group, 200), head: isResearchHead(r.head) ?? '', ...(parent ? { parent } : {}) };
+    }
+    if (status === 0) return { ok: false, code: 'down', status: 0, reason: '' };
+    return retryRefusal(status, body);
+}
+
+/** How the research said it took an image's number: the header, the file's name, the order of the missing ones. */
+export type TaskImageBy = 'image' | 'name' | 'order';
+
+export interface TaskImageDone {
+    ok: true;
+    task: string;
+    /** The number it went as (a PDF: its first page); null: not said. */
+    image: number | null;
+    /** Every number it went as (a PDF's pages). */
+    images: number[];
+    by: TaskImageBy | null;
+    /** The same file was there already: nothing new. */
+    same: boolean;
+    /** The task got its last missing image and is back in the queue. */
+    woken: boolean;
+    /** The task's images now (null: not said). */
+    inbox: WaitingInbox | null;
+    /** The research's ids of the files added and of those it replaced ("M0123"). */
+    added: string[];
+    replaced: string[];
+    head?: string;
+    parent?: string;
+}
+
+export type TaskImageResult = TaskImageDone | WaitingWriteRefused;
+
+/** Media ids of an answer ("M0123"), each once, at most 200. */
+function mediaIds(value: unknown): string[] {
+    if (!Array.isArray(value)) return [];
+    return [...new Set(value.slice(0, MAX_TASKS).filter((v): v is string => typeof v === 'string' && /^[IM]\d{1,7}$/.test(v)))];
+}
+
+/** The bridge's answer to a task's image, typed. */
+export function taskImageReply(status: number, body: unknown, retryAfter?: string | null): TaskImageResult {
+    if (status >= 200 && status < 300) {
+        const r = asRecord(body);
+        if (!r) return refusal(0, null, null);
+        const head = isResearchHead(r.head);
+        const parent = isResearchHead(r.parent);
+        const images = imageNumbers(r.images, 1000);
+        const image = imageNumber(r.image) ?? images[0] ?? null;
+        return {
+            ok: true,
+            task: researchTaskRef(r.task) ?? '',
+            image,
+            images: images.length ? images : image !== null ? [image] : [],
+            by: r.by === 'image' || r.by === 'name' || r.by === 'order' ? r.by : null,
+            same: r.same === true,
+            woken: r.woken === true,
+            inbox: sanitizeWaitingInbox(r.inbox),
+            added: mediaIds(r.added),
+            replaced: mediaIds(r.replaced),
+            ...(head ? { head } : {}),
+            ...(parent ? { parent } : {}),
+        };
+    }
+    return refusal(status, body, retryAfter);
+}
+
 // ==================== REQUESTS ====================
 
 /** How long the research has to write (it commits, maybe after a send's write). */
@@ -294,7 +566,7 @@ const noAnswer = (): WaitingWriteRefused => ({ ok: false, code: 'network', statu
 const inFlight = new Map<string, Promise<unknown>>();
 
 /** One request of a simple kind (no cookies, text/plain JSON body), its answer typed; never throws. */
-function bridgeRequest<R>(key: string, url: string, init: { method: 'GET' | 'POST' | 'PUT'; body?: BodyInit; headers?: Record<string, string> },
+function bridgeRequest<R>(base: string, key: string, url: string, init: { method: 'GET' | 'POST' | 'PUT'; body?: BodyInit; headers?: Record<string, string> },
     reply: (status: number, body: unknown, retryAfter: string | null) => R, timeoutMs: number): Promise<R> {
     if (typeof fetch !== 'function') return Promise.resolve(noAnswer() as unknown as R);
     const running = inFlight.get(key);
@@ -323,27 +595,39 @@ function bridgeRequest<R>(key: string, url: string, init: { method: 'GET' | 'POS
     })();
     inFlight.set(key, job);
     void job.finally(() => inFlight.delete(key));
+    // A write the research may commit: a change following hears meanwhile waits for its answer (research-own-writes).
+    if (init.method !== 'GET') noteOwnWrite(base, job);
     return job;
 }
 
 const JSON_TEXT = { 'Content-Type': 'text/plain; charset=utf-8' };
 
-/** Mark a task sent, or back to do (`POST <base>/waiting/<T…>`). */
-export function postWaitingSent(base: string, task: string, what: 'sent' | 'unsent', opts: { timeoutMs?: number } = {}): Promise<WaitingSentResult> {
+/**
+ * Mark a task sent, or back to do (`POST <base>/waiting/<T…>`). `at` (only with `waiting.sentDay`, only for sent):
+ * the day it went out ("2026-11-24"); at a sent task another day changes its day. A malformed day: not sent.
+ */
+export function postWaitingSent(base: string, task: string, what: 'sent' | 'unsent', opts: { timeoutMs?: number; at?: string } = {}): Promise<WaitingSentResult> {
     const ref = researchTaskRef(task);
     if (!ref || ref !== task || (what !== 'sent' && what !== 'unsent')) return Promise.resolve(notSent());
+    if (opts.at !== undefined && (what !== 'sent' || !calendarDay(opts.at))) return Promise.resolve(notSent());
     const reply = what === 'sent' ? waitingSentReply
         : (status: number, body: unknown, retryAfter: string | null) => waitingSentReply(status, body, retryAfter, 'either');
-    return bridgeRequest(`${base}|POST|waiting/${ref}|${what}`, `${base}/waiting/${encodeURIComponent(ref)}`,
-        { method: 'POST', headers: JSON_TEXT, body: JSON.stringify({ do: what }) }, reply, opts.timeoutMs ?? WAITING_WRITE_TIMEOUT_MS);
+    return bridgeRequest(base, `${base}|POST|waiting/${ref}|${what}${opts.at ? `|${opts.at}` : ''}`, `${base}/waiting/${encodeURIComponent(ref)}`,
+        { method: 'POST', headers: JSON_TEXT, body: JSON.stringify(opts.at ? { do: what, at: opts.at } : { do: what }) }, reply,
+        opts.timeoutMs ?? WAITING_WRITE_TIMEOUT_MS);
 }
 
-/** Mark a whole place sent (`POST <base>/group/<key>`, the key encoded); the answer's `sent` lists the tasks it marked. */
-export function postGroupSent(base: string, key: string, opts: { timeoutMs?: number } = {}): Promise<WaitingSentResult> {
+/**
+ * Mark a whole place sent (`POST <base>/group/<key>`, the key encoded); the answer's `sent` lists the tasks it marked.
+ * `at` (`waiting.sentDay`): the one day all of them went out.
+ */
+export function postGroupSent(base: string, key: string, opts: { timeoutMs?: number; at?: string } = {}): Promise<WaitingSentResult> {
     const path = waitingGroupPath(key);
     if (!path) return Promise.resolve(notSent());
-    return bridgeRequest(`${base}|POST|group/${path}|sent`, `${base}/group/${path}`,
-        { method: 'POST', headers: JSON_TEXT, body: JSON.stringify({ do: 'sent' }) }, waitingSentReply, opts.timeoutMs ?? WAITING_WRITE_TIMEOUT_MS);
+    if (opts.at !== undefined && !calendarDay(opts.at)) return Promise.resolve(notSent());
+    return bridgeRequest(base, `${base}|POST|group/${path}|sent${opts.at ? `|${opts.at}` : ''}`, `${base}/group/${path}`,
+        { method: 'POST', headers: JSON_TEXT, body: JSON.stringify(opts.at ? { do: 'sent', at: opts.at } : { do: 'sent' }) }, waitingSentReply,
+        opts.timeoutMs ?? WAITING_WRITE_TIMEOUT_MS);
 }
 
 /**
@@ -356,7 +640,7 @@ export function postGroupUnsent(base: string, key: string, tasks: readonly strin
     const path = waitingGroupPath(key);
     const ids = waitingTaskIds(tasks);
     if (!path || ids.length === 0) return Promise.resolve(notSent());
-    return bridgeRequest(`${base}|POST|group/${path}|unsent|${ids.join(',')}`, `${base}/group/${path}`,
+    return bridgeRequest(base, `${base}|POST|group/${path}|unsent|${ids.join(',')}`, `${base}/group/${path}`,
         { method: 'POST', headers: JSON_TEXT, body: JSON.stringify({ do: 'unsent', tasks: ids }) },
         (status, body, retryAfter) => waitingSentReply(status, body, retryAfter, 'unsent'), opts.timeoutMs ?? WAITING_WRITE_TIMEOUT_MS);
 }
@@ -365,7 +649,7 @@ export function postGroupUnsent(base: string, key: string, tasks: readonly strin
 export function getGroupNote(base: string, key: string, opts: { timeoutMs?: number } = {}): Promise<GroupNoteResult> {
     const path = waitingGroupPath(key);
     if (!path) return Promise.resolve(notSent());
-    return bridgeRequest(`${base}|GET|group/${path}/note`, `${base}/group/${path}/note`,
+    return bridgeRequest(base, `${base}|GET|group/${path}/note`, `${base}/group/${path}/note`,
         { method: 'GET' }, groupNoteReply, opts.timeoutMs ?? WAITING_WRITE_TIMEOUT_MS);
 }
 
@@ -386,8 +670,320 @@ export async function putWaitingFile(base: string, task: string, file: Blob & { 
         return notSent();
     }
     const headers = uploadHeaders({ mimeType: file.type, name: file.name || 'file' }, { task: ref });
-    return bridgeRequest(`${base}|PUT|media/${sha}|${ref}`, `${base}/media/${sha}`, { method: 'PUT', headers, body: file },
+    return bridgeRequest(base, `${base}|PUT|media/${sha}|${ref}`, `${base}/media/${sha}`, { method: 'PUT', headers, body: file },
         waitingFileReply, opts.timeoutMs ?? Math.max(FILE_MIN_TIMEOUT_MS, file.size / 2000));
+}
+
+/** The longest answer the research takes (characters). */
+export const WAITING_ANSWER_MAX = 4000;
+
+/**
+ * An answer's text as it goes: NFC, trimmed, without NUL; null when it is
+ * empty or longer than the research takes (nothing is sent then).
+ */
+export function waitingAnswerText(text: string): string | null {
+    // eslint-disable-next-line no-control-regex
+    const t = text.normalize('NFC').replace(/\u0000/g, '').trim();
+    return t && [...t].length <= WAITING_ANSWER_MAX ? t : null;
+}
+
+/**
+ * The person's answer to a task (`POST <base>/waiting/<T…>` `{do: "answer",
+ * text, expect}`, `waiting.answer`): the task goes back to the queue with it,
+ * no agent starts. `expect`: the item's `at` as read (another one now: 409
+ * `changed`, nothing written). The same answer twice: 404 `none` (taken as done).
+ */
+export function answerWaiting(base: string, task: string, answer: { text: string; expect?: string }, opts: { timeoutMs?: number } = {}): Promise<WaitingAnswerResult> {
+    const ref = researchTaskRef(task);
+    const text = waitingAnswerText(answer.text);
+    if (!ref || ref !== task || !text) return Promise.resolve(notSent());
+    const expect = typeof answer.expect === 'string' && answer.expect ? answer.expect : undefined;
+    const body = JSON.stringify({ do: 'answer', text, ...(expect ? { expect } : {}) });
+    return bridgeRequest(base, `${base}|POST|waiting/${ref}|answer|${body}`, `${base}/waiting/${encodeURIComponent(ref)}`,
+        { method: 'POST', headers: JSON_TEXT, body }, waitingAnswerReply, opts.timeoutMs ?? WAITING_WRITE_TIMEOUT_MS);
+}
+
+const retryNotSent = (): WaitingRetryRefused => ({ ok: false, code: 'bad', status: 0, reason: '' });
+const retryNoAnswer = (): WaitingRetryRefused => ({ ok: false, code: 'down', status: 0, reason: '' });
+
+/**
+ * A task back to the agent (`POST <base>/waiting/<T…>` `{do: "retry",
+ * expect}`, `waiting.retry`, spec 089): it goes to the front of the queue,
+ * nothing is written as the person's answer, no agent starts. `expect`: the
+ * item's `at` as read (another one now: 409 `changed`, nothing written).
+ */
+export async function retryWaiting(base: string, task: string, opts: { expect?: string; timeoutMs?: number } = {}): Promise<WaitingRetryResult> {
+    const ref = researchTaskRef(task);
+    if (!ref || ref !== task) return retryNotSent();
+    const expect = typeof opts.expect === 'string' && opts.expect ? opts.expect : undefined;
+    const body = JSON.stringify({ do: 'retry', ...(expect ? { expect } : {}) });
+    const result = await bridgeRequest<WaitingRetryResult | WaitingWriteRefused>(base, `${base}|POST|waiting/${ref}|${body}`, `${base}/waiting/${encodeURIComponent(ref)}`,
+        { method: 'POST', headers: JSON_TEXT, body }, (status, json) => waitingRetryReply(status, json), opts.timeoutMs ?? WAITING_WRITE_TIMEOUT_MS);
+    // No answer at all (not running, not in time) comes as the shared refusal: down.
+    return result.ok || isRetryRefused(result) ? result : retryNoAnswer();
+}
+
+/**
+ * A place's tasks back to the agent (`POST <base>/group/<key>` `{do: "retry"}`,
+ * the key encoded): every item of it that can go back, at once, or none. The
+ * answer's `retried` lists those it took back.
+ */
+export async function retryGroup(base: string, key: string, opts: { timeoutMs?: number } = {}): Promise<GroupRetryResult> {
+    const path = waitingGroupPath(key);
+    if (!path) return retryNotSent();
+    const result = await bridgeRequest<GroupRetryResult | WaitingWriteRefused>(base, `${base}|POST|group/${path}|retry`, `${base}/group/${path}`,
+        { method: 'POST', headers: JSON_TEXT, body: JSON.stringify({ do: 'retry' }) }, (status, json) => groupRetryReply(status, json),
+        opts.timeoutMs ?? WAITING_WRITE_TIMEOUT_MS);
+    return result.ok || isRetryRefused(result) ? result : retryNoAnswer();
+}
+
+const RETRY_CODES: readonly string[] = ['changed', 'not', 'limit', 'none', 'app-only', 'bad', 'down'];
+function isRetryRefused(r: WaitingRetryRefused | WaitingWriteRefused): r is WaitingRetryRefused {
+    return RETRY_CODES.includes(r.code) && !('retryAfter' in r);
+}
+
+/** A write of a task's finding (spec 109, `tasks.audit`). */
+export type WaitingAuditDo = 'fix' | 'unfix' | 'keep' | 'unkeep';
+
+export interface WaitingAuditDone {
+    ok: true;
+    /** The task written ('' = not said). */
+    task: string;
+    /** fix / unfix: the tasks it touched (the task and those split off it). */
+    tasks: string[];
+    /** fix: the tasks it woke (their images were saved already). */
+    woke: string[];
+    /** keep: since when the finding is left as it is (`kept.at`); unkeep: null; fix / unfix: absent. */
+    kept?: { at: string } | null;
+    /** The research's version after the write ('' = not said), and the one it was made on. */
+    head: string;
+    parent?: string;
+}
+
+export type WaitingAuditResult = WaitingAuditDone | WaitingWriteRefused;
+
+/** The bridge's answer to a write of a task's finding, typed. */
+export function waitingAuditReply(status: number, body: unknown, retryAfter?: string | null): WaitingAuditResult {
+    if (status >= 200 && status < 300) {
+        const r = asRecord(body);
+        if (!r) return refusal(0, null, null);
+        const parent = isResearchHead(r.parent);
+        const kept = r.kept === null ? null : asRecord(r.kept);
+        return {
+            ok: true, task: researchTaskRef(r.task) ?? '', tasks: taskList(r.tasks), woke: taskList(r.woke),
+            ...(kept === null ? { kept: null } : kept ? { kept: { at: cleanText(kept.at, 40) } } : {}),
+            head: isResearchHead(r.head) ?? '', ...(parent ? { parent } : {}),
+        };
+    }
+    return refusal(status, body, retryAfter);
+}
+
+/**
+ * A task's finding written (`POST <base>/waiting/<T…>` `{do, expect}`): fixed by
+ * the research, the fix undone, left as it is, or offered again. `expect` (the
+ * finding's `stamp` as read) goes only with `fix` and `keep`: another finding
+ * now is 409 `changed`, nothing written; with `unfix`/`unkeep` it is a bad body.
+ */
+export function postWaitingAudit(base: string, task: string, what: WaitingAuditDo, opts: { expect?: string; timeoutMs?: number } = {}): Promise<WaitingAuditResult> {
+    const ref = researchTaskRef(task);
+    if (!ref || ref !== task || !['fix', 'unfix', 'keep', 'unkeep'].includes(what)) return Promise.resolve(notSent());
+    const expect = (what === 'fix' || what === 'keep') && typeof opts.expect === 'string' && opts.expect ? opts.expect : undefined;
+    const body = JSON.stringify({ do: what, ...(expect ? { expect } : {}) });
+    return bridgeRequest(base, `${base}|POST|waiting/${ref}|${body}`, `${base}/waiting/${encodeURIComponent(ref)}`,
+        { method: 'POST', headers: JSON_TEXT, body }, waitingAuditReply, opts.timeoutMs ?? WAITING_WRITE_TIMEOUT_MS);
+}
+
+/** The research's preview of a task's fix, or why it was not read (404 `waiting.none`, 409 `audit.none`: gone). */
+export type WaitingAuditPreviewResult = { ok: true; preview: AuditPreview } | WaitingWriteRefused;
+
+/** The bridge's answer to the fix's preview, typed (an answer that is not a preview: `invalid`). */
+export function waitingAuditPreviewReply(status: number, body: unknown, retryAfter?: string | null): WaitingAuditPreviewResult {
+    if (status >= 200 && status < 300) {
+        const preview = sanitizeAuditPreview(body);
+        return preview ? { ok: true, preview } : { ok: false, code: 'invalid', status, retryAfter: null, reason: '' };
+    }
+    return refusal(status, body, retryAfter);
+}
+
+/**
+ * Read what the fix of a task's finding would change (`GET
+ * <base>/waiting/<T…>/fix`, spec 109 §2.2): computed by the research now,
+ * nothing written.
+ */
+export function getWaitingAuditPreview(base: string, task: string, opts: { timeoutMs?: number } = {}): Promise<WaitingAuditPreviewResult> {
+    const ref = researchTaskRef(task);
+    if (!ref || ref !== task) return Promise.resolve(notSent());
+    return bridgeRequest(base, `${base}|GET|waiting/${ref}/fix`, `${base}/waiting/${encodeURIComponent(ref)}/fix`,
+        { method: 'GET' }, waitingAuditPreviewReply, opts.timeoutMs ?? WAITING_WRITE_TIMEOUT_MS);
+}
+
+/** A file's type as it goes: the browser's, else by its extension (a TIFF or HEIC often has none). */
+const EXT_MIME: Record<string, string> = {
+    jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', tif: 'image/tiff', tiff: 'image/tiff', heic: 'image/heic', pdf: 'application/pdf',
+};
+export function taskImageMime(file: { type?: string; name?: string }): string {
+    return file.type || EXT_MIME[fileExt(file.name ?? '')] || 'application/octet-stream';
+}
+
+/** A file's SHA-256, once per file (a try again or a Replace does not read it again); large files in a worker. */
+const shaOfFile = new WeakMap<Blob, Promise<string>>();
+export function taskImageSha(file: Blob): Promise<string> {
+    let sha = shaOfFile.get(file);
+    if (!sha) {
+        sha = sha256OfBlob(file);
+        shaOfFile.set(file, sha);
+        sha.catch(() => shaOfFile.delete(file));
+    }
+    return sha;
+}
+
+export interface TaskImageOptions {
+    /** The number it goes as (`X-Strom-Image`); absent: the research tells it by the name or the order. */
+    image?: number | null;
+    /** Replace the image saved at that number (`X-Strom-Replace: 1`). */
+    replace?: boolean;
+    /** The research's limit (`accepts.media.max`). */
+    maxBytes?: number | null;
+    timeoutMs?: number;
+    /** Bytes sent so far of all (while the file goes). */
+    onProgress?: (sent: number, total: number) => void;
+}
+
+/**
+ * An image of a book for a task waiting for it (`PUT <base>/media/<sha256>`
+ * with `X-Strom-Task`, `X-Strom-Image`, `X-Strom-Replace`, `X-Strom-Name`;
+ * `accepts.media.taskImages`). The research saves it into the task's folder as
+ * `<n>.<ext>` and brings the task back with its last missing image (`woken`).
+ * Its progress is said while it goes (XMLHttpRequest; without it, none).
+ */
+export async function uploadTaskImage(base: string, task: string, file: Blob & { name?: string }, opts: TaskImageOptions = {}): Promise<TaskImageResult> {
+    const ref = researchTaskRef(task);
+    if (!ref || ref !== task) return notSent();
+    const image = opts.image ?? null;
+    if (image !== null && (!Number.isInteger(image) || image < 1 || image > MAX_IMAGE_NUMBER)) return notSent();
+    if (file.size > (opts.maxBytes ?? DEFAULT_MEDIA_MAX_BYTES)) return { ok: false, code: 'too-large', status: 0, retryAfter: null, reason: '' };
+    let sha: string;
+    try {
+        sha = await taskImageSha(file);
+    } catch {
+        return notSent();
+    }
+    const headers = uploadHeaders({ mimeType: taskImageMime(file), name: file.name || 'image' }, { task: ref });
+    if (image !== null) headers['X-Strom-Image'] = String(image);
+    if (opts.replace) headers['X-Strom-Replace'] = '1';
+    const key = `${base}|PUT|media/${sha}|${ref}|${image ?? ''}|${opts.replace ? 1 : 0}`;
+    const running = inFlight.get(key);
+    if (running) return running as Promise<TaskImageResult>;
+    const job = sendWithProgress(`${base}/media/${sha}`, headers, file,
+        opts.timeoutMs ?? Math.max(FILE_MIN_TIMEOUT_MS, file.size / 2000), opts.onProgress)
+        .then(res => res ? taskImageReply(res.status, res.body, res.retryAfter) : noAnswer());
+    inFlight.set(key, job);
+    void job.finally(() => inFlight.delete(key));
+    noteOwnWrite(base, job);
+    return job;
+}
+
+/** One PUT of a file, its progress said (XMLHttpRequest; fetch where there is none); null: no answer. Never throws. */
+function sendWithProgress(url: string, headers: Record<string, string>, body: Blob, timeoutMs: number,
+    onProgress?: (sent: number, total: number) => void): Promise<{ status: number; body: unknown; retryAfter: string | null } | null> {
+    const target = withAppVersion(url);
+    const parse = (text: string): unknown => {
+        try { return JSON.parse(text); } catch { return null; }
+    };
+    // A device of the home network (spec 094 §4, 4.4): its bridge is reached through the gateway's tunnel, which only
+    // `fetch` goes through — the file goes whole, its progress said at the end.
+    if (typeof XMLHttpRequest !== 'function' || parseDeviceBridge(url)) {
+        if (typeof fetch !== 'function') return Promise.resolve(null);
+        return (async () => {
+            const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+            const timer = ctl ? setTimeout(() => ctl.abort(), timeoutMs) : null;
+            try {
+                const res = await fetch(target, { method: 'PUT', mode: 'cors', credentials: 'omit', cache: 'no-store', headers, body, signal: ctl?.signal });
+                let text = '';
+                try { text = await res.text(); } catch { /* the status alone */ }
+                onProgress?.(body.size, body.size);
+                return { status: res.status, body: parse(text), retryAfter: res.headers?.get?.('Retry-After') ?? null };
+            } catch {
+                return null;
+            } finally {
+                if (timer) clearTimeout(timer);
+            }
+        })();
+    }
+    return new Promise(resolve => {
+        let xhr: XMLHttpRequest;
+        try {
+            xhr = new XMLHttpRequest();
+            xhr.open('PUT', target, true);
+            xhr.withCredentials = false;
+            xhr.timeout = timeoutMs;
+            for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v);
+        } catch {
+            resolve(null);
+            return;
+        }
+        if (onProgress && xhr.upload) {
+            xhr.upload.onprogress = (e: ProgressEvent) => onProgress(e.loaded, e.lengthComputable ? e.total : body.size);
+        }
+        xhr.onload = () => resolve({ status: xhr.status, body: parse(xhr.responseText ?? ''), retryAfter: xhr.getResponseHeader('Retry-After') });
+        xhr.onerror = () => resolve(null);
+        xhr.ontimeout = () => resolve(null);
+        xhr.onabort = () => resolve(null);
+        try {
+            xhr.send(body);
+        } catch {
+            resolve(null);
+        }
+    });
+}
+
+// ==================== AN ANSWER'S DRAFT ====================
+
+/** Where an answer's draft waits on this device (per tree and task). */
+export const WAITING_DRAFT_PREFIX = 'strom.waiting.draft.';
+/** Most of a draft kept (the field takes 4000). */
+const MAX_DRAFT = 8000;
+
+type DraftStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+const draftStorage = (): DraftStorage | null => {
+    try {
+        return typeof localStorage === 'undefined' ? null : localStorage;
+    } catch {
+        return null;
+    }
+};
+
+/** The draft's key (`strom.waiting.draft.<treeId>.<T…>`), or null for an id not a task's. */
+export function waitingDraftKey(treeId: string, task: string): string | null {
+    const ref = researchTaskRef(task);
+    return ref && ref === task && treeId && treeId.length <= 200 ? `${WAITING_DRAFT_PREFIX}${treeId}.${ref}` : null;
+}
+
+/** An answer's draft ('' = none, or storage not there). */
+export function readWaitingDraft(treeId: string, task: string, storage: DraftStorage | null = draftStorage()): string {
+    const key = waitingDraftKey(treeId, task);
+    if (!key || !storage) return '';
+    try {
+        const v = storage.getItem(key);
+        return typeof v === 'string' ? v.slice(0, MAX_DRAFT) : '';
+    } catch {
+        return '';
+    }
+}
+
+/** Keep an answer's draft (blank: it goes). Storage refused (private window, full): nothing kept, nothing thrown. */
+export function writeWaitingDraft(treeId: string, task: string, text: string, storage: DraftStorage | null = draftStorage()): void {
+    const key = waitingDraftKey(treeId, task);
+    if (!key || !storage) return;
+    try {
+        if (text.trim()) storage.setItem(key, text.slice(0, MAX_DRAFT));
+        else storage.removeItem(key);
+    } catch { /* not kept */ }
+}
+
+/** Drop an answer's draft (the answer saved, or the task waits no more). */
+export function clearWaitingDraft(treeId: string, task: string, storage: DraftStorage | null = draftStorage()): void {
+    writeWaitingDraft(treeId, task, '', storage);
 }
 
 // ==================== THE OPTIMISTIC MOVE ====================
@@ -401,6 +997,8 @@ export interface WaitingPending {
     phase: WaitingPhase;
     /** When it was marked sent (ISO; phase 'sent'). */
     sentAt?: string;
+    /** The day it was marked sent for ("2026-11-24"; phase 'sent', a day chosen or changed). */
+    sentDay?: string;
     gone?: boolean;
     until: number;
 }
@@ -420,13 +1018,15 @@ export function applyWaitingPending<T extends LiveWaiting>(items: readonly T[], 
         }
         if (p.gone) continue;
         if (p.phase === waitingPhase(w)) {
-            out.push(w);
+            // A sent item's day changed here: shown at once.
+            out.push(p.phase === 'sent' && p.sentDay && p.sentDay !== w.sentDay ? { ...w, sentDay: p.sentDay } : w);
         } else if (p.phase === 'sent') {
-            out.push({ ...w, phase: 'sent', ...(p.sentAt ? { sentAt: p.sentAt } : {}) });
+            out.push({ ...w, phase: 'sent', ...(p.sentAt ? { sentAt: p.sentAt } : {}), ...(p.sentDay ? { sentDay: p.sentDay } : {}) });
         } else {
             const back = { ...w };
             delete back.phase;
             delete back.sentAt;
+            delete back.sentDay;
             out.push(back);
         }
     }
@@ -441,11 +1041,89 @@ export function settleWaitingPending(pending: Map<string, WaitingPending>, items
     for (const [id, p] of [...pending]) {
         if (p.until === Infinity) continue;
         const w = items.find(x => x.id === id);
-        if (p.until < now || !w || (!p.gone && waitingPhase(w) === p.phase)) pending.delete(id);
+        // A day changed here holds until the research says that day (an older one says none: the phase is enough).
+        const agrees = !!w && !p.gone && waitingPhase(w) === p.phase && (p.phase !== 'sent' || !p.sentDay || !w.sentDay || w.sentDay === p.sentDay);
+        if (p.until < now || !w || agrees) pending.delete(id);
     }
 }
 
-/** The day a row was marked sent, short ("11. 10.", "10/11"), in the UI language. */
-export function waitingSentDay(ts: number, lang: string): string {
-    return new Date(ts).toLocaleDateString(lang, { day: 'numeric', month: 'numeric' });
+
+// ==================== THE DAY OF A SENT (spec 149) ====================
+
+/** A day of the calendar "YYYY-MM-DD" (ASCII digits, a real date), else ''. */
+export function calendarDay(v: unknown): string {
+    if (typeof v !== 'string' || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(v)) return '';
+    const t = Date.parse(`${v}T12:00:00Z`);
+    return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === v ? v : '';
+}
+
+/** A moment's day on this device's calendar ("2026-11-24"). */
+export function localDayOf(ms: number): string {
+    const d = new Date(ms);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/** How the research keeps a day given (not a moment): its noon in UTC. */
+const GIVEN_DAY = 'T12:00:00.000Z';
+
+/**
+ * The day an item was sent: the research's `sentDay` when it says it, else the day of its `sentAt` as the research
+ * reads it (a day given is kept as its noon UTC: that day; a moment: its day on this calendar); '' when none.
+ */
+export function waitingSentDayOf(w: { sentDay?: string; sentAt?: string }): string {
+    const said = calendarDay(w.sentDay);
+    if (said) return said;
+    const at = w.sentAt ?? '';
+    if (calendarDay(at)) return at;
+    if (at.endsWith(GIVEN_DAY) && calendarDay(at.slice(0, 10))) return at.slice(0, 10);
+    const ms = Date.parse(at);
+    return Number.isFinite(ms) ? localDayOf(ms) : '';
+}
+
+/** Whole days from one day to another by the calendar (never by 24 hours of a clock); NaN when either is no day. */
+export function calendarDaysBetween(from: string, to: string): number {
+    const n = (d: string): number => {
+        const v = calendarDay(d);
+        return v ? Date.UTC(Number(v.slice(0, 4)), Number(v.slice(5, 7)) - 1, Number(v.slice(8, 10))) / 86_400_000 : NaN;
+    };
+    return n(to) - n(from);
+}
+
+/** A day "YYYY-MM-DD" as a date of this calendar (its noon: never the day beside it). */
+export function dateOfDay(day: string): Date | null {
+    const v = calendarDay(day);
+    return v ? new Date(Number(v.slice(0, 4)), Number(v.slice(5, 7)) - 1, Number(v.slice(8, 10)), 12) : null;
+}
+
+/** A day short ("24. 11.", "11/24"), in the UI language; '' when it is no day. */
+export function waitingDayShort(day: string, lang: string): string {
+    const d = dateOfDay(day);
+    return d ? d.toLocaleDateString(lang, { day: 'numeric', month: 'numeric' }) : '';
+}
+
+/** A day whole ("24. 11. 2026", "11/24/2026"), in the UI language; '' when it is no day. */
+export function waitingDayLong(day: string, lang: string): string {
+    const d = dateOfDay(day);
+    return d ? d.toLocaleDateString(lang, { day: 'numeric', month: 'numeric', year: 'numeric' }) : '';
+}
+
+/** How many days ago a day was ("3 days ago", "yesterday", "today"), by the calendar, in the UI language. */
+export function waitingDayAgo(day: string, now: number, lang: string): string {
+    const days = Math.max(0, calendarDaysBetween(day, localDayOf(now)));
+    if (!Number.isFinite(days)) return '';
+    try {
+        return new Intl.RelativeTimeFormat(lang, { numeric: 'auto' }).format(-days, 'day');
+    } catch {
+        return `${days}`;
+    }
+}
+
+/** A day the bridge takes for a Sent: a day of the calendar, not after today (this device's calendar). */
+export function sentDayAllowed(day: string, now: number): boolean {
+    return !!calendarDay(day) && calendarDaysBetween(day, localDayOf(now)) >= 0;
+}
+
+/** A day as a toast or a row says it: short in this year ("24. 11."), whole in another ("24. 11. 2025"). */
+export function waitingDayShown(day: string, now: number, lang: string): string {
+    return day.slice(0, 4) === localDayOf(now).slice(0, 4) ? waitingDayShort(day, lang) : waitingDayLong(day, lang);
 }

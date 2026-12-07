@@ -6,6 +6,7 @@
 
 import { PERSON_PAGE_CHART_CSS, PERSON_PAGE_VIZ_LIGHT_TOKENS } from './person-page-viz-css.js';
 import { STORY_COMPARE_CSS } from './story-compare.js';
+import { SEL_LIGHT_DECLS, SEL_RULES_CSS } from './ui/sel-css.js';
 
 /** A text as a CSS string literal: quotes, backslashes and line breaks escaped ("Rod O\"Brien"). */
 export function cssString(text: string): string {
@@ -20,8 +21,9 @@ export function rodPagesCss(heads: readonly string[]): string {
 const SANS = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
 
 export const BOOK_CSS = `
-:root { ${PERSON_PAGE_VIZ_LIGHT_TOKENS} --text: #1f1c17; --text-light: #4a4438; --text-faint: #5c5546; --accent: #8a5528; --accent-text: #8a5528;
-    --primary: #3f6b4f; --divider: #e3dccd; --pp-bg: #fffdf8; --hover-bg: #f3eee2; color-scheme: light; }
+:root { ${PERSON_PAGE_VIZ_LIGHT_TOKENS} --r-sm: 4px; --r-md: 6px; --r-lg: 8px; --r-tag: 3px; --text: #1f1c17; --text-light: #4a4438; --text-faint: #5c5546; --accent: #8a5528; --accent-text: #8a5528;
+    --primary: #3f6b4f; --divider: #e3dccd; --pp-bg: #fffdf8; --hover-bg: #f3eee2;
+    ${SEL_LIGHT_DECLS} color-scheme: light; }
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; }
 body { margin: 0; background: #f1ece2; color: #1f1c17; font: 12pt/1.5 'Strom Serif', Georgia, 'Times New Roman', serif; font-kerning: normal; }
@@ -39,7 +41,7 @@ a { color: inherit; }
 /* Title page and contents */
 .book-front { page: front; }
 .book-title-page { min-height: 230mm; display: flex; flex-direction: column; justify-content: center; }
-.book-title-page h1 { font-size: 34pt; font-weight: 600; letter-spacing: .01em; }
+.book-title-page h1 { font-size: 34pt; font-weight: 600; letter-spacing: .01em; overflow-wrap: anywhere; }
 .book-title-sub { font-size: 15pt; color: #4a4438; margin-top: 6px; }
 .book-title-meta { font-size: 10pt; color: #5c5546; line-height: 1.8; }
 .book-toc h2 { font-size: 22.5pt; margin-bottom: 14px; }
@@ -55,7 +57,8 @@ a { color: inherit; }
 /* A lineage */
 .book-rod { break-before: page; }
 .book-kicker { font: 600 10pt ${SANS}; letter-spacing: .14em; text-transform: uppercase; color: #8a5528; }
-.book-rod-name { font-size: 30pt; margin: 4px 0 0; }
+/* A long surname without spaces breaks inside the page (screen, print, PDF). */
+.book-rod-name { font-size: 30pt; margin: 4px 0 0; overflow-wrap: anywhere; }
 .book-grid { display: grid; grid-template-columns: 130px minmax(0, 1fr); gap: 4px 16px; margin: 0; }
 .book-grid dt { color: #5c5546; font-size: 10.5pt; padding-top: 2px; }
 .book-grid dd { margin: 0; }
@@ -85,7 +88,7 @@ a { color: inherit; }
 /* A family */
 .book-family { margin-top: 26px; }
 .book-family-head { break-inside: avoid; break-after: avoid; border-top: 1px solid #e3dccd; padding-top: 14px; }
-.book-family-head h2 { font-size: 22.5pt; margin: 4px 0 2px; }
+.book-family-head h2 { font-size: 22.5pt; margin: 4px 0 2px; overflow-wrap: anywhere; }
 .book-family.is-sub .book-family-head h2 { font-size: 18pt; }
 .book-family-line { color: #4a4438; }
 .book-section { border-top: 1px solid #e3dccd; margin-top: 14px; padding-top: 4px; }
@@ -94,9 +97,13 @@ a { color: inherit; }
 .book-person h3 .book-years { font-weight: 400; color: #4a4438; }
 .book-person h3 .book-from { font-weight: 400; font-size: 11pt; color: #5c5546; }
 .book-person .book-grid { margin-top: 6px; }
+.book-aka { margin: 0 0 4px; font-size: 10.5pt; color: #5c5546; overflow-wrap: anywhere; }
 .book-person-see { color: #4a4438; font-size: 11pt; }
 .book-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 0 24px; }
 .book-mark { font: 10pt ${SANS}; color: #5c5546; margin-left: 6px; white-space: nowrap; }
+.book-dot { display: inline-block; width: 0.62em; height: 0.62em; margin-right: 0.3em; border: 1px solid currentColor; border-radius: 50%; box-sizing: border-box; vertical-align: 0.02em; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+.book-dot-full { background: currentColor; }
+.book-dot-half { background: linear-gradient(90deg, currentColor 50%, transparent 50%); }
 .book-story { margin-top: 10px; text-align: justify; hyphens: auto; }
 .book-story h4 { font-size: 12pt; margin: 8px 0 4px; }
 .book-story h4 .book-story-title { font-weight: 400; font-style: italic; color: #4a4438; }
@@ -120,7 +127,32 @@ a { color: inherit; }
 .book-clip { break-inside: avoid; margin: 8px 0; }
 .book-clip img { display: block; max-width: 100%; max-height: 60mm; object-fit: contain; }
 .book-clip figcaption { font-size: 9.5pt; color: #4a4438; margin-top: 3px; }
+/* The person's own images and documents (spec 166 C33): a grid of three, a tile never split over two pages */
+.book-mats-block { margin-top: 10px; }
+.book-mats-block .book-sub { break-after: avoid; page-break-after: avoid; }
+.book-mats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 6px; align-items: start; }
+.book-mat { margin: 0; break-inside: avoid; page-break-inside: avoid; min-width: 0; }
+.book-mat--wide { grid-column: span 2; }
+.book-mat img { display: block; max-width: 100%; max-height: 60mm; object-fit: contain; border-radius: 2px; }
+.book-mat figcaption { font-size: 9.5pt; color: #4a4438; margin-top: 3px; overflow-wrap: anywhere; }
+.book-mat .pp-gal-kind { display: block; font: 600 8pt ${SANS}; letter-spacing: .04em; text-transform: uppercase; color: #8a5528; }
+.book-mat .pp-gal-cap { display: block; }
+.book-mat .pp-gal-sub { display: block; color: #5c5546; font-size: 9pt; }
+.book-docs { list-style: none; margin: 6px 0 0; padding: 0; font-size: 10.5pt; }
+.book-doc { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; margin: 0 0 3px; break-inside: avoid; page-break-inside: avoid; overflow-wrap: anywhere; min-width: 0; }
+.book-doc-ic { font: 700 7.5pt ${SANS}; color: #fff; background: #8a5528; border-radius: 2px; padding: 1px 4px; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+.book-doc-name { min-width: 0; }
+.book-doc-meta { color: #5c5546; font-size: 9.5pt; }
+.book-pair .book-mats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .book-photo { width: 34mm; float: right; margin: 0 0 6px 12px; border-radius: 4px; }
+/* The couple's photo (spec 107 §8): the column's width above the couple's events. */
+.book-photo--couple { width: auto; float: none; margin: 4mm 0; break-inside: avoid; page-break-inside: avoid; }
+.book-photo--couple img { display: block; width: 100%; max-height: 110mm; object-fit: contain; border-radius: 4px; }
+.book-photo--couple figcaption { margin-top: 1.5mm; font-size: 10pt; color: #5c5546; }
+/* "Family together" (spec 085 §2h): the family's shared events once, between two rules */
+.book-together { border-top: 1px solid #e3dccd; border-bottom: 1px solid #e3dccd; padding: 2px 0 8px; break-inside: avoid; }
+.book-together .book-sub { margin-top: 8px; }
+.book-together-line { margin: 3px 0; font-size: 11pt; line-height: 1.5; }
 .book-couple-events .book-ce { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 12px; font-size: 11pt; }
 
 /* The person page's timeline rows, set for paper */
@@ -138,11 +170,14 @@ a { color: inherit; }
 .pp-row--hist { color: #6a5a3f; }
 .pp-row--hist .pp-m { color: #6a5a3f; }
 .pp-hist-text { margin: 0; font-size: 10.5pt; }
+.pp-hist-none { margin: 4pt 0 0; font-size: 9.5pt; color: #6a5a3f; }
 .pp-fig { margin: 6px 0; }
 .pp-fig img { display: block; max-width: 100%; max-height: 60mm; object-fit: contain; }
 .pp-fig figcaption { font-size: 9.5pt; color: #4a4438; }
 .pp-link { all: unset; }
 .pp-more-kids { color: #4a4438; }
+/* The relation to the person in the timeline's rows (spec 164 §12): the notes' muted colour. */
+.ev-rel { color: #4a4438; font-weight: 400; }
 ${PERSON_PAGE_CHART_CSS}
 .pp-chart { font-family: ${SANS}; }
 /* The chart's legend: its items apart (the app's page spaces them under .pp, which the book has not). */
@@ -168,12 +203,63 @@ ${PERSON_PAGE_CHART_CSS}
 .book-index-see { font-style: italic; color: #4a4438; }
 .book-sources-page { page: sources; }
 .book-index-page { page: index; }
+/* The index of houses (spec 030 §8): by town, a house's numbers and name after the farm, its people */
+.book-house-index-note { font-size: 10pt; color: #5c5546; margin: 0 0 10px; }
+.book-house { break-inside: avoid; margin: 0 0 8px; }
+.book-house-head { margin: 4px 0 1px; }
+.book-house-head strong { font-weight: 600; }
+.book-house-numbers { display: block; color: #5c5546; font-size: 9.5pt; }
+.book-house-person { padding-left: 10px; }
+.book-house-history { margin: 2px 0 0 10px; color: #4a4438; font-size: 9.5pt; }
+/* The Houses chapter (spec 030 §8, K7.3): a house's heading, its name after the farm, rows of years, tables, notes */
+.book-houses-h { font-size: 22.5pt; margin-bottom: 8px; }
+.book-houses-intro { color: #4a4438; }
+.book-house-ch { margin-top: 18px; border-top: 1px solid #e3dccd; padding-top: 10px; }
+.book-house-ch h3 { font-size: 15pt; break-after: avoid; overflow-wrap: anywhere; }
+.book-house-alias { color: #4a4438; margin: 1px 0 6px; }
+.book-house-text { text-align: justify; hyphens: auto; }
+/* A house's location (spec 145 T3): the cut of today's map, never split across pages, its coordinates and the attribution */
+.book-house-map { margin: 6px 0 10px; break-inside: avoid; page-break-inside: avoid; max-width: 100%; }
+.book-house-map-img { display: block; width: 100%; max-width: 100%; height: auto; border: 1px solid #e3dccd; }
+.book-house-map figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 1px 12px; margin-top: 3px; font: 9pt ${SANS}; color: #5c5546; }
+.book-house-map--words figcaption { margin-top: 0; }
+.book-house-map-pos, .book-house-map-attr { overflow-wrap: anywhere; min-width: 0; }
+.book-house-map-else { margin: -4px 0 10px; font: 9pt ${SANS}; color: #5c5546; }
+.book-house-map-else .hmap-else { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
+.book-house-map-else a { color: inherit; text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; }
+.book-house-map-else .hmap-else-sep { color: #a39a86; }
+.book-house-map-else .hmap-else-note { font-style: italic; }
+.book-house-story { margin: 4px 0 10px; }
+.book-house-story h4.book-house-story-title { font-style: italic; font-weight: 400; color: #4a4438; }
+.book-house-story-src { margin: 2px 0 0; text-align: left; }
+/* A draft story (spec 145 T8): a small tag above it */
+/* The pictures of a house and its town (spec 145 T8): from the web without a fixed size (one that cannot load takes no
+   room, its caption with the link stays), never split across pages */
+.book-house-figs { display: flex; flex-wrap: wrap; gap: 8px 14px; margin: 6px 0 10px; }
+.book-house-fig { margin: 0; flex: 1 1 200px; min-width: 0; max-width: 100%; break-inside: avoid; page-break-inside: avoid; }
+.book-house-fig--link { flex-basis: 100%; }
+.book-house-img { display: block; max-width: 100%; max-height: 220px; width: auto; height: auto; }
+.book-house-fig figcaption { margin-top: 3px; font: 9pt ${SANS}; color: #5c5546; overflow-wrap: anywhere; }
+.book-house-fig-what { display: block; color: #4a4438; }
+.book-house-fig a { color: #8a5a2b; }
+.book-story-houses { font: 12px ${SANS}; margin: 4px 0 0; text-align: left; }
+.book-story-houses a { color: #8a5a2b; margin-right: 10px; }
+.book-house-rows { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 1px 12px; font-size: 10.5pt; }
+.book-house-rows b { font-weight: 600; color: #8a5528; font-variant-numeric: tabular-nums; }
+.book-house-table { width: 100%; border-collapse: collapse; font-size: 10.5pt; break-inside: avoid; }
+.book-house-table th { text-align: left; font-weight: 600; color: #5c5546; border-bottom: 1px solid #e3dccd; padding: 2px 8px 2px 0; }
+.book-house-table td { padding: 2px 8px 2px 0; vertical-align: top; overflow-wrap: anywhere; }
+.book-house-fn-mark { color: #8a5528; font: 600 7.5pt ${SANS}; margin-left: 1px; }
+.book-house-note { margin-top: 6px; font-size: 10.5pt; }
+.book-house-fns { margin-top: 18px; border-top: 1px solid #e3dccd; padding-top: 6px; font-size: 9.5pt; color: #4a4438; }
+.book-house-fns p { margin: 0 0 2px; }
+.book-house-fns .book-pn { color: #8a5528; font-weight: 600; font-family: ${SANS}; font-size: 9pt; margin-right: 6px; }
 
 /* The window's own controls (the toolbar, the side contents: src/book-window.ts): on screen only */
 .book-nv { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin: 0 0 12px; padding: 10px 14px; border-radius: 8px; background: #f6ecd3; color: #7f5500; font: 13px/1.45 ${SANS}; text-align: left; }
 .book-nv > span { flex: 1; min-width: 200px; }
 .book-nv-compare, .bc-btn { padding: 6px 12px; border-radius: 7px; border: 1px solid #e2cf9f; background: #fffdf8; color: #2b2822; font: 500 13px ${SANS}; cursor: pointer; text-decoration: none; }
-.book-compare { width: min(720px, 92vw); max-height: 88vh; padding: 0; border: 0; border-radius: 14px; box-shadow: 0 12px 40px rgba(20,16,8,.3); background: #fffdf8; color: #2b2822; font-family: ${SANS}; }
+.book-compare { width: min(720px, 92vw); max-height: 88vh; padding: 0; border: 1px solid #ddd4c2; border-radius: var(--r-lg, 8px); box-shadow: var(--shadow-lg, 0 4px 14px rgba(20,16,8,.14)); background: #fffdf8; color: #2b2822; font-family: ${SANS}; }
 .book-compare[open] { display: flex; flex-direction: column; }
 .book-compare::backdrop { background: rgba(20,16,8,.45); }
 .bc-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding: 20px 24px 14px; border-bottom: 1px solid #ece5d6; }
@@ -206,7 +292,11 @@ ${STORY_COMPARE_CSS}
     .book-lineage-text { padding-left: calc(var(--lv, 0) * 12px) !important; }
     .book-pair { grid-template-columns: minmax(0, 1fr); }
     .book-clips { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .book-mats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .book-mat--wide { grid-column: 1 / -1; }
     .book-index, .book-sources.is-long { column-count: 1; }
+    .book-house-person, .book-house-history { padding-left: 6px; margin-left: 0; }
+    .book-house-rows { grid-template-columns: 64px minmax(0, 1fr); gap: 1px 8px; }
     .pp-row { grid-template-columns: 52px 18px minmax(0, 1fr); }
 }
 @media (max-width: 1024px) and (max-height: 500px) and (orientation: landscape) { .book-title-page { min-height: auto; padding: 24px 0; } }
@@ -218,10 +308,12 @@ ${STORY_COMPARE_CSS}
     .book { max-width: none; }
     .book-sheet { padding: 0; margin: 0; box-shadow: none; background: #fff; }
     .book-sheet + .book-sheet { break-before: page; }
-    .book-toolbar, .book-nv, .book-compare, .book-story-approve, .book-research-controls { display: none !important; }
+    .book-toolbar, .book-nv, .book-compare, .book-story-approve, .book-research-controls, .book-house-map-else { display: none !important; }
     .book-title-page { min-height: 240mm; }
     a { text-decoration: none; }
     .book-source-scan a[data-print]::after { content: attr(data-print); }
     .book-source-scan a[data-print] span { display: none; }
 }
-`;
+
+/* The selection indicator (src/ui/sel-css.ts), last: the story comparison's tabs */
+${SEL_RULES_CSS}`;

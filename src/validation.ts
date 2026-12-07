@@ -3,17 +3,39 @@
  * Smart heuristics to detect genealogical inconsistencies and data errors
  */
 
-import { StromData, Person, Partnership, PersonId, PartnershipId, Source, personSourceIds, partnershipSourceIds, partnershipParticipants, gendersCompatible } from './types.js';
-import { parseFlexDate, FlexDate } from './dates.js';
+import { StromData, Person, Partnership, PersonId, PartnershipId, Source, LifeEventType, PortraitSource } from './types.js';
+import { personSourceIds, partnershipSourceIds, partnershipParticipants, gendersCompatible } from './model-values.js';
+import { parseFlexDate, FlexDate, ageRangeBetween, approxAgeBetween, yearOf } from './dates.js';
+import { dataUrlImageSize, isPortraitRegionSquare, isPortraitSourceShape } from './photo.js';
 import { collectPlaces } from './places.js';
+import { allMedia, filterMedia, mediaSourceId, personMedia, personMediaById } from './media.js';
 import { godparentLeads } from './godparents.js';
 import { strings } from './strings.js';
 import { shownNameOrEmpty } from './person-name.js';
-import { readRecordedAge } from './recorded-age.js';
+import { readRecordedAge, recordedAgeGap } from './recorded-age.js';
+import { findDivergentShares, findSeparateSameEvents } from './shared-events.js';
+import { divergenceSentence, divergentPersons } from './shared-divergence.js';
+import { nameLinkLeads, type ParticipantRef } from './participant-match.js';
+import { isPendingImageUrl } from './research-image-refs.js';
+import { isPoolRef, looksLikePoolRef } from './image-ref.js';
+import { imageMetaOf, isOwnImage } from './image-meta.js';
+import { marriageOrder, marriageOrderClash } from './marriage-order.js';
+import { marriageClashText } from './marriage-order-text.js';
+import { collectHouses, houseNumberWithoutTown, houseTitle, withResearchNumbers, type HouseNumber, type ResearchHouseNumber, type TreeHouse } from './houses.js';
+import { forEachPlaceFact } from './places.js';
 
 // ==================== ISSUE TYPES ====================
 
 export type IssueSeverity = 'error' | 'warning' | 'info';
+
+/**
+ * Which fact of the person a finding is about, where its type does not say
+ * it (spec 073 §7.1): the recorded age at the birth, the wedding or the
+ * death (recordedAgeMismatch), the wedding of an age finding, the event of
+ * an event finding (its LifeEventType). The Table view puts the finding's
+ * mark on that fact's cells.
+ */
+export type IssueField = 'birth' | 'death' | 'wedding' | LifeEventType;
 
 export interface ValidationIssue {
     id: string;
@@ -35,6 +57,54 @@ export interface ValidationIssue {
      * year its date can mean. Part of the finding's key (qualityFinding).
      */
     year?: number;
+    /** The fact the finding is about where the type does not say it (IssueField). */
+    field?: IssueField;
+    /** sharedCopiesDiffer: the shared event (spec 085 §4) whose copies went apart. */
+    shareId?: string;
+    /** nameLink: the participant recorded by name who matches persons of the tree (spec 085 §6). */
+    participant?: ParticipantRef;
+    /**
+     * marriageOrderClash: the person's unions in the order set by hand (spec
+     * 152 §4). Part of the finding's key (qualityFinding): "Not an error"
+     * holds for this order, a changed one brings the finding back.
+     */
+    marriageOrder?: PartnershipId[];
+    /** houseNumbersOverlap, houseNoLocation: the house (TreeHouse.id) the finding is about (spec 145 T9). */
+    houseId?: string;
+    /** houseNumbersOverlap: the two numbers whose periods overlap, as written. Part of the finding's key. */
+    houseNumbers?: [string, string];
+    /** houseNumberNoTown: the fact (PlaceFact.ref) with a house number and no place. */
+    factRef?: string;
+    /** houseNumberNoTown: the number as written ("čp. 27"). Part of the finding's key. */
+    houseNumber?: string;
+}
+
+/** What the checks of houses read of a row of the research's `GET /houses` (src/house-bridge.ts HouseListRow). */
+export interface HouseResearchFacts {
+    /** The research placed the house on the map; missing = not known (an older research). */
+    located?: boolean;
+    numbers?: readonly ResearchHouseNumber[];
+}
+
+/**
+ * What the research says of the tree's houses, for the checks of houses (spec 145 T9):
+ * - a function: the research's list is here; it gives a house's row, null when the research does not know the house;
+ * - null: the tree has no research that knows houses, only a location set by hand counts;
+ * - 'unknown': a research whose list is not here (its bridge down, not read yet, another tree than the open one):
+ *   a house without a location by hand is not reported (no false leads).
+ */
+export type HouseResearchOf = ((house: TreeHouse) => HouseResearchFacts | null) | null | 'unknown';
+
+/** The app's source of HouseResearchOf for a tree's data (src/ui/house-state-ui.ts); none: null. */
+let houseResearchSource: (data: StromData) => HouseResearchOf = () => null;
+
+export function setHouseResearchSource(source: ((data: StromData) => HouseResearchOf) | null): void {
+    houseResearchSource = source ?? (() => null);
+}
+
+export interface ValidationOptions {
+    /** What the research says of the houses (else the app's source, setHouseResearchSource). */
+    houseResearch?: HouseResearchOf;
 }
 
 export interface ValidationResult {
@@ -52,7 +122,7 @@ export interface ValidationResult {
 /**
  * Run all validation checks on tree data
  */
-export function validateTreeData(data: StromData): ValidationResult {
+export function validateTreeData(data: StromData, opts: ValidationOptions = {}): ValidationResult {
     const issues: ValidationIssue[] = [];
     let issueId = 0;
 
@@ -64,7 +134,7 @@ export function validateTreeData(data: StromData): ValidationResult {
         partnershipIds?: PartnershipId[],
         detail?: string,
         subject?: string,
-        extra?: Pick<ValidationIssue, 'year'>
+        extra?: IssueExtra
     ) => {
         issues.push({
             id: `issue_${++issueId}`,
@@ -75,7 +145,15 @@ export function validateTreeData(data: StromData): ValidationResult {
             partnershipIds,
             ...(detail ? { detail } : {}),
             ...(subject ? { subject } : {}),
-            ...(extra?.year !== undefined ? { year: extra.year } : {})
+            ...(extra?.year !== undefined ? { year: extra.year } : {}),
+            ...(extra?.field ? { field: extra.field } : {}),
+            ...(extra?.shareId ? { shareId: extra.shareId } : {}),
+            ...(extra?.participant ? { participant: extra.participant } : {}),
+            ...(extra?.marriageOrder ? { marriageOrder: extra.marriageOrder } : {}),
+            ...(extra?.houseId ? { houseId: extra.houseId } : {}),
+            ...(extra?.houseNumbers ? { houseNumbers: extra.houseNumbers } : {}),
+            ...(extra?.factRef ? { factRef: extra.factRef } : {}),
+            ...(extra?.houseNumber ? { houseNumber: extra.houseNumber } : {})
         });
     };
 
@@ -88,6 +166,7 @@ export function validateTreeData(data: StromData): ValidationResult {
     checkOrphanedReferences(data, addIssue);
     checkParentCount(data, addIssue);
     checkAgePlausibility(data, addIssue);
+    checkRecordedAges(data, addIssue);
     checkGenerationConsistency(data, addIssue);
     checkCrossbranchAnomalies(data, addIssue);
     checkLifeEvents(data, addIssue);
@@ -97,7 +176,12 @@ export function validateTreeData(data: StromData): ValidationResult {
     checkPossibleDuplicates(data, addIssue);
     checkPlaceSpellings(data, addIssue);
     checkRecurringGodparents(data, addIssue);
+    checkSharedCopies(data, addIssue);
+    checkNameLinks(data, addIssue);
+    checkSeparateSameEvents(data, addIssue);
     checkImportMerges(data, addIssue);
+    checkMarriageOrders(data, addIssue);
+    checkHouses(data, addIssue, () => opts.houseResearch !== undefined ? opts.houseResearch : houseResearchSource(data));
 
     const stats = {
         errors: issues.filter(i => i.severity === 'error').length,
@@ -488,12 +572,42 @@ function checkParentCount(
 // ==================== CHECK: AGE PLAUSIBILITY ====================
 
 /**
- * Check birth dates for plausibility (parent should be older than child)
+ * The years an age between two dates can be (spec 073 §7.6): the exact range
+ * on day, month or year dates; an estimate (~) on either side gives the
+ * difference of the years as one value; a "before" or "after" date gives no
+ * age to judge. Null without both dates or with the end before the start.
  */
-function checkAgePlausibility(
-    data: StromData,
-    addIssue: (s: IssueSeverity, t: string, m: string, p?: PersonId[], pp?: PartnershipId[]) => void
-): void {
+function ageSpan(from: FlexDate, to: FlexDate, fromText: string | undefined, toText: string | undefined): { min: number; max: number } | null {
+    if (from.qualifier === '<' || from.qualifier === '>' || to.qualifier === '<' || to.qualifier === '>') return null;
+    const range = ageRangeBetween(fromText, toText);
+    if (range) return range;
+    const approx = approxAgeBetween(fromText, toText);
+    return approx === null ? null : { min: approx, max: approx };
+}
+
+/** "15", "15–16": an age span as the detail line writes it. */
+function spanText(span: { min: number; max: number }): string {
+    return span.min === span.max ? String(span.min) : `${span.min}–${span.max}`;
+}
+
+/** The milder age limits of a mother and a father at a child's birth (spec 073 §7.6). */
+const MOTHER_MIN_AGE = 16;
+const MOTHER_MAX_AGE = 45;
+const FATHER_MIN_AGE = 18;
+const FATHER_MAX_AGE = 60;
+
+/**
+ * Check birth dates for plausibility (parent should be older than child).
+ *
+ * Beside the hard limits (a parent under 12 or over 80, only when CERTAIN),
+ * a mother under 16 or over 45 and a father under 18 or over 60 are to be
+ * checked (spec 073 §7.6, warnings): a biological parent of known sex, the
+ * age from both birth dates, reported when at least one end of its range
+ * crosses the limit ("15–16" is under 16). A pair already reported by a
+ * stricter type (younger than the child, under 12, over 80) gets no milder
+ * finding: one mark per cell.
+ */
+function checkAgePlausibility(data: StromData, addIssue: AddIssue): void {
     const MIN_PARENT_AGE = 12; // Minimum age to be a parent
     const MAX_PARENT_AGE = 80; // Maximum plausible age to have a child
 
@@ -540,7 +654,68 @@ function checkAgePlausibility(
                     `${getPersonName(parent)} was ${ageAtBirth} when ${getPersonName(person)} was born`,
                     [parentId, personId]
                 );
+            } else {
+                checkParentAgeLimits(person, parent, parentDate, childDate, addIssue);
             }
+        }
+    }
+}
+
+/** The milder limits of checkAgePlausibility for one parent and child. */
+function checkParentAgeLimits(child: Person, parent: Person, parentDate: FlexDate, childDate: FlexDate, addIssue: AddIssue): void {
+    if (parent.gender !== 'female' && parent.gender !== 'male') return;
+    if ((child.parentRelTypes?.[parent.id] ?? 'biological') !== 'biological') return;
+    const span = ageSpan(parentDate, childDate, parent.birthDate, child.birthDate);
+    if (!span) return;
+    const mother = parent.gender === 'female';
+    const min = mother ? MOTHER_MIN_AGE : FATHER_MIN_AGE;
+    const max = mother ? MOTHER_MAX_AGE : FATHER_MAX_AGE;
+    let type: string | null = null;
+    let message = '';
+    if (span.min < min) {
+        type = mother ? 'motherTooYoung16' : 'fatherTooYoung18';
+        message = `${getPersonName(parent)} was under ${min} when ${getPersonName(child)} was born`;
+    } else if (span.max > max) {
+        type = mother ? 'motherTooOld45' : 'fatherTooOld60';
+        message = `${getPersonName(parent)} was over ${max} when ${getPersonName(child)} was born`;
+    }
+    if (!type) return;
+    addIssue('warning', type, message, [parent.id, child.id], undefined,
+        `* ${parent.birthDate} → * ${child.birthDate}: ${spanText(span)}`, undefined, { field: 'birth' });
+}
+
+/**
+ * A recorded age more than two years off the one the dates give (spec 073
+ * §7.6, a warning): the age at the wedding (Partnership.ages), at the death
+ * (deathAge) and at the birth (birthAge), each against the birth date.
+ * A word ("infant"), an age with a qualifier or one that cannot be read is
+ * not compared (recordedAgeGap).
+ */
+function checkRecordedAges(data: StromData, addIssue: AddIssue): void {
+    const SLACK_YEARS = 2;
+    const report = (p: Person, field: 'birth' | 'death' | 'wedding', recorded: string, event: string,
+        mark: string, partnershipId?: PartnershipId) => {
+        const gap = recordedAgeGap(recorded, p.birthDate, event);
+        if (gap === null || gap <= SLACK_YEARS) return;
+        const span = ageRangeBetween(p.birthDate, event)!;
+        const eventDate = parseFlexDate(event);
+        addIssue('warning', 'recordedAgeMismatch',
+            `${getPersonName(p)}: the recorded age differs by ${gap} years from the dates`,
+            [p.id], partnershipId ? [partnershipId] : undefined,
+            `${mark} ${event}: ${recorded.trim()} ≠ ${spanText(span)}`, undefined,
+            { field, ...(field === 'wedding' && eventDate ? { year: earliestYear(eventDate) } : {}) });
+    };
+    for (const p of Object.values(data.persons)) {
+        if (!p.birthDate) continue;
+        if (p.birthAge) report(p, 'birth', p.birthAge, p.birthDate, '*');
+        if (p.deathAge && p.deathDate) report(p, 'death', p.deathAge, p.deathDate, '†');
+    }
+    for (const [partnershipId, u] of Object.entries(data.partnerships) as [PartnershipId, Partnership][]) {
+        if (!u.ages || !u.startDate) continue;
+        for (const id of [u.person1Id, u.person2Id]) {
+            const p = data.persons[id];
+            const recorded = u.ages[id];
+            if (p?.birthDate && recorded) report(p, 'wedding', recorded, u.startDate, '⚭', partnershipId);
         }
     }
 }
@@ -699,9 +874,31 @@ function checkCrossbranchAnomalies(
 const SAFE_IMAGE_DATA_URL = /^data:image\/(jpeg|png|webp|gif);base64,/i;
 const SAFE_PDF_DATA_URL = /^data:application\/pdf;base64,/i;
 
-/** A person photo must be a base64 JPEG/PNG/WebP/GIF data URL. */
+/**
+ * A pooled image's reference (`\u0000sm:<id>`, media-pool.ts) stands where a
+ * data URL may: exactly as the pool writes one, naming an image of this
+ * browser's own pool (image-meta.ts isOwnImage: the catalog has it, or a
+ * tree record or backup read from this browser's storage names it), and —
+ * when the catalog knows the image — of a type the place allows (the same
+ * test as for a data URL, on the data URL's head).
+ *
+ * The one load sanitizer (migrateData) runs on this browser's own trees and
+ * on every file from elsewhere alike, so where it is called cannot tell them
+ * apart; what the reference names can. A file from elsewhere (JSON, GEDCOM,
+ * HTML) carries data URLs, never references: one that does was crafted, and
+ * the image it names is not in this pool, so it goes like any unsafe
+ * payload. One naming an image this pool holds can only show a picture
+ * already here, of a type allowed at its place.
+ */
+function isSafePoolRef(value: string, ...allowed: RegExp[]): boolean {
+    if (!isPoolRef(value) || !isOwnImage(value)) return false;
+    const meta = imageMetaOf(value);
+    return !meta || allowed.some(re => re.test(meta.head));
+}
+
+/** A person photo must be a base64 JPEG/PNG/WebP/GIF data URL (or an own pooled one, isSafePoolRef). */
 export function isSafePhotoDataUrl(url: string): boolean {
-    return SAFE_IMAGE_DATA_URL.test(url);
+    return SAFE_IMAGE_DATA_URL.test(url) || isSafePoolRef(url, SAFE_IMAGE_DATA_URL);
 }
 
 /**
@@ -718,14 +915,14 @@ export function isOriginalOnlyAttachment(att: { dataUrl?: unknown; originalOnly?
         && typeof att.original?.sha256 === 'string' && /^[0-9a-f]{64}$/.test(att.original.sha256);
 }
 
-/** An attachment may also be a base64 PDF — nothing else (no HTML, SVG, script). */
+/** An attachment may also be a base64 PDF — nothing else (no HTML, SVG, script); a pooled one alike. */
 export function isSafeAttachmentDataUrl(url: string): boolean {
-    return SAFE_IMAGE_DATA_URL.test(url) || SAFE_PDF_DATA_URL.test(url);
+    return SAFE_IMAGE_DATA_URL.test(url) || SAFE_PDF_DATA_URL.test(url) || isSafePoolRef(url, SAFE_IMAGE_DATA_URL, SAFE_PDF_DATA_URL);
 }
 
-/** A source excerpt is a crop — a raster image only. */
+/** A source excerpt is a crop — a raster image only (a pooled one alike). */
 export function isSafeExcerptDataUrl(url: string): boolean {
-    return SAFE_IMAGE_DATA_URL.test(url);
+    return SAFE_IMAGE_DATA_URL.test(url) || isSafePoolRef(url, SAFE_IMAGE_DATA_URL);
 }
 
 /**
@@ -746,27 +943,52 @@ export function safeHttpUrl(url: string | undefined | null): string | null {
 }
 
 /**
+ * A web address as people write it, made safe to render as an href: an
+ * absolute http(s) URL as safeHttpUrl, and an address without its scheme
+ * ("www.archiv.cz/kniha", "matriky.example.org/12") as https. Anything else —
+ * another scheme, text with spaces, a bare word — returns null.
+ */
+export function safeWebUrl(url: string | undefined | null): string | null {
+    const trimmed = (url ?? '').trim();
+    if (!trimmed) return null;
+    // A scheme ("javascript:", "ftp:"); a host's port ("archiv.cz:8080") is not one.
+    if (/^[a-z][a-z0-9+.-]*:(?!\d)/i.test(trimmed)) return safeHttpUrl(trimmed);
+    // A host with a dot and a letter top-level domain, then a path, a query or nothing.
+    if (!/^[^\s/?#:@.]+(?:\.[^\s/?#:@.]+)*\.[\p{L}]{2,}(?::\d{1,5})?(?:[/?#]\S*)?$/u.test(trimmed)) return null;
+    return safeHttpUrl(`https://${trimmed}`);
+}
+
+/**
  * Drop photos and attachments whose payload is not an allowed data URL
  * (e.g. data:text/html from a crafted file — it would open with the app's
  * origin). Mutates `data`; returns how many were dropped. Run on load, so
- * such payloads never reach storage or the DOM.
+ * such payloads never reach storage or the DOM. The stand-in of an image
+ * still on its way (pendingImageUrl, spec 116) is never data: one that got
+ * stored goes too.
  */
 export function stripUnsafeMediaDataUrls(data: StromData): number {
     let dropped = 0;
     for (const person of Object.values(data.persons ?? {}) as Person[]) {
         if (!person || typeof person !== 'object') continue;
-        if (person.photo !== undefined && (typeof person.photo !== 'string' || !isSafePhotoDataUrl(person.photo))) {
+        if (person.photo !== undefined && (typeof person.photo !== 'string' || !isSafePhotoDataUrl(person.photo) || isPendingImageUrl(person.photo))) {
             delete person.photo;
             dropped++;
         }
-        if (Array.isArray(person.attachments)) {
-            const kept = person.attachments.filter(att =>
-                att && typeof att.dataUrl === 'string' && (isSafeAttachmentDataUrl(att.dataUrl) || isOriginalOnlyAttachment(att)));
-            dropped += person.attachments.length - kept.length;
-            // Held as an original only: the page icon as its data, so a 3.8.x app keeps it (see ORIGINAL_ONLY_DATA_URL).
-            for (const att of kept) if (att.dataUrl === '' && isOriginalOnlyAttachment(att)) att.dataUrl = ORIGINAL_ONLY_DATA_URL;
-            if (kept.length > 0) person.attachments = kept;
-            else delete person.attachments;
+    }
+    // The tree's files (data v24): an image or a PDF, or a file held as its original only.
+    dropped += filterMedia(data, att =>
+        !!att && typeof att.dataUrl === 'string' && !isPendingImageUrl(att.dataUrl) && (isSafeAttachmentDataUrl(att.dataUrl) || isOriginalOnlyAttachment(att)));
+    // Held as an original only: the page icon as its data, so an older app keeps it (see ORIGINAL_ONLY_DATA_URL).
+    for (const att of allMedia(data)) if (att.dataUrl === '' && isOriginalOnlyAttachment(att)) att.dataUrl = ORIGINAL_ONLY_DATA_URL;
+    // The couple's photo (spec 107): the same rule as a person's.
+    for (const union of Object.values(data.partnerships ?? {}) as Partnership[]) {
+        if (!union || typeof union !== 'object') continue;
+        if (union.photo !== undefined && (typeof union.photo !== 'string' || !isSafePhotoDataUrl(union.photo) || isPendingImageUrl(union.photo))) {
+            delete union.photo;
+            delete union.photoOriginalName;
+            delete union.photoDate;
+            delete union.photoOriginal;
+            dropped++;
         }
     }
     // Source excerpts: raster crops only. A region outside the image is
@@ -774,7 +996,7 @@ export function stripUnsafeMediaDataUrls(data: StromData): number {
     for (const src of Object.values(data.sources ?? {}) as Source[]) {
         if (!src || typeof src !== 'object' || !Array.isArray(src.excerpts)) continue;
         const kept = src.excerpts.filter(exc =>
-            exc && typeof exc.dataUrl === 'string' && isSafeExcerptDataUrl(exc.dataUrl));
+            exc && typeof exc.dataUrl === 'string' && isSafeExcerptDataUrl(exc.dataUrl) && !isPendingImageUrl(exc.dataUrl));
         dropped += src.excerpts.length - kept.length;
         for (const exc of kept) {
             if (exc.region !== undefined && !isValidRegion(exc.region)) delete exc.region;
@@ -785,7 +1007,102 @@ export function stripUnsafeMediaDataUrls(data: StromData): number {
     return dropped;
 }
 
-/** A crop region in fractions of the image: inside 0–1 with a positive size. */
+/**
+ * The original of each portrait (Person.photoSource, spec 107) brought in
+ * line on load; one that breaks a rule goes, the portrait stays:
+ * - exactly one of attachmentId / partnershipId, a valid region (its
+ *   centre on the image; the frame may reach past the edge), quarter
+ *   turns 1–3, an angle within ±45° and mirror only as true;
+ * - the attachment is the person's own (not one held as an original only),
+ *   the union is one of the person's and has a photo;
+ * - the region is a square in the original's pixels within 1 % (checked
+ *   when the image's size can be read from its header).
+ * Mutates `data`; returns how many went.
+ */
+export function cleanPortraitSources(data: StromData): number {
+    let dropped = 0;
+    for (const person of Object.values(data.persons ?? {}) as Person[]) {
+        if (!person || typeof person !== 'object' || person.photoSource === undefined) continue;
+        if (portraitSourceHolds(data, person)) continue;
+        delete person.photoSource;
+        dropped++;
+    }
+    return dropped;
+}
+
+/** The person's portrait source (photoSource) holds in `data`, by the rules of cleanPortraitSources. */
+export function portraitSourceHolds(data: StromData, person: Person): boolean {
+    const src = person.photoSource as unknown;
+    let image: string | undefined;
+    if (person.photo && isPortraitSourceShape(src)) {
+        if (src.attachmentId) {
+            const att = personMediaById(data, person.id, src.attachmentId);
+            if (att && !isOriginalOnlyAttachment(att) && isSafeExcerptDataUrl(att.dataUrl)) image = att.dataUrl;
+        } else if (src.partnershipId) {
+            const union = data.partnerships?.[src.partnershipId];
+            if (union?.photo && (union.person1Id === person.id || union.person2Id === person.id)) image = union.photo;
+        }
+    }
+    const size = image ? dataUrlImageSize(image) : null;
+    return !!image && (!size || isPortraitRegionSquare((src as PortraitSource).region, size.w, size.h, (src as PortraitSource).quarterTurns));
+}
+
+/**
+ * Drop every pooled image reference — or text that starts like one — that
+ * stands where no image may: anywhere but a person's or a couple's photo, a
+ * file's data and an excerpt's data (those are checked by
+ * stripUnsafeMediaDataUrls). Text no person writes (it starts with NUL): a
+ * forged or stray reference, which must not turn into a picture where text
+ * belongs once images are put back. A reference inside longer text is only
+ * text and stays. Run last on load (migrateData), over everything kept.
+ * Mutates `data`; returns how many went.
+ */
+export function dropStrayPoolRefs(data: StromData): number {
+    // The places an image may be (built only once a reference is met: almost never).
+    let imageKey: Map<object, string> | null = null;
+    const imageKeyOf = (holder: object): string | undefined => {
+        if (!imageKey) {
+            imageKey = new Map<object, string>();
+            for (const person of Object.values(data.persons ?? {})) if (person && typeof person === 'object') imageKey.set(person, 'photo');
+            for (const union of Object.values(data.partnerships ?? {})) if (union && typeof union === 'object') imageKey.set(union, 'photo');
+            for (const att of allMedia(data)) if (att && typeof att === 'object') imageKey.set(att, 'dataUrl');
+            for (const src of Object.values(data.sources ?? {})) {
+                if (!src || typeof src !== 'object' || !Array.isArray(src.excerpts)) continue;
+                for (const exc of src.excerpts) if (exc && typeof exc === 'object') imageKey.set(exc, 'dataUrl');
+            }
+        }
+        return imageKey.get(holder);
+    };
+    let dropped = 0;
+    // Tree data is a tree (it comes from JSON): no object is met twice on one path. Deeper than
+    // any tree goes (64 levels) is not walked, so a crafted file cannot exhaust the stack.
+    const walk = (value: object, depth: number): void => {
+        if (depth > 64) return;
+        if (Array.isArray(value)) {
+            for (let i = value.length - 1; i >= 0; i--) {
+                const v: unknown = value[i];
+                if (typeof v === 'string') {
+                    if (v.charCodeAt(0) === 0 && looksLikePoolRef(v)) { value.splice(i, 1); dropped++; }
+                } else if (v && typeof v === 'object') walk(v, depth + 1);
+            }
+            return;
+        }
+        const obj = value as Record<string, unknown>;
+        let own: string | undefined | null = null;
+        for (const key in obj) {
+            const v = obj[key];
+            if (typeof v === 'string') {
+                if (v.charCodeAt(0) !== 0 || !looksLikePoolRef(v)) continue;
+                if (own === null) own = imageKeyOf(value);
+                if (key !== own) { delete obj[key]; dropped++; }
+            } else if (v && typeof v === 'object') walk(v, depth + 1);
+        }
+    };
+    walk(data, 0);
+    return dropped;
+}
+
+/** An excerpt's crop region in fractions of the image: inside 0–1 with a positive size (a portrait's: isPortraitRegionShape). */
 function isValidRegion(r: unknown): boolean {
     if (!r || typeof r !== 'object') return false;
     const { x, y, w, h } = r as Record<string, unknown>;
@@ -803,14 +1120,44 @@ function checkPhotoData(data: StromData, addIssue: AddIssue): void {
                 [personId]);
         }
     }
+    for (const [unionId, union] of Object.entries(data.partnerships) as [PartnershipId, Partnership][]) {
+        if (union.photo && !isSafePhotoDataUrl(union.photo)) {
+            addIssue('warning', 'photoUnsafeData',
+                `Union ${unionId}: photo is not a JPEG/PNG/WebP/GIF image`,
+                [union.person1Id, union.person2Id], [unionId]);
+        }
+    }
+}
+
+// ==================== CHECK: ORDER OF MARRIAGES (spec 152 §4) ====================
+
+/**
+ * A person whose marriages were put in an order by hand that goes against
+ * their dates (marriageOrderClash): one warning per person, however many
+ * pairs are out of order, with the first pair's unions and its detail
+ * ("3. Anna Kmínková (children from 1879) after 2. Terezie Jeřabinová (⚭ 1885)").
+ * Nothing to repair: the order was chosen; "By dates" is in the editor.
+ */
+function checkMarriageOrders(data: StromData, addIssue: AddIssue): void {
+    for (const person of Object.values(data.persons)) {
+        if (person?.marriageOrderManual !== true) continue;
+        const { pairs } = marriageOrderClash(data, person.id);
+        if (pairs.length === 0) continue;
+        addIssue('warning', 'marriageOrderClash', strings.validation.marriageOrderClash(getPersonName(person)),
+            [person.id], [...pairs[0]], marriageClashText(data, person.id), undefined,
+            { marriageOrder: marriageOrder(data, person.id) });
+    }
 }
 
 // ==================== CHECK: DATE CONSISTENCY ====================
 
+type IssueExtra = Pick<ValidationIssue, 'year' | 'field' | 'shareId' | 'participant' | 'marriageOrder'
+    | 'houseId' | 'houseNumbers' | 'factRef' | 'houseNumber'>;
+
 type AddIssue = (
     s: IssueSeverity, t: string, m: string,
     p?: PersonId[], pp?: PartnershipId[], detail?: string, subject?: string,
-    extra?: Pick<ValidationIssue, 'year'>
+    extra?: IssueExtra
 ) => void;
 
 /**
@@ -863,6 +1210,7 @@ function earliestYear(d: FlexDate): number {
 function checkDateConsistency(data: StromData, addIssue: AddIssue): void {
     const MAX_LIFESPAN_YEARS = 115;
     const CHILD_MARRIAGE_YEARS = 14;
+    const MARRIAGE_MIN_YEARS = 16;
     const PARTNER_AGE_GAP_YEARS = 40;
     const POSTHUMOUS_FATHER_MONTHS = 10; // conception before death + gestation
 
@@ -888,14 +1236,14 @@ function checkDateConsistency(data: StromData, addIssue: AddIssue): void {
             const label = ev.type === 'custom' ? (ev.customLabel?.trim() || 'custom') : ev.type;
             if (certainlyBefore(evDate, birth)) {
                 addIssue('warning', 'eventBeforeBirth', `${name}: event dated before birth`,
-                    [personId], undefined, `${label} ${ev.date} < * ${person.birthDate}`);
+                    [personId], undefined, `${label} ${ev.date} < * ${person.birthDate}`, undefined, { field: ev.type });
             }
             // Burial, cremation, probate and a will's reading naturally come
             // after death; anything else is suspicious.
             if (!AFTER_DEATH_EVENT_TYPES.has(ev.type) && certainlyBefore(death, evDate)) {
                 addIssue('warning', 'eventAfterDeath', `${name}: event dated after death`,
                     [personId], undefined, `${label} ${ev.date} > † ${person.deathDate}`,
-                    undefined, { year: earliestYear(evDate) });
+                    undefined, { year: earliestYear(evDate), field: ev.type });
             }
         }
 
@@ -939,20 +1287,29 @@ function checkDateConsistency(data: StromData, addIssue: AddIssue): void {
                 if (certainlyBefore(wedding, birth)) {
                     addIssue('error', 'weddingBeforeBirth',
                         `${getPersonName(p)}: wedding dated before birth`,
-                        [p.id], [partnershipId], `⚭ ${partnership.startDate} < * ${p.birthDate}`);
+                        [p.id], [partnershipId], `⚭ ${partnership.startDate} < * ${p.birthDate}`,
+                        undefined, { field: 'wedding' });
                 } else if (birth) {
                     const maxAgeYears = (monthRange(wedding).max - monthRange(birth).min) / 12;
+                    const span = ageSpan(birth, wedding, p.birthDate, partnership.startDate);
                     if (maxAgeYears < CHILD_MARRIAGE_YEARS) {
                         addIssue('warning', 'childMarriage',
                             `${getPersonName(p)}: married before the age of ${CHILD_MARRIAGE_YEARS}`,
-                            [p.id], [partnershipId], `⚭ ${partnership.startDate}, * ${p.birthDate}`);
+                            [p.id], [partnershipId], `⚭ ${partnership.startDate}, * ${p.birthDate}`,
+                            undefined, { field: 'wedding' });
+                    } else if (span && span.min < MARRIAGE_MIN_YEARS) {
+                        // The milder limit (spec 073 §7.6): one end of the age's range is enough.
+                        addIssue('warning', 'marriageUnder16',
+                            `${getPersonName(p)}: married under the age of ${MARRIAGE_MIN_YEARS}`,
+                            [p.id], [partnershipId], `⚭ ${partnership.startDate}, * ${p.birthDate}: ${spanText(span)}`,
+                            undefined, { year: earliestYear(wedding), field: 'wedding' });
                     }
                 }
                 if (certainlyBefore(death, wedding)) {
                     addIssue('warning', 'weddingAfterDeath',
                         `${getPersonName(p)}: wedding dated after death`,
                         [p.id], [partnershipId], `⚭ ${partnership.startDate} > † ${p.deathDate}`,
-                        undefined, { year: earliestYear(wedding) });
+                        undefined, { year: earliestYear(wedding), field: 'wedding' });
                 }
             }
         }
@@ -1007,8 +1364,9 @@ function checkSourceIntegrity(data: StromData, addIssue: AddIssue): void {
                     [personId], undefined, `${label}: ${id}`);
             }
         }
-        for (const att of person.attachments ?? []) {
-            if (att.sourceId && !sourceIds.has(att.sourceId)) {
+        for (const att of personMedia(data, personId)) {
+            const attSource = mediaSourceId(att);
+            if (attSource && !sourceIds.has(attSource)) {
                 addIssue('warning', 'citationMissingSource',
                     `${name}: attachment links a source that no longer exists`,
                     [personId], undefined, att.name);
@@ -1031,6 +1389,20 @@ function checkSourceIntegrity(data: StromData, addIssue: AddIssue): void {
  * and auto-fixable — the fix rewrites every use to the most-used spelling.
  * `detail` carries the normalized key so the repair knows what to unify.
  */
+/**
+ * A shared event whose copies went apart (spec 085 §4, 4c): a warning per
+ * share, about the persons of the differing copies. The age, the role, the
+ * research's status and the verification are each copy's own and never
+ * compared (findDivergentShares). The message is the English sentence; the
+ * Data quality dialog says it in the UI's language.
+ */
+function checkSharedCopies(data: StromData, addIssue: AddIssue): void {
+    for (const d of findDivergentShares(data)) {
+        addIssue('warning', 'sharedCopiesDiffer', divergenceSentence(data, d, 'en'), divergentPersons(d),
+            undefined, undefined, undefined, { shareId: d.shareId });
+    }
+}
+
 function checkPlaceSpellings(
     data: StromData,
     addIssue: AddIssue
@@ -1045,6 +1417,84 @@ function checkPlaceSpellings(
             `"${place.display}" is written in ${place.variants.size} ways`,
             undefined, undefined, spellings, ranked[0][0]);
     }
+}
+
+// ==================== CHECK: HOUSES (spec 145 T9) ====================
+
+/** Two numbers of a house overlap in time when their periods share more than this many years (a renumbering's year). */
+const HOUSE_OVERLAP_YEARS = 1;
+
+/** "Residence", "Birth", "Marriage": what a fact with a house field is, in the UI's language. */
+function placeFactLabel(fact: { ref: string; event?: { type: LifeEventType; customLabel?: string }; coupleEvent?: { type: string; customLabel?: string } }): string {
+    if (fact.event) {
+        return fact.event.type === 'custom' && fact.event.customLabel?.trim() ? fact.event.customLabel.trim() : strings.events.types[fact.event.type];
+    }
+    if (fact.coupleEvent) {
+        const types = strings.partnerEvents.types as Record<string, string>;
+        return fact.coupleEvent.type === 'custom' && fact.coupleEvent.customLabel?.trim()
+            ? fact.coupleEvent.customLabel.trim() : types[fact.coupleEvent.type] ?? fact.coupleEvent.type;
+    }
+    if (fact.ref.startsWith('birth:')) return strings.events.types.birth;
+    if (fact.ref.startsWith('death:')) return strings.events.types.death;
+    const m = strings.houses.ev.marriage;
+    return m.charAt(0).toLocaleUpperCase() + m.slice(1);
+}
+
+/**
+ * The three checks of houses (spec 145 T9), only in a tree with houses:
+ * - houseNumbersOverlap (to check): two numbers of one house (its own, joined by hand, the research's)
+ *   whose periods overlap by more than a year;
+ * - houseNumberNoTown (to check): a fact with a house number and no place, so no house is made of it;
+ * - houseNoLocation (a lead): a house with history without a location by hand and without the research's
+ *   (HouseResearchOf: without the research's list here, such a house is not reported).
+ */
+function checkHouses(data: StromData, addIssue: AddIssue, researchOf: () => HouseResearchOf): void {
+    const houses = collectHouses(data);
+    if (houses.length === 0) return;
+    let research: HouseResearchOf;
+    try {
+        research = researchOf();
+    } catch {
+        research = 'unknown';
+    }
+    const T = strings.houses.integration;
+    const span = (n: HouseNumber): string => `${n.from}–${n.to}`;
+    for (const house of houses) {
+        const row = typeof research === 'function' ? research(house) : null;
+        const numbers = row?.numbers?.length ? withResearchNumbers(house, row.numbers, data.houses?.[house.id]) : house.numbers;
+        const dated = numbers.filter(n => n.from !== undefined && n.to !== undefined);
+        for (let i = 0; i < dated.length; i++) {
+            for (let j = i + 1; j < dated.length; j++) {
+                const a = dated[i], b = dated[j];
+                if (Math.min(a.to!, b.to!) - Math.max(a.from!, b.from!) <= HOUSE_OVERLAP_YEARS) continue;
+                addIssue('warning', 'houseNumbersOverlap',
+                    `${houseTitle(house)}: house numbers ${a.house} (${span(a)}) and ${b.house} (${span(b)}) overlap in time`,
+                    undefined, undefined, T.overlapDetail(`${a.house} (${span(a)})`, `${b.house} (${span(b)})`), houseTitle(house),
+                    { houseId: house.id, houseNumbers: [a.house, b.house] });
+            }
+        }
+        if (!house.overThreshold || data.houses?.[house.id]?.location) continue;
+        // The research's location: reported only when the research does not know the house, or says it did not
+        // place it; a research whose list is not here, or that does not say (an older one), may have placed it.
+        if (research === 'unknown') continue;
+        if (row && row.located !== false) continue;
+        const period = house.period ? `${house.period.from}–${house.period.to}` : '';
+        addIssue('info', 'houseNoLocation', `${houseTitle(house)}: a house with history has no location`,
+            undefined, undefined, T.noLocationDetail(period, house.persons), houseTitle(house), { houseId: house.id });
+    }
+    forEachPlaceFact(data, fact => {
+        if (!fact.hasHouseField) return;
+        const number = houseNumberWithoutTown(fact);
+        if (!number) return;
+        const persons = fact.persons.filter(id => data.persons[id] && !data.persons[id].isPlaceholder);
+        if (persons.length === 0) return;
+        const year = yearOf(fact.date) ?? undefined;
+        const what = placeFactLabel(fact);
+        addIssue('warning', 'houseNumberNoTown',
+            `${persons.map(id => getPersonName(data.persons[id])).join(', ')}: house number ${number} without a place`,
+            persons, undefined, T.noTownDetail, T.noTownSubject(what, year, number),
+            { factRef: fact.ref, houseNumber: number, ...(year !== undefined ? { year } : {}) });
+    });
 }
 
 /** Where the year a person was born comes from: the birth, the baptism, or the death and the age at it. */
@@ -1254,6 +1704,34 @@ function checkRecurringGodparents(data: StromData, addIssue: AddIssue): void {
     }
 }
 
+/**
+ * A godparent or a witness recorded by name whom persons of the tree match
+ * (spec 085 §6, K1.4): a lead, never linked by itself. One finding for each
+ * such participant; those whose candidates were all turned down are none.
+ */
+function checkNameLinks(data: StromData, addIssue: AddIssue): void {
+    for (const lead of nameLinkLeads(data)) {
+        addIssue('info', 'nameLink',
+            `${lead.name} recorded by name matches ${lead.candidates.length} person(s) of the tree`,
+            lead.subjects, lead.ref.partnershipId ? [lead.ref.partnershipId] : undefined, undefined, lead.name,
+            { participant: lead.ref });
+    }
+}
+
+/**
+ * The same event recorded separately at several persons (spec 085 K1.6 b):
+ * a lead, one finding for each group of findSeparateSameEvents, never joined
+ * by itself (Data quality offers Join into one event).
+ */
+function checkSeparateSameEvents(data: StromData, addIssue: AddIssue): void {
+    for (const g of findSeparateSameEvents(data)) {
+        const ev = g.target.event;
+        addIssue('info', 'separateSameEvent',
+            `${ev.type === 'custom' ? ev.customLabel ?? '' : ev.type} ${ev.date ?? ''}, ${ev.place ?? ''} is recorded separately for ${g.persons.length} persons`,
+            g.persons);
+    }
+}
+
 function getPersonName(person: Person | undefined): string {
     if (!person) return '(unknown)';
     return shownNameOrEmpty(person) || '(unnamed)';
@@ -1302,6 +1780,12 @@ const VALIDATION_TYPE_KEYS: Record<string, string> = {
     'weddingBeforeBirth': 'valWeddingBeforeBirth',
     'weddingAfterDeath': 'valWeddingAfterDeath',
     'childMarriage': 'valChildMarriage',
+    'marriageUnder16': 'valMarriageUnder16',
+    'motherTooYoung16': 'valMotherTooYoung16',
+    'motherTooOld45': 'valMotherTooOld45',
+    'fatherTooYoung18': 'valFatherTooYoung18',
+    'fatherTooOld60': 'valFatherTooOld60',
+    'recordedAgeMismatch': 'valRecordedAgeMismatch',
     'childAfterMotherDeath': 'valChildAfterMotherDeath',
     'childAfterFatherDeath': 'valChildAfterFatherDeath',
     'childAfterParentDeath': 'valChildAfterParentDeath',
@@ -1311,8 +1795,15 @@ const VALIDATION_TYPE_KEYS: Record<string, string> = {
     'possibleDuplicate': 'valPossibleDuplicate',
     'placeSpelling': 'valPlaceSpelling',
     'recurringGodparent': 'valRecurringGodparent',
+    'sharedCopiesDiffer': 'valSharedCopiesDiffer',
+    'nameLink': 'valNameLink',
+    'separateSameEvent': 'valSeparateSameEvent',
     'photoUnsafeData': 'valPhotoUnsafeData',
     'importMerge': 'valImportMerge',
+    'marriageOrderClash': 'valMarriageOrderClash',
+    'houseNumbersOverlap': 'valHouseNumbersOverlap',
+    'houseNumberNoTown': 'valHouseNumberNoTown',
+    'houseNoLocation': 'valHouseNoLocation',
 };
 
 /** Localized message for a validation issue type (falls back to the raw type). */
@@ -1393,6 +1884,23 @@ export function groupValidationIssues(
     return sections;
 }
 
+/**
+ * What "Fix all (n)" fixes (T54 G15), from the fixable findings shown: the
+ * broken links (a reference to a person, a union or a participant that is
+ * gone, a back reference missing), a union of a person with themselves, a
+ * duplicate union, a place written several ways; '' without any.
+ */
+export function fixAllNoteText(fixable: readonly ValidationIssue[]): string {
+    const n = { links: 0, self: 0, duplicate: 0, places: 0 };
+    for (const i of fixable) {
+        if (i.type === 'selfPartnership') n.self++;
+        else if (i.type === 'duplicatePartnership') n.duplicate++;
+        else if (i.type === 'placeSpelling') n.places++;
+        else if (/^(orphaned|missing)/.test(i.type)) n.links++;
+    }
+    return n.links + n.self + n.duplicate + n.places ? strings.treeManager.valFixAllNote(n) : '';
+}
+
 /** The counts the summary sentence is made of (ZADANI_DEV §1.1). */
 export function validationCounts(issues: readonly ValidationIssue[]): { errors: number; warnings: number; traces: number } {
     let errors = 0, warnings = 0, traces = 0;
@@ -1409,14 +1917,35 @@ export function validationCounts(issues: readonly ValidationIssue[]): { errors: 
  * ZADANI_VYZKUM "Reakce aplikace" (3)): the type, the sorted ids of its
  * people, and the subject where the type has one — the year of the event or
  * the wedding after death (four digits), the godparent's name (NFC, trimmed);
- * none for a possible duplicate. A finding marked "not an error" is matched by
+ * none for a possible duplicate. The app's own types (spec 073 §7.6) name the
+ * wedding's year of a marriage under 16, and the fact (and the wedding's year)
+ * of a recorded age that differs. A finding marked "not an error" is matched by
  * this, so the same finding found again stays hidden.
  */
 export function qualityFinding(issue: ValidationIssue): { kind: string; persons: string[]; subject?: string } {
     const persons = [...new Set((issue.personIds ?? []).map(String))].sort();
     let subject: string | undefined;
-    if (issue.type === 'eventAfterDeath' || issue.type === 'weddingAfterDeath') {
+    if (issue.type === 'eventAfterDeath' || issue.type === 'weddingAfterDeath' || issue.type === 'marriageUnder16') {
         subject = issue.year !== undefined ? String(issue.year).padStart(4, '0') : undefined;
+    } else if (issue.type === 'recordedAgeMismatch') {
+        // The fact, and the wedding's year: a person's ages at two weddings and at the death are three findings.
+        subject = [issue.field ?? '', issue.year !== undefined ? String(issue.year).padStart(4, '0') : ''].filter(Boolean).join(' ') || undefined;
+    } else if (issue.type === 'sharedCopiesDiffer') {
+        // The share itself: "Not an error" stays while its copies differ in whatever way.
+        subject = issue.shareId;
+    } else if (issue.type === 'marriageOrderClash') {
+        // The order set by hand (spec 152 §4): "Not an error" holds for this order only.
+        subject = issue.marriageOrder?.join(' ') || undefined;
+    } else if (issue.type === 'houseNumbersOverlap') {
+        // The house's id and both numbers (spec 145 T9): another pair of its numbers is another finding; the id
+        // stays when the house's spelling or name changes.
+        subject = [issue.houseId ?? issue.subject, ...(issue.houseNumbers ?? [])].map(x => x?.normalize('NFC').trim()).filter(Boolean).join(' · ') || undefined;
+    } else if (issue.type === 'houseNoLocation') {
+        subject = (issue.houseId ?? issue.subject)?.normalize('NFC').trim() || undefined;
+    } else if (issue.type === 'houseNumberNoTown') {
+        // The number and the fact's year, the same in every language (the subject shown is in the UI's).
+        subject = [issue.houseNumber?.normalize('NFC').trim(), issue.year !== undefined ? String(issue.year).padStart(4, '0') : '']
+            .filter(Boolean).join(' · ') || undefined;
     } else if (issue.type !== 'possibleDuplicate') {
         subject = issue.subject?.normalize('NFC').trim() || undefined;
     }

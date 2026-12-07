@@ -1,5 +1,5 @@
 import { test, expect, Page } from '@playwright/test';
-import { openApp, card, seedSetting, openTreeActions } from './helpers.js';
+import { openApp, card, seedSetting, openTreeActions, mergeCreateNewTree } from './helpers.js';
 
 /**
  * The person card's life timeline after the 3.10 tester round: a divorce as
@@ -35,8 +35,7 @@ async function dropFile(page: Page, content: string): Promise<void> {
 
 async function importTree(page: Page): Promise<void> {
     await dropFile(page, ged());
-    await page.locator('.modal-overlay.active').getByText('Import as a new tree', { exact: true }).first().click();
-    await page.locator('.modal-overlay.active button.primary', { hasText: 'Import' }).click();
+    await mergeCreateNewTree(page, page.locator('#merge-modal'));
     await expect(card(page, 'Jan')).toBeVisible();
 }
 
@@ -61,8 +60,8 @@ test.describe('T15: divorce and the children\'s events in the life timeline', ()
     test('a divorce is its own row; the children\'s events wait behind the chip', async ({ page }) => {
         await setup(page);
         await openCard(page, 'Jan');
-        await expect(rows(page).filter({ hasText: 'Divorced Anna Králová' })).toHaveCount(1);
-        await expect(rows(page).filter({ hasText: 'Divorced Anna Králová' }).locator('.pm-lifeline-year')).toHaveText('1898');
+        await expect(rows(page).filter({ hasText: 'Divorced — wife Anna Králová' })).toHaveCount(1);
+        await expect(rows(page).filter({ hasText: 'Divorced — wife Anna Králová' }).locator('.pm-lifeline-year')).toHaveText('1898');
 
         const chip = page.locator('#pm-lifeline-child-toggle');
         await expect(chip).toBeVisible();
@@ -77,10 +76,10 @@ test.describe('T15: divorce and the children\'s events in the life timeline', ()
         await expect(chip).toHaveAttribute('aria-checked', 'true');
         const child = page.locator('#pm-lifeline-body .pm-lifeline-row.k-childEvent');
         await expect(child.locator('.pm-lifeline-desc')).toHaveText([
-            'Marie Vlková: marriage · Praha ○ no location',
-            'Václav Vlk: death · Bystřice ○ no location',
-            'Václav Vlk: burial · Bystřice ○ no location',
-            'Marie Vlková: divorce',
+            'Daughter Marie Vlková married · Praha ○ no location',
+            'Son Václav Vlk (24 years) died · Bystřice ○ no location',
+            'Son Václav Vlk buried · Bystřice ○ no location',
+            'Daughter Marie Vlková divorced',
         ]);
         const own = await rows(page).first().evaluate(el => parseFloat(getComputedStyle(el).paddingLeft));
         const indented = await child.first().evaluate(el => parseFloat(getComputedStyle(el).paddingLeft));
@@ -210,7 +209,7 @@ test.describe('T15: divorce and the children\'s events in the life timeline', ()
     test('no chip without any child event', async ({ page }) => {
         await setup(page);
         await openCard(page, 'Marie');
-        await expect(rows(page).filter({ hasText: 'Divorced Karel Malý' })).toHaveCount(1);
+        await expect(rows(page).filter({ hasText: 'Divorced — husband Karel Malý' })).toHaveCount(1);
         await expect(page.locator('#pm-lifeline-child-toggle')).toBeHidden();
     });
 
@@ -360,8 +359,7 @@ async function setupMany(page: Page, width: number, height: number): Promise<voi
     await page.setViewportSize({ width, height });
     await openApp(page);
     await dropFile(page, manyPlacesGed());
-    await page.locator('.modal-overlay.active').getByText('Import as a new tree', { exact: true }).first().click();
-    await page.locator('.modal-overlay.active button.primary', { hasText: 'Import' }).click();
+    await mergeCreateNewTree(page, page.locator('#merge-modal'));
     await expect(card(page, 'Jan')).toBeVisible();
 }
 

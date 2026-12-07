@@ -17,6 +17,10 @@
  *   married  none / married   married   none
  *   married  birth            birth     "(dříve married)"
  *
+ * A married name with given names of its own (Person.marriedFirstName,
+ * "Jana Kateřina" beside the birth name's "Jana") shows them whenever it
+ * shows the married surname.
+ *
  * Without a married surname primaryName means nothing; with the married
  * surname equal to the birth one there is no note. "roz." and "dříve" never
  * come together; cards never show "dříve" (only the detail asks for it).
@@ -31,11 +35,13 @@
  * brackets, nameHtml() as a quiet span.
  */
 
-import { Person, SurnameDisplay } from './types.js';
+import { Person, SurnameDisplay, TreeNameDisplay } from './types.js';
 import { SettingsManager } from './settings.js';
 import { strings } from './strings.js';
+import { personInitials } from './initials.js';
 
-type Named = Pick<Person, 'firstName' | 'lastName' | 'titleBefore' | 'titleAfter' | 'marriedSurname' | 'primaryName'> & { isPlaceholder?: boolean };
+type Named = Pick<Person, 'firstName' | 'lastName' | 'titleBefore' | 'titleAfter' | 'marriedSurname' | 'primaryName'>
+    & Partial<Pick<Person, 'marriedFirstName'>> & { isPlaceholder?: boolean };
 
 /**
  * OGT-061: the surname shown for a person written without any (a woman known
@@ -53,14 +59,42 @@ function marriedShown(person: Named): string {
     return shownSurnameFallback(person).trim();
 }
 
-/** Whether titles are shown with names (the setting; default on). */
-export function titlesShown(): boolean {
-    return SettingsManager.isShowTitles();
+/**
+ * The shown tree's own default of how names show (spec 166 C23): a tree from
+ * someone else's saved HTML file shows names as its author's app did, until
+ * the reader chooses in Settings. Set by the data layer (data.ts); none by
+ * default (tests, outputs without a tree).
+ */
+let treeNameDisplay: () => TreeNameDisplay | null | undefined = () => null;
+
+/** Where the shown tree's default of names comes from (data.ts registers it). */
+export function setTreeNameDisplaySource(source: () => TreeNameDisplay | null | undefined): void {
+    treeNameDisplay = source;
 }
 
-/** Which surname names show (the setting; default 'both'). */
+/** A file's names of display read safely: only known values; null for nothing usable. */
+export function cleanTreeNameDisplay(raw: unknown): TreeNameDisplay | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const r = raw as { surnameDisplay?: unknown; titlesShown?: unknown };
+    const out: TreeNameDisplay = {};
+    if (r.surnameDisplay === 'birth' || r.surnameDisplay === 'both' || r.surnameDisplay === 'married') out.surnameDisplay = r.surnameDisplay;
+    if (typeof r.titlesShown === 'boolean') out.titlesShown = r.titlesShown;
+    return out.surnameDisplay !== undefined || out.titlesShown !== undefined ? out : null;
+}
+
+/** Whether titles are shown with names: the shown tree's default (spec 166 C23), else the setting (default on). */
+export function titlesShown(): boolean {
+    return treeNameDisplay()?.titlesShown ?? SettingsManager.isShowTitles();
+}
+
+/** Which surname names show: the shown tree's default (spec 166 C23), else the setting (default 'both'). */
 export function surnameDisplay(): SurnameDisplay {
-    return SettingsManager.getSurnameDisplay();
+    return treeNameDisplay()?.surnameDisplay ?? SettingsManager.getSurnameDisplay();
+}
+
+/** How names show now, both fields — what a saved HTML file carries (spec 166 C23). */
+export function nameDisplayNow(): Required<TreeNameDisplay> {
+    return { surnameDisplay: surnameDisplay(), titlesShown: titlesShown() };
 }
 
 /** The titles to show for a person: none for a placeholder or with the setting off. */
@@ -101,8 +135,10 @@ export function shownNameParts(person: Named, emptyGiven = '', show = titlesShow
     const married = marriedShown(person);  // OGT-061
     const useMarried = !!married && display !== 'birth' && person.primaryName !== 'birth';
     const surname = useMarried ? married : birth;
+    // The married name with given names of its own shows them with it.
+    const marriedGiven = useMarried ? person.marriedFirstName?.trim() : '';
     return {
-        given: [before, given].filter(Boolean).join(' '),
+        given: [before, marriedGiven || given].filter(Boolean).join(' '),
         surname: [surname, after].filter(Boolean).join(' '),
         birthNote: useMarried && display === 'both' && birth.trim() && birth.trim() !== married ? birth.trim() : '',
         formerNote: !!married && person.primaryName === 'birth' && display !== 'birth' && married !== birth.trim() ? married : '',
@@ -154,6 +190,25 @@ export function shownNameFull(person: Named, emptyGiven = '', show = titlesShown
 export function shownNameOrEmpty(person: Named, show = titlesShown(), display = surnameDisplay()): string {
     const { given, surname } = shownNameParts(person, '', show, display);
     return `${given} ${surname}`.trim();
+}
+
+/**
+ * The initials of a portrait as the cards draw them: the given name and the
+ * shown surname (a married woman's married one by Settings, spec 166 C20),
+ * '' for none.
+ */
+export function shownInitials(person: Named, display = surnameDisplay()): string {
+    return personInitials(person.firstName, shownNameParts(person, '', false, display).surname);
+}
+
+/**
+ * The given names a name shows, titles aside ("Jana Kateřina" with her
+ * married name's own given names), else its shown surname, else '?': a couple
+ * named by first names ("Josef and Anna").
+ */
+export function shownGivenOrSurname(person: Named, display = surnameDisplay()): string {
+    const { given, surname } = shownNameParts(person, '', false, display);
+    return given.trim() || surname.trim() || '?';
 }
 
 const escapeHtml = (text: string): string => text.replace(/[&<>"']/g, c =>

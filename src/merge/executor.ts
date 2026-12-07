@@ -3,6 +3,10 @@
  * Executes the merge operation based on user decisions
  */
 
+import { earlierAddedAt } from '../person-lists-data.js';
+import { addEmails, noteWithoutEmailLines } from '../person-contact.js';
+import { rewriteStorySources } from '../story-sources.js';
+import { remapCitations, unionCitations } from '../citation-quality.js';
 import {
     PersonId,
     PartnershipId,
@@ -12,17 +16,25 @@ import {
     StromData,
     LifeEvent,
     EventParticipant,
+    EventRoleAt,
     CoupleEvent,
-    generateLifeEventId,
-    partnershipParticipants,
+    
     Attachment,
+    MediaPlace,
     Source,
-    generatePersonId,
-    generatePartnershipId,
-    PERSON_CITATION_FIELDS, isGender, mergedPrimaryName,
+    
+    ImportRecord,
+    PortraitSource,
 } from '../types.js';
+import { generateLifeEventId, generatePersonId, generatePartnershipId, generateSourceId } from '../ids.js';
+import { partnershipParticipants, PERSON_CITATION_FIELDS, PARTNERSHIP_CITATION_FIELDS, isGender, gendersCompatible, mergedPrimaryName } from '../model-values.js';
+import { allMedia, findMedia, personMedia, putMedia, samePlace } from '../media.js';
+import { dropDanglingPortraitSources } from '../photo.js';
+import { sameImageSync, sameWithImages } from '../image-equal.js';
+import { importProgramName } from '../import-next.js';
 import { addSurnameGroup, surnameKey } from '../surnames.js';
 import { cleanLineageOverrides } from '../lineage.js';
+import { addGedcomExtra, addImportRecords, addOriginalIds, carryMergedImports, citeLines, pruneImportOrigin, remapHolderImports, remapSourceImports } from '../import-origin.js';
 import { mergePlaceRecords } from '../place-records.js';
 import { mergePlaceAliases } from '../place-groups.js';
 import { sanitizeQualityDismissed, sanitizeSurnameRejections } from '../quality-dismiss.js';
@@ -32,9 +44,17 @@ import {
     IdMapping,
     FieldConflict,
     PartnershipConflict,
-    PartnershipConflictField
+    PartnershipConflictField,
+    MergeTrace
 } from './types.js';
 import { StorageManager } from '../storage.js';
+import { mergeNoteText } from './notes.js';
+import { censusTypeText, isLegacyCensus } from '../events.js';
+import { sourcePlaceKey } from '../source-location.js';
+import { sameFileRecord } from './id-match.js';
+import { checkMergeResult, isAncestorOrSelf } from './merge-check.js';
+import { MARRIAGE_EVENT_ID, allShareCopies, joinSameShareCopies, shareIdMaker, tidyShares, treeShareIds } from '../shared-events.js';
+import { mergeIncomingHouses } from '../houses.js';
 
 // ==================== BACKUP ====================
 
@@ -71,11 +91,12 @@ export async function deleteBackup(key: string): Promise<void> {
  */
 /**
  * UNDECIDED matches auto-confirm only when the score clears the same bar the
- * UI shows as pre-confirmed (✓, score >= 50). Anything weaker without an
- * explicit user decision is treated as REJECTED — a duplicate person is
- * recoverable (person merge exists), a silent wrong merge is not.
+ * UI shows as pre-confirmed (✓, score >= 80). Anything weaker — a match from
+ * 50 to 79 included — is only offered for review (?), and without an explicit
+ * user decision it is treated as REJECTED: a duplicate person is recoverable
+ * (person merge exists), a silent wrong merge is not.
  */
-export const AUTO_CONFIRM_SCORE = 50;
+export const AUTO_CONFIRM_SCORE = 80;
 
 export function isEffectivelyConfirmed(state: MergeState, match: { incomingId: PersonId; score: number }): boolean {
     const decision = state.decisions.get(match.incomingId);
@@ -94,6 +115,30 @@ export function existingTargetOf(state: MergeState, incomingId: PersonId): Perso
     const match = state.matches.find(m => m.incomingId === incomingId);
     if (match && isEffectivelyConfirmed(state, match)) return match.existingId;
     return undefined;
+}
+
+/**
+ * The incoming persons the merge adds as NEW persons under the current
+ * decisions, each once: a match the person rejected or left undecided below
+ * AUTO_CONFIRM_SCORE (the dialog promises "a separate person" for those), and
+ * every person without a match — except one skipped or merged by hand. In
+ * "update existing only" mode nothing is added. The one rule for both the
+ * executor and the "will add" count.
+ */
+export function incomingAddedAsNew(state: MergeState): PersonId[] {
+    if (state.updateOnly) return [];
+    const out = new Set<PersonId>();
+    const added = (id: PersonId): boolean => {
+        const type = state.decisions.get(id)?.type;
+        return type !== 'skip' && type !== 'manual_match';
+    };
+    for (const match of state.matches) {
+        if (!isEffectivelyConfirmed(state, match) && added(match.incomingId)) out.add(match.incomingId);
+    }
+    for (const id of state.unmatchedIncoming) {
+        if (added(id)) out.add(id);
+    }
+    return [...out];
 }
 
 const PARTNERSHIP_CONFLICT_FIELDS: readonly PartnershipConflictField[] = ['status', 'startDate', 'startPlace', 'endDate'];
@@ -184,6 +229,12 @@ export function buildIdMapping(state: MergeState): IdMapping {
         }
     }
 
+    // The "?" of a family of one named parent the tree already has is the
+    // tree's "?" of that family (see standInsOfKnownFamilies).
+    for (const [incomingId, existingId] of standInsOfKnownFamilies(state, personMapping)) {
+        personMapping.set(incomingId, existingId);
+    }
+
     // Also map placeholders that might be needed
     for (const id of Object.keys(state.incomingData.persons)) {
         const personId = id as PersonId;
@@ -203,13 +254,190 @@ export function buildIdMapping(state: MergeState): IdMapping {
     };
 }
 
+/**
+ * The "?" a family record of the file stands beside its one named parent (a
+ * family of one spouse, a second family of one parent) comes with that
+ * family when the named parent is in the merged tree (`named`: an incoming
+ * person as the result holds it, its partnerships the result's) and the tree
+ * does not hold that family record yet (a tree loaded before such families
+ * were kept, spec 066). Never in "update existing only". The one rule for
+ * the write and for the plan's count of couples (134 N4).
+ */
+export function standsInNewFamilyRecord(state: Pick<MergeState, 'existingData' | 'incomingData' | 'updateOnly'>, pid: PersonId, person: Person,
+    named: (incomingId: PersonId) => Pick<Person, 'isPlaceholder' | 'partnerships'> | undefined): boolean {
+    return !state.updateOnly && person.partnerships.some(uid => {
+        const union = state.incomingData.partnerships[uid];
+        if (!union?.originalIds?.length) return false;
+        const other = named(union.person1Id === pid ? union.person2Id : union.person1Id);
+        if (!other || other.isPlaceholder) return false;
+        return !other.partnerships.some(eid => {
+            const known = state.existingData.partnerships[eid];
+            return !!known && sameFileRecord(known, union, state.existingData, state.incomingData);
+        });
+    });
+}
+
+/**
+ * The incoming "?" partners (placeholders) of a family of one named parent
+ * that the tree already holds, each with the tree's "?" of that family: the
+ * same family record of the file (same program, same xref), or — in a tree
+ * loaded before the families' ids were kept — the named parent's only family
+ * with a "?" and no ids that has the same children: none on both sides, or
+ * every child of the incoming family that merges into the tree in it and as
+ * many "?" children (a nameless child) beside them as the incoming family
+ * has, with at least one child told so. Those "?" children pair in their
+ * order too. Mapped onto each other, the family merges instead of coming in
+ * again beside the tree's own with a second "?". The named parent counts as
+ * it merges under the current decisions; a "?" already paired (matching's
+ * family-record stand-ins) is left as it is.
+ */
+export function standInsOfKnownFamilies(state: Pick<MergeState, 'existingData' | 'incomingData'>, personMapping: ReadonlyMap<PersonId, PersonId>): Map<PersonId, PersonId> {
+    const { existingData, incomingData } = state;
+    const out = new Map<PersonId, PersonId>();
+    const inTree = (incomingId: PersonId): PersonId | undefined => {
+        const id = out.get(incomingId) ?? personMapping.get(incomingId);
+        return id && existingData.persons[id] ? id : undefined;
+    };
+    const claimed = new Set<PersonId>();
+    for (const id of personMapping.values()) if (existingData.persons[id]?.isPlaceholder) claimed.add(id);
+    const freeStandIn = (id: PersonId): boolean => !!existingData.persons[id]?.isPlaceholder && !claimed.has(id);
+    const otherOf = (union: Partnership, id: PersonId): PersonId => union.person1Id === id ? union.person2Id : union.person1Id;
+    /** The pairs of "?" children when the two families have the same children, else null. */
+    const sameChildren = (existingUnion: Partnership, incomingUnion: Partnership): [PersonId, PersonId][] | null => {
+        if (incomingUnion.childIds.length === 0) return existingUnion.childIds.length === 0 ? [] : null;
+        const mapped = incomingUnion.childIds.map(inTree).filter((id): id is PersonId => !!id);
+        if (!mapped.every(id => existingUnion.childIds.includes(id))) return null;
+        const incomingStandIns = incomingUnion.childIds.filter(id => !inTree(id) && incomingData.persons[id]?.isPlaceholder);
+        const existingStandIns = existingUnion.childIds.filter(id => !mapped.includes(id) && freeStandIn(id));
+        if (incomingStandIns.length !== existingStandIns.length || mapped.length + incomingStandIns.length === 0) return null;
+        const pairs = incomingStandIns.map((id, i): [PersonId, PersonId] => [id, existingStandIns[i]]);
+        return pairs.every(([a, b]) => gendersCompatible(existingData.persons[b].gender, incomingData.persons[a].gender)) ? pairs : null;
+    };
+    for (const incomingUnion of Object.values(incomingData.partnerships)) {
+        for (const [named, other] of [[incomingUnion.person1Id, incomingUnion.person2Id], [incomingUnion.person2Id, incomingUnion.person1Id]]) {
+            const standIn = incomingData.persons[other];
+            if (!standIn?.isPlaceholder || inTree(other)) continue;
+            if (incomingData.persons[named]?.isPlaceholder) continue;
+            const namedId = inTree(named);
+            if (!namedId) continue;
+            const candidates = (existingData.persons[namedId].partnerships ?? [])
+                .map(id => existingData.partnerships[id])
+                .filter((u): u is Partnership => !!u && freeStandIn(otherOf(u, namedId)));
+            const byRecord = candidates.filter(u => sameFileRecord(u, incomingUnion, existingData, incomingData));
+            const loadedBefore = byRecord.length > 0 ? [] : candidates
+                .filter(u => !u.originalIds?.length)
+                .map(u => ({ union: u, children: sameChildren(u, incomingUnion) }))
+                .filter((c): c is { union: Partnership; children: [PersonId, PersonId][] } => !!c.children);
+            const union = byRecord.length === 1 ? byRecord[0] : loadedBefore.length === 1 ? loadedBefore[0].union : undefined;
+            if (!union) continue;
+            const existing = existingData.persons[otherOf(union, namedId)];
+            if (!gendersCompatible(existing.gender, standIn.gender)) continue;
+            const pairs: [PersonId, PersonId][] = [[other, existing.id], ...(byRecord.length ? [] : loadedBefore[0].children)];
+            for (const [incomingId, existingId] of pairs) {
+                out.set(incomingId, existingId);
+                claimed.add(existingId);
+            }
+        }
+    }
+
+    // Further, in a tree loaded before the families' ids were kept (its
+    // families of no ids), until nothing changes — each pairing can tell
+    // another family who its people are:
+    //  - a family both of whose parents merge (a "?" of them paired too): its
+    //    "?" children are the tree's "?" children of that couple, in order,
+    //    when it has as many free ones (see sameChildren);
+    //  - a family of one parent that merges (a "?" too) and a "?": the "?" of
+    //    that parent's only family of a free "?" with the same children;
+    //  - a family of two "?" (a file's record that names neither parent, or
+    //    two nameless records): the tree's only family of two free "?" that
+    //    has the same children, at least one of them merging.
+    const pairPartners = (existingUnion: Partnership, incomingUnion: Partnership): [PersonId, PersonId][] | null => {
+        const fits = (e: PersonId, i: PersonId): boolean => inTree(i) === e
+            || (!inTree(i) && !!incomingData.persons[i]?.isPlaceholder && freeStandIn(e)
+                && gendersCompatible(existingData.persons[e].gender, incomingData.persons[i].gender));
+        const { person1Id: e1, person2Id: e2 } = existingUnion;
+        const { person1Id: i1, person2Id: i2 } = incomingUnion;
+        if (fits(e1, i1) && fits(e2, i2)) return [[i1, e1], [i2, e2]];
+        if (fits(e1, i2) && fits(e2, i1)) return [[i2, e1], [i1, e2]];
+        return null;
+    };
+    const loadedBefore = (u: Partnership | undefined): u is Partnership => !!u && !u.originalIds?.length;
+    /**
+     * Families nothing tells apart: each pairs the same partners but one "?"
+     * of nothing (only this family, no parents, children, name or facts) in
+     * a family of no children and nothing said of it. Whichever is taken, the
+     * tree is the same.
+     */
+    const interchangeable = (choices: [PersonId, PersonId][][]): boolean => {
+        const signature = (pairs: [PersonId, PersonId][]): string | null => {
+            const blank = pairs.filter(([i, e]) => inTree(i) !== e).map(([, e]) => existingData.persons[e]);
+            if (blank.length !== 1) return null;
+            const p = blank[0];
+            const union = existingData.partnerships[p.partnerships[0]];
+            const blankPerson = p.partnerships.length === 1 && !p.parentIds.length && !p.childIds.length
+                && !(p.firstName ?? '').replace(/[?\s]/g, '') && !(p.lastName ?? '').trim()
+                && Object.entries(p).every(([k, v]) => v === undefined || BLANK_STAND_IN_FIELDS.has(k));
+            const blankUnion = !!union && !union.childIds.length
+                && Object.entries(union).every(([k, v]) => v === undefined || BLANK_UNION_FIELDS.has(k));
+            return blankPerson && blankUnion ? `${p.gender}\u0000${union.status}` : null;
+        };
+        const first = signature(choices[0]);
+        return first !== null && choices.every(c => signature(c) === first);
+    };
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const incomingUnion of Object.values(incomingData.partnerships)) {
+            const p1 = inTree(incomingUnion.person1Id);
+            const p2 = inTree(incomingUnion.person2Id);
+            const unions = new Set<Partnership>();
+            if (p1 || p2) {
+                for (const unionId of existingData.persons[(p1 ?? p2)!].partnerships ?? []) {
+                    const u = existingData.partnerships[unionId];
+                    if (loadedBefore(u)) unions.add(u);
+                }
+            } else {
+                if (!incomingData.persons[incomingUnion.person1Id]?.isPlaceholder || !incomingData.persons[incomingUnion.person2Id]?.isPlaceholder) continue;
+                for (const childId of incomingUnion.childIds.map(inTree).filter((id): id is PersonId => !!id)) {
+                    for (const parentId of existingData.persons[childId].parentIds) {
+                        for (const unionId of existingData.persons[parentId]?.partnerships ?? []) {
+                            const u = existingData.partnerships[unionId];
+                            if (loadedBefore(u) && u.childIds.includes(childId)) unions.add(u);
+                        }
+                    }
+                }
+            }
+            const fitting = [...unions]
+                .map(u => ({ partners: pairPartners(u, incomingUnion), children: sameChildren(u, incomingUnion) }))
+                .filter((c): c is { partners: [PersonId, PersonId][]; children: [PersonId, PersonId][] } => !!c.partners && !!c.children);
+            if (fitting.length === 0 || (fitting.length > 1 && !interchangeable(fitting.map(c => c.partners)))) continue;
+            const pairs = [...fitting[0].partners, ...fitting[0].children].filter(([i]) => !inTree(i));
+            if (pairs.length === 0) continue;
+            for (const [incomingId, existingId] of pairs) {
+                out.set(incomingId, existingId);
+                claimed.add(existingId);
+            }
+            changed = true;
+        }
+    }
+    return out;
+}
+
+/** What a "?" of nothing has: its sex and its one family. */
+const BLANK_STAND_IN_FIELDS = new Set(['id', 'firstName', 'lastName', 'gender', 'isPlaceholder', 'partnerships', 'parentIds', 'childIds']);
+/** What a family that says nothing has: its two people and its status. */
+const BLANK_UNION_FIELDS = new Set(['id', 'person1Id', 'person2Id', 'childIds', 'status']);
+
 // ==================== MERGE EXECUTION ====================
 
 /**
  * Execute the merge operation
  */
-export async function executeMerge(state: MergeState): Promise<MergeResult> {
+export async function executeMerge(givenState: MergeState): Promise<MergeResult> {
     try {
+        // A source of the import under an id the tree uses for another source
+        // comes as a source of its own (spec 134 K0.3): the tree's is never replaced.
+        const { state, renamedSources } = withOwnSourceIds(givenState);
+
         // Create backup
         const backupKey = await createMergeBackup(state.existingData);
 
@@ -225,7 +453,37 @@ export async function executeMerge(state: MergeState): Promise<MergeResult> {
         // import mints fresh ids, so re-merging the same file would otherwise
         // double the catalog) is not added again: its citations are pointed at
         // the kept entry once the merge is done (remapSourceReferences).
-        const sourceRemap = mergeSourceCatalogs(mergedData, state.incomingData.sources);
+        // The incoming tree's GEDCOM imports join the tree's own (an import
+        // both share keeps one record); its marks are renamed to the ids here.
+        const importMap = addImportRecords(mergedData, state.incomingData.imports);
+        const sourceRemap = mergeSourceCatalogs(mergedData, state.incomingData.sources, state.incomingData.imports);
+        for (const [id, incomingSrc] of Object.entries(state.incomingData.sources ?? {})) {
+            const kept = sourceRemap.get(id);
+            if (kept) {
+                // Deduplicated: the kept entry takes the other program's own tags of both.
+                const into = mergedData.sources?.[kept];
+                for (const entry of incomingSrc.gedcomExtra ?? []) {
+                    if (into) addGedcomExtra(into, { ...entry, from: importMap.get(entry.from) ?? entry.from });
+                }
+                // ... and the record it was in the other program's file, with its author.
+                for (const entry of incomingSrc.originalIds ?? []) {
+                    if (into) addOriginalIds(into, { ...entry, from: importMap.get(entry.from) ?? entry.from });
+                }
+                if (into && !into.gedcomAuthor && incomingSrc.gedcomAuthor) into.gedcomAuthor = incomingSrc.gedcomAuthor;
+                if (into && !into.gedcomText && incomingSrc.gedcomText && incomingSrc.transcript) {
+                    // A tree loaded before a link's address was kept has the link's text alone: unedited, it takes the address.
+                    const before = incomingSrc.gedcomText.replace(/<[^>]*>/g, '').trim();
+                    if (into.transcript === before) into.transcript = incomingSrc.transcript;
+                    if (into.transcript === incomingSrc.transcript) into.gedcomText = incomingSrc.gedcomText;
+                }
+                continue;
+            }
+            // The tree's own source (the same one under the same id) keeps its marks.
+            if (state.existingData.sources?.[id]) continue;
+            const src = mergedData.sources?.[id];
+            if (src?.importId) src.importId = importMap.get(src.importId) ?? src.importId;
+            if (src) remapSourceImports(src, importMap);
+        }
 
         // Tree-level registries come along too — the user curated them.
         // Coordinates: union, the existing tree wins where both know a place.
@@ -250,12 +508,25 @@ export async function executeMerge(state: MergeState): Promise<MergeResult> {
             if (next.length > 0) mergedData.surnameVariants = next;
         }
 
+        // What was said about houses: the incoming tree's joins and splits
+        // come along where ours says nothing against them; ours keeps names.
+        if (state.incomingData.houses && Object.keys(state.incomingData.houses).length > 0) {
+            const houses = mergeIncomingHouses(mergedData.houses, state.incomingData.houses);
+            if (houses) mergedData.houses = houses;
+        }
+
         // Clear focus settings - new tree should start fresh
         delete mergedData.lastFocusPersonId;
         delete mergedData.lastFocusDepthUp;
         delete mergedData.lastFocusDepthDown;
         delete mergedData.defaultPersonId;
         delete mergedData.defaultView;
+
+        // Shared events (spec 085 §7): an incoming share the tree already holds
+        // takes the tree's id, so its copies join it instead of doubling; one
+        // whose id the tree uses for another event gets a new id.
+        const sharePlan = planIncomingShares(state, mapping);
+        const shared = (person: Person): Person => withRenamedShares(person, sharePlan.rename);
 
         let mergedCount = 0;
         let addedCount = 0;
@@ -266,6 +537,20 @@ export async function executeMerge(state: MergeState): Promise<MergeResult> {
             if (decision.type === 'skip') skippedCount++;
         }
 
+        // When this merge brings people into the tree (spec 084 §8).
+        const mergedAt = new Date().toISOString();
+        /** A merged person of the tree takes the import's details (see MergeState.joinedDetails). */
+        const takeDetails = state.joinedDetails !== 'none';
+        const detailOptions = { notesOnlyWhenEmpty: state.joinedDetails === 'empty' };
+        // A protected file's living (spec 151 §13): their names and dates in the file are not theirs.
+        const protectedIncoming = new Set<PersonId>(state.protectedIncoming ?? []);
+        const joinDetails = (existingPerson: Person, incoming: Person, conflicts: FieldConflict[]): void => {
+            if (!takeDetails || protectedIncoming.has(incoming.id)) return;
+            const asked = state.joinedDetails === 'empty' ? conflicts.map(c => ({ ...c, resolution: 'keep_existing' as const })) : conflicts;
+            mergePersonData(existingPerson, shared(incoming), asked, mapping.persons, state.incomingData.persons, detailOptions);
+        };
+        /** Incoming persons whose data came into the tree (merged or added): their files come along. */
+        const carriedPersons = new Set<PersonId>();
         // Process confirmed matches - merge person data
         for (const match of state.matches) {
             const decision = state.decisions.get(match.incomingId);
@@ -274,22 +559,54 @@ export async function executeMerge(state: MergeState): Promise<MergeResult> {
                 const existingPerson = mergedData.persons[match.existingId];
                 if (existingPerson) {
                     // Merge data according to conflict resolutions
-                    mergePersonData(existingPerson, match.incomingPerson, match.conflicts, mapping.persons, state.incomingData.persons);
+                    joinDetails(existingPerson, match.incomingPerson, match.conflicts);
+                    carriedPersons.add(match.incomingId);
+                    carryMergedImports(existingPerson, state.existingData.persons[match.existingId], match.incomingPerson, importMap);
+                    if (takeDetails) keepEarlierAddedAt(existingPerson, match.incomingPerson);
                     mergedCount++;
                 }
             } else if (decision?.type === 'manual_match') {
                 const existingPerson = mergedData.persons[decision.targetId];
                 if (existingPerson) {
-                    mergePersonData(existingPerson, match.incomingPerson, match.conflicts, mapping.persons, state.incomingData.persons);
+                    joinDetails(existingPerson, match.incomingPerson, match.conflicts);
+                    carriedPersons.add(match.incomingId);
+                    carryMergedImports(existingPerson, state.existingData.persons[decision.targetId], match.incomingPerson, importMap);
+                    if (takeDetails) keepEarlierAddedAt(existingPerson, match.incomingPerson);
                     mergedCount++;
                 }
             }
             // Rejected matches are added as new persons below
         }
+        // A person merged by hand without an offered match (buildIdMapping
+        // already sends its links to the chosen person): its data and files
+        // come along like a match's. Without a conflict asked about, only
+        // what the tree lacks is filled in.
+        for (const incomingId of state.unmatchedIncoming) {
+            const decision = state.decisions.get(incomingId);
+            if (decision?.type !== 'manual_match') continue;
+            const existingPerson = mergedData.persons[decision.targetId];
+            const incoming = state.incomingData.persons[incomingId];
+            if (!existingPerson || !incoming) continue;
+            joinDetails(existingPerson, incoming, state.conflictResolutions.get(incomingId) ?? []);
+            carriedPersons.add(incomingId);
+            carryMergedImports(existingPerson, state.existingData.persons[decision.targetId], incoming, importMap);
+            if (takeDetails) keepEarlierAddedAt(existingPerson, incoming);
+            mergedCount++;
+        }
+        // A "?" of a family the tree already has (standInsOfKnownFamilies) is
+        // the tree's "?": it takes what the file says of it (its ids).
+        const matchedIncoming = new Set(state.matches.map(m => m.incomingId));
+        for (const [incomingId, incoming] of Object.entries(state.incomingData.persons) as [PersonId, Person][]) {
+            if (!incoming.isPlaceholder || matchedIncoming.has(incomingId)) continue;
+            const existingId = mapping.persons.get(incomingId)!;
+            const existingPerson = mergedData.persons[existingId];
+            if (!existingPerson?.isPlaceholder) continue;
+            joinDetails(existingPerson, incoming, []);
+            carriedPersons.add(incomingId);
+            carryMergedImports(existingPerson, state.existingData.persons[existingId], incoming, importMap);
+        }
 
-        // Which incoming persons get added as NEW persons.
-        //
-        // Two independent gates decide this:
+        // Which incoming persons get added as NEW persons (incomingAddedAsNew):
         //  - updateOnly (Primitive 1): the whole-import toggle. When on, nothing
         //    is added — only matched persons are enriched. The placeholder block
         //    and the partnership loop below key off `toAdd`/added persons, so an
@@ -298,25 +615,16 @@ export async function executeMerge(state: MergeState): Promise<MergeResult> {
         //    enforceRelationshipSymmetry to sweep up).
         //  - per-match skip (Primitive 2): "don't bring this person at all".
         //    A skipped incoming person is neither merged nor added, regardless of
-        //    updateOnly. rejected still means "import as a NEW separate person".
-        const toAdd: PersonId[] = state.updateOnly ? [] : [
-            ...state.matches
-                .filter(m => {
-                    const decision = state.decisions.get(m.incomingId);
-                    return decision?.type === 'reject';
-                })
-                .map(m => m.incomingId),
-            ...state.unmatchedIncoming.filter(id => {
-                const decision = state.decisions.get(id);
-                return decision?.type !== 'manual_match' && decision?.type !== 'skip';
-            })
-        ];
+        //    updateOnly. A rejected match, and an undecided one below the
+        //    auto-confirm score, is imported as a NEW separate person.
+        const toAdd: PersonId[] = incomingAddedAsNew(state);
 
         for (const incomingId of toAdd) {
-            const incoming = state.incomingData.persons[incomingId];
+            const incoming = state.incomingData.persons[incomingId] && shared(state.incomingData.persons[incomingId]);
             if (!incoming) continue;
 
             const newId = mapping.persons.get(incomingId)!;
+            carriedPersons.add(incomingId);
 
             // Create new person with remapped IDs
             const newPerson: Person = {
@@ -346,10 +654,20 @@ export async function executeMerge(state: MergeState): Promise<MergeResult> {
                 newPerson.events = structuredClone(newPerson.events);
                 remapEventParticipants(newPerson.events, mapping.persons, state.incomingData.persons);
             }
+            adoptIncomingMarks(newPerson, mapping.persons, importMap);
+            // A person new to this tree comes into it now (spec 084 §8).
+            if (!newPerson.isPlaceholder) newPerson.addedAt = mergedAt;
+            else delete newPerson.addedAt;
 
             mergedData.persons[newId] = newPerson;
             addedCount++;
         }
+
+        // An incoming person as the merged tree holds it so far (standsInNewFamilyRecord).
+        const inResult = (id: PersonId): Person | undefined => {
+            const to = mapping.persons.get(id);
+            return to ? mergedData.persons[to] : undefined;
+        };
 
         // Also add placeholders that are referenced
         for (const [incomingId, person] of Object.entries(state.incomingData.persons)) {
@@ -361,11 +679,11 @@ export async function executeMerge(state: MergeState): Promise<MergeResult> {
                 const isReferenced = toAdd.some(addedId => {
                     const addedPerson = state.incomingData.persons[addedId];
                     return addedPerson?.parentIds.includes(pid);
-                });
+                }) || standsInNewFamilyRecord(state, pid, person, inResult);
 
                 if (isReferenced) {
                     const newPerson: Person = {
-                        ...person,
+                        ...shared(person),
                         id: newId,
                         partnerships: person.partnerships
                             .map(pship => mapping.partnerships.get(pship))
@@ -386,7 +704,9 @@ export async function executeMerge(state: MergeState): Promise<MergeResult> {
                         newPerson.events = structuredClone(newPerson.events);
                         remapEventParticipants(newPerson.events, mapping.persons, state.incomingData.persons);
                     }
+                    adoptIncomingMarks(newPerson, mapping.persons, importMap);
                     mergedData.persons[newId] = newPerson;
+                    carriedPersons.add(pid);
                 }
             }
         }
@@ -403,6 +723,9 @@ export async function executeMerge(state: MergeState): Promise<MergeResult> {
             partnershipWins.set(c.incomingPartnershipId, entry);
         }
 
+        // Where each incoming union ended up: the tree's own, or its new copy.
+        const unionTarget = new Map<PartnershipId, PartnershipId>();
+
         // Process partnerships
         for (const [incomingPshipId, partnership] of Object.entries(state.incomingData.partnerships)) {
             const pshipId = incomingPshipId as PartnershipId;
@@ -412,20 +735,28 @@ export async function executeMerge(state: MergeState): Promise<MergeResult> {
 
             if (!person1Id || !person2Id) continue;
             if (!mergedData.persons[person1Id] || !mergedData.persons[person2Id]) continue;
+            // A couple a conflict of relations kept the tree's version without (spec 134 K5.5).
+            if (state.relations?.leftUnions?.includes(pshipId)) continue;
 
             // Check if partnership already exists between these persons
             const existingPartnership = findExistingPartnership(mergedData, person1Id, person2Id);
 
             if (existingPartnership) {
-                // Merge partnership data
-                mergePartnershipData(existingPartnership, partnership, mapping.persons, state.incomingData.persons);
-                const wins = partnershipWins.get(pshipId);
+                unionTarget.set(pshipId, existingPartnership.id);
+                // Merge partnership data (none of it when the tree's details stay
+                // as they are, the couple's children from the import all the same)
+                if (takeDetails) mergePartnershipData(existingPartnership, partnership, mapping.persons, state.incomingData.persons);
+                else joinUnionChildren(existingPartnership, partnership, mapping.persons);
+                const wins = takeDetails ? partnershipWins.get(pshipId) : undefined;
                 if (wins && wins.existingId === existingPartnership.id) {
                     for (const field of wins.fields) {
                         if (field === 'status') existingPartnership.status = partnership.status;
                         else if (partnership[field]) existingPartnership[field] = partnership[field];
                     }
                 }
+                carryMergedImports(existingPartnership, state.existingData.partnerships[existingPartnership.id], partnership, importMap);
+                if (takeDetails) takeUnrecordedMarriage(existingPartnership, state.existingData.partnerships[existingPartnership.id], partnership,
+                    state.existingData.imports, state.incomingData.imports);
             } else {
                 // Create new partnership with remapped IDs. Cloned wholesale so
                 // nothing (witnesses, story, citations) stays shared with the
@@ -453,8 +784,10 @@ export async function executeMerge(state: MergeState): Promise<MergeResult> {
                 for (const ev of newPartnership.events ?? []) {
                     remapCoupleEvent(ev, mapping.persons, state.incomingData.persons);
                 }
+                remapHolderImports(newPartnership, importMap);
 
                 mergedData.partnerships[newPshipId] = newPartnership;
+                unionTarget.set(pshipId, newPshipId);
 
                 // Update persons' partnerships arrays
                 const p1 = mergedData.persons[person1Id];
@@ -468,8 +801,42 @@ export async function executeMerge(state: MergeState): Promise<MergeResult> {
             }
         }
 
+        // A person new to the tree lists only the couples that came along: a
+        // couple whose other partner was skipped or left out is not there, and
+        // its id would point at nothing (spec 134 K0.2). The tree's own
+        // persons are not touched.
+        for (const person of Object.values(mergedData.persons)) {
+            if (state.existingData.persons[person.id]) continue;
+            person.partnerships = person.partnerships.filter(id => !!mergedData.partnerships[id]);
+        }
+
+        // The incoming tree's files at the persons, couples and sources that came along (data v24).
+        carryIncomingMedia(mergedData, state.incomingData, mapping.persons, carriedPersons, unionTarget, sourceRemap);
+        // The original of each portrait that came from the incoming tree (spec 107).
+        carryPortraitSources(mergedData, state, mapping.persons, unionTarget);
+        carryAlsoChildOf(mergedData, state, mapping, unionTarget);
+        // Own godparent / witness events of the incoming tree point at the merged couples and events.
+        resolveIncomingRoleAt(mergedData, state.incomingData, unionTarget);
+
+        // What of the tree the import's version replaces (spec 134 K5.5),
+        // before the import's links find their place.
+        if (state.relations) dropTreeRelations(mergedData, state.relations);
+
         // Update parent-child relationships for merged persons
         updateRelationships(mergedData, state, mapping);
+        // A merged child's link to a parent that came along, when the union
+        // it came through stayed out (the other parent skipped or left).
+        carryLoneParentLinks(mergedData, state, mapping.persons);
+        // The import's parent links a conflict of relations kept out (K5.5).
+        for (const key of state.relations?.leftLinks ?? []) {
+            const [c, p] = key.split('<') as [PersonId, PersonId];
+            const child = mergedData.persons[mapping.persons.get(c) ?? ('' as PersonId)];
+            const parentId = mapping.persons.get(p);
+            if (!child || !parentId || state.existingData.persons[child.id]?.parentIds.includes(parentId)) continue;
+            child.parentIds = child.parentIds.filter(id => id !== parentId);
+            const parent = mergedData.persons[parentId];
+            if (parent) parent.childIds = parent.childIds.filter(id => id !== child.id);
+        }
 
         // Guarantee childIds/parentIds are symmetric and partnership children
         // agree with parentIds — no dangling or one-sided links survive.
@@ -497,9 +864,20 @@ export async function executeMerge(state: MergeState): Promise<MergeResult> {
         // left behind is dropped); the existing tree's own marks stay.
         mergeTreeDecisions(mergedData, state.incomingData, mapping.persons);
 
+        // Parent links the incoming file gave a person already in the tree:
+        // from that import when the link is new here.
+        carryMergedParentLinks(mergedData, state, mapping.persons, importMap);
+        // Marks of links or facts the merge did not keep go.
+        pruneImportOrigin(mergedData);
+
         // Citations of a source that was already in the tree now name the kept entry.
-        remapSourceReferences(mergedData, sourceRemap);
-        unlinkOrphanExcerpts(mergedData);
+        remapSourceReferences(mergedData, sourceRemap, state.incomingData.sources);
+        unlinkOrphanExcerpts(mergedData, [state.existingData, state.incomingData]);
+
+        // A person holding two alike copies of one shared event keeps one; a
+        // share left with one copy is an ordinary event.
+        for (const person of Object.values(mergedData.persons)) joinSameShareCopies(person);
+        tidyShares(mergedData);
 
         // Validate result
         const validationErrors = validateMergedData(mergedData);
@@ -507,23 +885,46 @@ export async function executeMerge(state: MergeState): Promise<MergeResult> {
             console.warn('Merge validation warnings:', validationErrors);
         }
 
+        // The check before saving (spec 134 K0.2): nothing of either tree is
+        // lost and no reference points at nothing. When it fails nothing is
+        // saved and the problems say why.
+        // Sources by the ids the merge used and, for a renamed one, by its id in the given import.
+        const sourceTrace = new Map(sourceRemap);
+        for (const [was, now] of renamedSources) sourceTrace.set(was, sourceRemap.get(now) ?? now);
+        const trace: MergeTrace = { persons: mapping.persons, partnerships: unionTarget, sources: sourceTrace };
+        const check = checkMergeResult(state, { mergedData, trace });
+        if (!check.ok) {
+            console.warn('Merge check failed:', check.problems);
+            return {
+                success: false,
+                mergedData: state.existingData,
+                stats: { merged: 0, added: 0, skipped: 0, partnerships: 0 },
+                errors: check.problems.map(p => `${p.kind}: ${p.count}`),
+                check,
+            };
+        }
+
         return {
             success: true,
             mergedData,
+            trace,
+            check,
             stats: {
                 merged: mergedCount,
                 added: addedCount,
                 skipped: skippedCount,
-                partnerships: Object.keys(mergedData.partnerships).length
+                partnerships: Object.keys(mergedData.partnerships).length,
+                sharedJoined: sharePlan.joined,
             },
-            backupKey
+            backupKey,
+            importMap,
         };
 
     } catch (error) {
         console.error('Merge execution failed:', error);
         return {
             success: false,
-            mergedData: state.existingData,
+            mergedData: givenState.existingData,
             stats: { merged: 0, added: 0, skipped: 0, partnerships: 0 },
             errors: [String(error)]
         };
@@ -531,6 +932,53 @@ export async function executeMerge(state: MergeState): Promise<MergeResult> {
 }
 
 // ==================== HELPER FUNCTIONS ====================
+
+/**
+ * An incoming person added as new: its import marks become its own copies
+ * (the spread shares them), parent links keyed by the merged ids, import ids
+ * renamed to the merged tree's.
+ */
+function adoptIncomingMarks(person: Person, personIds: Map<PersonId, PersonId>, importMap: Map<string, string>): void {
+    if (person.importedValues) person.importedValues = structuredClone(person.importedValues);
+    if (person.researchOrigins) person.researchOrigins = structuredClone(person.researchOrigins);
+    if (person.confirmed) person.confirmed = structuredClone(person.confirmed);
+    if (person.researchVerify) person.researchVerify = structuredClone(person.researchVerify);
+    if (person.originalIds) person.originalIds = structuredClone(person.originalIds);
+    if (person.importedParents) {
+        const out: Record<string, string> = {};
+        for (const [pid, from] of Object.entries(person.importedParents)) {
+            const mapped = personIds.get(pid as PersonId);
+            if (mapped) out[mapped] = from;
+        }
+        person.importedParents = out;
+    }
+    remapHolderImports(person, importMap);
+}
+
+/**
+ * A matched person's parent links the incoming file gave: a link the tree did
+ * not have before the merge is from that file's import; one it had keeps its
+ * own (a person's link never becomes an import's).
+ */
+function carryMergedParentLinks(
+    merged: StromData,
+    state: MergeState,
+    personIds: Map<PersonId, PersonId>,
+    importMap: Map<string, string>,
+): void {
+    for (const [incomingId, incoming] of Object.entries(state.incomingData.persons)) {
+        if (!incoming.importedParents) continue;
+        const childId = personIds.get(incomingId as PersonId);
+        const before = childId ? state.existingData.persons[childId] : undefined;
+        const child = childId ? merged.persons[childId] : undefined;
+        if (!child || !before) continue;
+        for (const [parent, from] of Object.entries(incoming.importedParents)) {
+            const parentId = personIds.get(parent as PersonId);
+            if (!parentId || !child.parentIds.includes(parentId) || before.parentIds.includes(parentId)) continue;
+            (child.importedParents ??= {})[parentId] = importMap.get(from) ?? from;
+        }
+    }
+}
 
 /**
  * Remap event participants to the merged tree's ids, and snapshot the written
@@ -545,6 +993,70 @@ function remapEventParticipants(
 ): void {
     for (const ev of events ?? []) {
         if (ev.participants) remapParticipants(ev.participants, idMap, incomingPersons);
+        // An own record of a part at another's event (spec 085 §6) follows that person,
+        // or loses the link (the couple's link is checked when the tree is read).
+        if (ev.roleAt) {
+            // Whose event it pointed at in the incoming tree: the couple and the event itself are
+            // resolved once the couples are merged (resolveIncomingRoleAt).
+            incomingRoleAt.set(ev.roleAt, {
+                personId: ev.roleAt.personId, partnershipId: ev.roleAt.partnershipId, eventId: ev.roleAt.eventId,
+            });
+            if (ev.roleAt.personId) {
+                const mapped = idMap.get(ev.roleAt.personId);
+                if (mapped) ev.roleAt.personId = mapped;
+                else delete ev.roleAt.personId;
+            }
+        }
+    }
+}
+
+/** An incoming event's roleAt as the incoming tree wrote it (filled by remapEventParticipants). */
+const incomingRoleAt = new WeakMap<EventRoleAt, { personId?: PersonId; partnershipId?: PartnershipId; eventId?: string }>();
+
+/**
+ * The couple and the event an incoming own godparent / witness event points
+ * at (spec 085 §6), as they are in the merged tree: the couple where the
+ * incoming one ended up, the event the incoming one became there (the same
+ * id of the same type, else the event saying the same; a couple event by
+ * what it says first, its id may have been renamed). What cannot be found
+ * is left out, never left pointing at the incoming tree's ids.
+ */
+function resolveIncomingRoleAt(
+    merged: StromData,
+    incoming: StromData,
+    unionTarget: ReadonlyMap<PartnershipId, PartnershipId>,
+): void {
+    for (const person of Object.values(merged.persons)) {
+        for (const ev of person.events ?? []) {
+            const at = ev.roleAt;
+            const from = at ? incomingRoleAt.get(at) : undefined;
+            if (!at || !from) continue;
+            incomingRoleAt.delete(at);
+            if (from.partnershipId) {
+                const target = unionTarget.get(from.partnershipId);
+                if (target && merged.partnerships[target]) at.partnershipId = target;
+                else delete at.partnershipId;
+            }
+            if (!from.eventId) continue;
+            let eventId: string | undefined;
+            if (from.eventId === MARRIAGE_EVENT_ID) {
+                if (at.partnershipId) eventId = MARRIAGE_EVENT_ID;
+            } else if (from.personId && at.personId) {
+                const before = incoming.persons[from.personId]?.events?.find(e => e.id === from.eventId);
+                const list = merged.persons[at.personId]?.events ?? [];
+                const found = before && (list.find(e => e.id === before.id && e.type === before.type)
+                    ?? list.find(e => eventKey(e) === eventKey(before)));
+                eventId = found?.id;
+            } else if (from.partnershipId && at.partnershipId) {
+                const before = incoming.partnerships[from.partnershipId]?.events?.find(e => e.id === from.eventId);
+                const list = merged.partnerships[at.partnershipId]?.events ?? [];
+                const found = before && (list.find(e => coupleEventKey(e) === coupleEventKey(before))
+                    ?? list.find(e => e.id === before.id && e.type === before.type));
+                eventId = found?.id;
+            }
+            if (eventId) at.eventId = eventId;
+            else delete at.eventId;
+        }
     }
 }
 
@@ -563,6 +1075,86 @@ function remapParticipants(
         if (mapped) part.personId = mapped;
         else delete part.personId;
     }
+    // "Not this person" follows the persons rejected (spec 085 §6).
+    for (const part of participants) {
+        if (!part.linkRejected) continue;
+        const kept = [...new Set(part.linkRejected.flatMap(pid => idMap.get(pid) ?? []))];
+        if (kept.length > 0) part.linkRejected = kept;
+        else delete part.linkRejected;
+    }
+}
+
+// ==================== SHARED EVENTS ====================
+
+/** What the tree merge does with the incoming shares: their ids in the merged tree, and how many joined one there. */
+interface IncomingSharePlan {
+    rename: Map<string, string>;
+    joined: number;
+}
+
+/**
+ * Each incoming share (spec 085 §7): its copies at persons merged into the
+ * tree's are paired with the tree's events (the same id, else the same
+ * record — kind, date, place, label, note — in the same share, else the same
+ * record). Paired with the tree's copies of a share, it takes that share's id
+ * (the most copies decide); paired only with events of no share, it keeps its
+ * id (a new one when the tree uses it); both count as joined. A share paired
+ * with nothing whose id the tree uses for another event gets a new id.
+ */
+function planIncomingShares(state: MergeState, mapping: IdMapping): IncomingSharePlan {
+    const rename = new Map<string, string>();
+    let joined = 0;
+    const existingIds = treeShareIds(state.existingData);
+    const taken = new Set([...existingIds, ...treeShareIds(state.incomingData)]);
+    const fresh = shareIdMaker(taken);
+    for (const [shareId, copies] of allShareCopies(state.incomingData)) {
+        const votes = new Map<string, number>();
+        let pairedPlain = false;
+        for (const { personId, event } of copies) {
+            const targetId = existingTargetOf(state, personId) ?? mapping.persons.get(personId);
+            const target = targetId ? state.existingData.persons[targetId] : undefined;
+            if (!target) continue;
+            const events = target.events ?? [];
+            const key = eventKey(event);
+            const twin = events.find(e => e.id === event.id && eventKey(e) === key)
+                ?? events.find(e => e.shareId === shareId && eventKey(e) === key)
+                ?? events.find(e => eventKey(e) === key);
+            if (!twin) continue;
+            if (twin.shareId) votes.set(twin.shareId, (votes.get(twin.shareId) ?? 0) + 1);
+            else pairedPlain = true;
+        }
+        if (votes.size > 0) {
+            const best = [...votes].sort((a, b) => b[1] - a[1] || (a[0] === shareId ? -1 : b[0] === shareId ? 1 : 0))[0][0];
+            if (best !== shareId) rename.set(shareId, best);
+            joined++;
+        } else {
+            if (existingIds.has(shareId)) rename.set(shareId, fresh());
+            if (pairedPlain) joined++;
+        }
+    }
+    return { rename, joined };
+}
+
+/** `person` with its events' share ids renamed (a copy; the person itself when nothing changes). */
+function withRenamedShares(person: Person, rename: ReadonlyMap<string, string>): Person {
+    if (!person.events?.some(e => e.shareId && rename.has(e.shareId))) return person;
+    return {
+        ...person,
+        events: person.events.map(e => e.shareId && rename.has(e.shareId) ? { ...e, shareId: rename.get(e.shareId)! } : e),
+    };
+}
+
+/**
+ * The tree's record of an event the incoming tree has in a share: one in no
+ * share joins it with its role; one in the same share takes the role and the
+ * age it lacks. One in another share stays in it.
+ */
+function adoptShare(kept: LifeEvent, incoming: LifeEvent): void {
+    if (!incoming.shareId || eventKey(kept) !== eventKey(incoming)) return;
+    if (!kept.shareId) kept.shareId = incoming.shareId;
+    if (kept.shareId !== incoming.shareId) return;
+    if (!kept.shareRole && incoming.shareRole) kept.shareRole = incoming.shareRole;
+    if (!kept.age?.trim() && incoming.age?.trim()) kept.age = incoming.age;
 }
 
 // ==================== DUPLICATE CONTENT ====================
@@ -580,15 +1172,104 @@ function contentKey(text: string | undefined): string {
  * What makes two events the same record: kind, date, place, label — and the
  * note, because for occupations and titles the note IS the fact
  * ("blacksmith" vs "innkeeper" with no date are two events, not one).
+ *
+ * A census is the census an older import read as a custom event: a custom
+ * event named only "Census" (a tree not updated to data version 20), and a
+ * custom event named by the census's TYPE with the rest of the note (Strom
+ * 3.27 named it so, and nothing tells it from another custom event), so the
+ * same file loaded again adds no census twice.
  */
 function eventKey(ev: LifeEvent): string {
-    return [ev.type, ev.date ?? '', contentKey(ev.place), contentKey(ev.customLabel), contentKey(ev.note)].join('\u0001');
+    const typed = censusTypeText(ev);
+    const as: Pick<LifeEvent, 'type' | 'customLabel' | 'note'> = typed
+        ? { type: 'custom', customLabel: typed.text, note: typed.note }
+        : { type: ev.type, customLabel: ev.customLabel, note: ev.note };
+    if (isLegacyCensus(as)) { as.type = 'census'; delete as.customLabel; }
+    return [as.type, ev.date ?? '', contentKey(ev.place), contentKey(as.customLabel), contentKey(as.note)].join('\u0001');
 }
 
-/** Title + repository + reference; '' for a source with none of them (never deduplicated). */
+/**
+ * The tree's event an incoming one with a value on its line (LifeEvent.gedcomValue)
+ * is when the tree was loaded before that value was kept: the same event with
+ * the note it has without the value, and no value of its own.
+ */
+function lineValueTwin(byContent: ReadonlyMap<string, LifeEvent>, event: LifeEvent): LifeEvent | undefined {
+    const value = event.gedcomValue;
+    if (!value || !event.note || (event.note !== value && !event.note.startsWith(`${value}\n`))) return undefined;
+    const rest = event.note.slice(value.length).replace(/^\n/, '');
+    const twin = byContent.get(eventKey({ ...event, note: rest || undefined }));
+    return twin && !twin.gedcomValue ? twin : undefined;
+}
+
+/**
+ * The tree's event an incoming one with the e-mails its file wrote under it
+ * (LifeEvent.gedcomEmails, data v26: the person's contact, no note line) is
+ * when an older app loaded the file: the same event whose note has a line
+ * "E-mail: x@y" of each of them besides the incoming note, and no record of
+ * the e-mails of its own.
+ */
+function emailTwin(events: readonly LifeEvent[], event: LifeEvent): LifeEvent | undefined {
+    const emails = event.gedcomEmails;
+    if (!emails?.length) return undefined;
+    const key = eventKey(event);
+    return events.find(e => {
+        if (e.type !== event.type || e.gedcomEmails?.length || !e.note) return false;
+        const rest = noteWithoutEmailLines(e.note, emails);
+        return rest !== null && eventKey({ ...e, note: rest }) === key;
+    });
+}
+
+/**
+ * The other families the incoming file recorded a person in as a child
+ * (Person.alsoChildOf) follow the person into the merged tree, naming the
+ * union each family became there; a link to a family that did not come
+ * along is dropped.
+ */
+function carryAlsoChildOf(
+    mergedData: StromData,
+    state: MergeState,
+    mapping: IdMapping,
+    unionTarget: Map<PartnershipId, PartnershipId>,
+): void {
+    for (const [incomingId, incoming] of Object.entries(state.incomingData.persons) as [PersonId, Person][]) {
+        const targetId = mapping.persons.get(incomingId);
+        const target = targetId ? mergedData.persons[targetId] : undefined;
+        if (!target) continue;
+        // An added person spread the incoming links, with the incoming union ids.
+        const kept = target.alsoChildOf === incoming.alsoChildOf ? [] : [...(target.alsoChildOf ?? [])];
+        for (const link of incoming.alsoChildOf ?? []) {
+            const union = unionTarget.get(link.partnershipId);
+            if (!union || kept.some(l => l.partnershipId === union)) continue;
+            kept.push({ ...link, partnershipId: union });
+        }
+        if (kept.length) target.alsoChildOf = kept;
+        else delete target.alsoChildOf;
+    }
+}
+
+/**
+ * Title + repository + where the entry stands; '' for a source with none of
+ * them (never deduplicated). The place is the composed PAGE (the same whether
+ * the folio and image are fields or words of the location) and the call
+ * number when the source has one (spec 075): an older source's key is as before.
+ */
 function sourceKey(src: Source): string {
-    const parts = [contentKey(src.title), contentKey(src.repository), contentKey(src.reference)];
+    const parts = [contentKey(src.title), contentKey(src.repository), contentKey(sourcePlaceKey(src)),
+        ...(src.callNumber?.trim() ? [contentKey(src.callNumber)] : [])];
     return parts.some(Boolean) ? parts.join('\u0001') : '';
+}
+
+/**
+ * sourceKey with the citation's own date and kept lines: a file citing one
+ * page twice with another DATA > DATE or DATA > TEXT gives two entries, and
+ * each is kept by its own twin. Not the QUAY: it is the citation's (spec 077),
+ * kept at each citation pointed at the twin (remapSourceReferences), so an
+ * entry with another default QUAY is still the same entry, never a second one.
+ */
+function citationKey(src: Source): string {
+    const key = sourceKey(src);
+    const said = (src.gedcomExtra ?? []).map(e => citeLines(e.lines)).find(l => l.length) ?? [];
+    return key ? [key, src.recordDate ?? '', said.join('\n')].join('\u0001') : '';
 }
 
 /** Two attachments are the same document when they carry the same bytes. */
@@ -596,54 +1277,199 @@ function sameAttachment(a: Attachment, b: Attachment): boolean {
     if (a.id === b.id) return true;
     // Originals only share the page icon as their data: the same document by the original's hash.
     if (a.originalOnly || b.originalOnly) return !!a.originalOnly && !!b.originalOnly && !!a.original?.sha256 && a.original.sha256 === b.original?.sha256;
-    return !!a.dataUrl && a.dataUrl === b.dataUrl;
+    // The same file in either form: the tree's pooled reference, the import's data URL.
+    return !!a.dataUrl && !!b.dataUrl && sameImageSync(a.dataUrl, b.dataUrl);
 }
 
 /**
- * Add the incoming source catalog to the merged tree. A source whose title,
- * repository and reference match one the tree already has is NOT added; the
- * returned map sends its id to the kept one. Same id = same source (the two
- * trees share an ancestry) — the incoming copy replaces it as before.
+ * Whether an incoming source under the id of a tree's source is that source:
+ * the same research number, the same citation, or the same title, repository
+ * and place (not two citations of one file record at another QUAY).
  */
-function mergeSourceCatalogs(
-    mergedData: StromData,
-    incoming: Record<string, Source> | undefined,
-): Map<string, string> {
-    const remap = new Map<string, string>();
-    if (!incoming || Object.keys(incoming).length === 0) return remap;
-    const catalog = (mergedData.sources ??= {});
+function sameSourceUnderOneId(kept: Source, incoming: Source): boolean {
+    if (sameWithImages(kept, incoming)) return true;
+    if (kept.refn || incoming.refn) return !!kept.refn && kept.refn === incoming.refn;
+    const cite = citationKey(incoming);
+    if (cite && cite === citationKey(kept)) return true;
+    const key = sourceKey(incoming);
+    if (!key || key !== sourceKey(kept)) return false;
+    const otherCitation = !!incoming.originalIds?.length && !!kept.originalIds?.length
+        && incoming.quality !== undefined && kept.quality !== undefined && incoming.quality !== kept.quality;
+    return !otherCitation;
+}
+
+/**
+ * The merge's view of its input with every incoming source that shares an id
+ * with another source of the tree under a new id, its citations, files and
+ * stories in the incoming tree following it. The given state is not changed;
+ * without such a source it is returned as it is.
+ */
+function withOwnSourceIds(state: MergeState): { state: MergeState; renamedSources: Map<string, string> } {
+    const existing = state.existingData.sources ?? {};
+    const renamed = new Map<string, string>();
+    for (const [id, src] of Object.entries(state.incomingData.sources ?? {})) {
+        const kept = existing[id];
+        if (kept && !sameSourceUnderOneId(kept, src)) renamed.set(id, generateSourceId());
+    }
+    if (renamed.size === 0) return { state, renamedSources: renamed };
+    const incomingData = structuredClone(state.incomingData);
+    const before = incomingData.sources!;
+    const sources: Record<string, Source> = {};
+    for (const [id, src] of Object.entries(before)) {
+        const to = renamed.get(id) ?? id;
+        sources[to] = to === id ? src : { ...src, id: to };
+    }
+    incomingData.sources = sources;
+    remapSourceReferences(incomingData, renamed, before);
+    const matches = state.matches.map(m => ({ ...m, incomingPerson: incomingData.persons[m.incomingId] ?? m.incomingPerson }));
+    return { state: { ...state, incomingData, matches }, renamedSources: renamed };
+}
+
+/**
+ * Which sources of the import join a source the tree already has (the
+ * import's id → the tree's): the same research number, the same citation (a
+ * twin), or the same title, repository and place (not two citations of one
+ * file record at another QUAY). Same id = the same source when
+ * sameSourceUnderOneId says so (the two trees share an ancestry); another
+ * source under the tree's id comes as one of its own (withOwnSourceIds).
+ * Only the tree's sources are candidates: two sources of the import stay two,
+ * as the import has them (134 S-N3: folding them into each other lost one
+ * whenever the bigger tree was the source, not when it was the target).
+ * Step 5 says these joins (buildPlan) and the write makes them.
+ */
+export function sourceJoins(tree: Readonly<Record<string, Source>> | undefined, incoming: Readonly<Record<string, Source>> | undefined): Map<string, string> {
+    const joins = new Map<string, string>();
+    if (!incoming || Object.keys(incoming).length === 0) return joins;
+    const catalog = tree ?? {};
     const byKey = new Map<string, string>();
+    const byCitation = new Map<string, string>();
     // An external record id (research "S0042") is the strongest identity:
     // same refn = same entry, even when its title was edited since.
     const byRefn = new Map<string, string>();
     for (const src of Object.values(catalog)) {
         const key = sourceKey(src);
         if (key && !byKey.has(key)) byKey.set(key, src.id);
+        const cite = citationKey(src);
+        if (cite && !byCitation.has(cite)) byCitation.set(cite, src.id);
         if (src.refn && !byRefn.has(src.refn)) byRefn.set(src.refn, src.id);
     }
     for (const [id, src] of Object.entries(incoming)) {
+        const own = catalog[id];
+        if (own && sameSourceUnderOneId(own, src)) {
+            joins.set(id, id);
+            continue;
+        }
         const key = sourceKey(src);
-        const kept = (src.refn ? byRefn.get(src.refn) : undefined) ?? (key ? byKey.get(key) : undefined);
-        if (kept && kept !== id && !catalog[id]) {
+        const cite = citationKey(src);
+        const twin = cite ? byCitation.get(cite) : undefined;
+        const byTitle = key ? byKey.get(key) : undefined;
+        // A citation of the same file record with its own date or lines (no twin) at another QUAY
+        // than the entry the tree kept of it (both read with the file's ids and a QUAY) is a
+        // citation of its own: folding it in lost what it says. An entry kept without a QUAY still
+        // takes the incoming one's details. Another QUAY alone is no other entry (a twin, spec 077):
+        // the citations pointed at the kept one keep theirs.
+        const keptByTitle = byTitle ? catalog[byTitle] : undefined;
+        const otherCitation = !twin && !!keptByTitle && !!src.originalIds?.length && !!keptByTitle.originalIds?.length
+            && src.quality !== undefined && keptByTitle.quality !== undefined && src.quality !== keptByTitle.quality;
+        const kept = (src.refn ? byRefn.get(src.refn) : undefined) ?? twin ?? (otherCitation ? undefined : byTitle);
+        if (kept && kept !== id) joins.set(id, kept);
+    }
+    return joins;
+}
+
+/**
+ * Add the incoming source catalog to the merged tree (still the tree's own
+ * catalog): a source sourceJoins joins with the tree's is NOT added, the
+ * returned map sends its id to the kept one; the same source under the same
+ * id fills in what the tree's lacks.
+ */
+function mergeSourceCatalogs(
+    mergedData: StromData,
+    incoming: Record<string, Source> | undefined,
+    incomingImports: readonly ImportRecord[] | undefined,
+): Map<string, string> {
+    const remap = new Map<string, string>();
+    if (!incoming || Object.keys(incoming).length === 0) return remap;
+    const catalog = (mergedData.sources ??= {});
+    const joins = sourceJoins(catalog, incoming);
+    for (const [id, src] of Object.entries(incoming)) {
+        const kept = joins.get(id);
+        if (kept && kept !== id) {
             remap.set(id, kept);
+            takeCitationQuality(catalog[kept], src, mergedData, incomingImports);
             absorbSourceDetails(catalog[kept], src);
             continue;
         }
+        if (kept === id) {
+            // The same source under the same id (withOwnSourceIds renamed any
+            // other): it fills in what the tree's lacks, never replaces it.
+            absorbSourceDetails(catalog[id], src);
+            continue;
+        }
         catalog[id] = structuredClone(src);
-        if (key && !byKey.has(key)) byKey.set(key, id);
-        if (src.refn && !byRefn.has(src.refn)) byRefn.set(src.refn, id);
     }
     return remap;
 }
 
 /**
- * A deduplicated incoming source still brings what the kept one lacks: its
- * excerpts (same image = same excerpt) and any empty text field.
+ * An entry an older build read from a file (no record ids kept) gave every
+ * page of one source record the quality of its first citation. The same
+ * program's file merged again gives the page's own QUAY back.
  */
+function takeCitationQuality(kept: Source, incoming: Source, mergedData: StromData, incomingImports: readonly ImportRecord[] | undefined): void {
+    if (incoming.quality === undefined || kept.quality === incoming.quality || kept.originalIds?.length) return;
+    const program = (list: readonly ImportRecord[] | undefined, id: string | undefined): string | undefined => {
+        const rec = id ? list?.find(r => r.id === id) : undefined;
+        return rec ? importProgramName(rec) : undefined;
+    };
+    const was = program(mergedData.imports, kept.importId);
+    if (was !== undefined && was === program(incomingImports, incoming.importId)) kept.quality = incoming.quality;
+}
+
+/**
+ * A deduplicated incoming source still brings what the kept one lacks: its
+ * excerpts (same image = same excerpt), any empty text field and the parts of
+ * its note the kept note does not say yet.
+ */
+/**
+ * The same family record of a file of the same program merged again, which
+ * wrote no marriage for the couple (no MARR): a tree loaded before that was
+ * noted (marriageUnrecorded) takes it, while it says nothing else of the
+ * wedding and has the same status — "Back to {prog}" then adds no empty MARR.
+ * A tree loaded before files' records kept their ids (no import record, the
+ * couple no ids) has no record to compare: there the file's couple of the
+ * same two people is that family record.
+ */
+function takeUnrecordedMarriage(
+    merged: Partnership,
+    before: Partnership | undefined,
+    incoming: Partnership,
+    existingImports: readonly ImportRecord[] | undefined,
+    incomingImports: readonly ImportRecord[] | undefined,
+): void {
+    if (!before || before.marriageUnrecorded || !incoming.marriageUnrecorded) return;
+    if (merged.status !== incoming.status || before.status !== incoming.status) return;
+    if (merged.startDate || merged.startPlace || merged.address || merged.participants?.length || merged.startStatus) return;
+    if (!existingImports?.length && !before.originalIds?.length && !before.importId && incoming.originalIds?.length) {
+        merged.marriageUnrecorded = true;
+        return;
+    }
+    const program = (list: readonly ImportRecord[] | undefined, id: string): string | undefined => {
+        const rec = list?.find(r => r.id === id);
+        return rec ? importProgramName(rec) : undefined;
+    };
+    const sameRecord = (incoming.originalIds ?? []).some(inc => inc.xref && (before.originalIds ?? []).some(ex =>
+        ex.xref === inc.xref && program(existingImports, ex.from) !== undefined && program(existingImports, ex.from) === program(incomingImports, inc.from)));
+    if (sameRecord) merged.marriageUnrecorded = true;
+}
+
 function absorbSourceDetails(kept: Source, incoming: Source): void {
     if (!kept.transcript && incoming.transcript) kept.transcript = incoming.transcript;
     if (!kept.recordDate && incoming.recordDate) kept.recordDate = incoming.recordDate;
     if (!kept.refn && incoming.refn) kept.refn = incoming.refn;
+    if (!kept.events?.length && incoming.events?.length) kept.events = [...incoming.events];
+    const sourceNote = mergeNoteText(kept.note, incoming.note);
+    if (sourceNote !== kept.note) kept.note = sourceNote;
     if (!kept.reading && incoming.reading) {
         kept.reading = incoming.reading;
         if (incoming.readingEntry) kept.readingEntry = incoming.readingEntry;
@@ -652,23 +1478,112 @@ function absorbSourceDetails(kept: Source, incoming: Source): void {
     // "Transcription verified" belongs to that very wording.
     if (!kept.transcriptVerified && incoming.transcriptVerified && kept.transcript === incoming.transcript) kept.transcriptVerified = true;
     for (const exc of incoming.excerpts ?? []) {
-        if (kept.excerpts?.some(e => e.dataUrl === exc.dataUrl)) continue;
+        if (kept.excerpts?.some(e => e.dataUrl === exc.dataUrl || (!!e.dataUrl && !!exc.dataUrl && sameImageSync(e.dataUrl, exc.dataUrl)))) continue;
         (kept.excerpts ??= []).push(structuredClone(exc));
+    }
+}
+
+/**
+ * The original a portrait was cut from follows the portrait that won (spec
+ * 107): a person whose portrait is the incoming one takes the incoming
+ * photoSource, its attachment found among the merged person's by its bytes
+ * (an attachment kept under another id) and its union by where the incoming
+ * union went — when that union shows the same photo. A person who kept the
+ * tree's own portrait keeps its own source. One that no longer leads to its
+ * original goes (dropDanglingPortraitSources).
+ */
+function carryPortraitSources(
+    data: StromData,
+    state: MergeState,
+    personMap: ReadonlyMap<PersonId, PersonId>,
+    unionTarget: ReadonlyMap<PartnershipId, PartnershipId>,
+): void {
+    for (const [incomingId, incoming] of Object.entries(state.incomingData.persons) as [PersonId, Person][]) {
+        const targetId = personMap.get(incomingId);
+        const target = targetId ? data.persons[targetId] : undefined;
+        if (!target) continue;
+        const own = state.existingData.persons[target.id];
+        delete target.photoSource;
+        // The tree's own portrait stayed: its own source, if it has one.
+        if (own?.photoSource && target.photo && sameImageSync(own.photo, target.photo)) {
+            target.photoSource = structuredClone(own.photoSource);
+            continue;
+        }
+        const src = incoming.photoSource;
+        if (!src || !incoming.photo || !sameImageSync(incoming.photo, target.photo)) continue;
+        const next: PortraitSource = structuredClone(src);
+        if (src.attachmentId) {
+            const att = findMedia(state.incomingData, src.attachmentId);
+            const kept = att?.dataUrl && personMedia(data, target.id).find(a => !a.originalOnly && sameImageSync(a.dataUrl, att.dataUrl));
+            if (!kept) continue;
+            next.attachmentId = kept.id;
+        } else if (src.partnershipId) {
+            const union = unionTarget.get(src.partnershipId);
+            const photo = state.incomingData.partnerships[src.partnershipId]?.photo;
+            if (!union || !photo || !sameImageSync(data.partnerships[union]?.photo, photo)) continue;
+            next.partnershipId = union;
+        }
+        target.photoSource = next;
+    }
+    dropDanglingPortraitSources(data);
+}
+
+/**
+ * The incoming tree's files (data v24) at what came into the tree: a place at
+ * a merged or added person, a couple that came along or a source (the kept
+ * one when deduplicated). A file the tree already holds (same id, or the same
+ * bytes) takes the places; otherwise it comes as its own record. Places at
+ * what stayed behind go.
+ */
+function carryIncomingMedia(
+    data: StromData,
+    incoming: StromData,
+    personMap: ReadonlyMap<PersonId, PersonId>,
+    carriedPersons: ReadonlySet<PersonId>,
+    unionTarget: ReadonlyMap<PartnershipId, PartnershipId>,
+    sourceRemap: ReadonlyMap<string, string>,
+): void {
+    for (const att of allMedia(incoming)) {
+        const places: MediaPlace[] = [];
+        for (const pl of att.places) {
+            const by = pl.by ? { by: pl.by } : {};
+            if ('personId' in pl) {
+                const target = carriedPersons.has(pl.personId) ? personMap.get(pl.personId) : undefined;
+                if (target && data.persons[target]) places.push({ ...pl, personId: target, ...by });
+            } else if ('partnershipId' in pl) {
+                const target = unionTarget.get(pl.partnershipId);
+                if (target && data.partnerships[target]) places.push({ ...pl, partnershipId: target, ...by });
+            } else {
+                const target = sourceRemap.get(pl.sourceId) ?? pl.sourceId;
+                if (data.sources?.[target]) places.push({ ...pl, sourceId: target, ...by });
+            }
+        }
+        if (places.length === 0) continue;
+        const same = allMedia(data).find(a => sameAttachment(a, att));
+        if (same) {
+            for (const pl of places) if (!same.places.some(o => samePlace(o, pl))) same.places.push(pl);
+            continue;
+        }
+        const copy: Attachment = structuredClone(att);
+        delete copy.removed;
+        copy.places = places;
+        putMedia(data, copy);
     }
 }
 
 /**
  * Excerpts whose full-page attachment did not survive the merge (dropped as a
  * duplicate of the same bytes under another id) lose only their re-crop link.
+ * Only an attachment one of the trees had (`before`) and the merge dropped: a
+ * link that named no file already stays as it was (the merge did not touch
+ * that source, its undo has nothing of it to take back).
  */
-function unlinkOrphanExcerpts(data: StromData): void {
-    const attachmentIds = new Set<string>();
-    for (const person of Object.values(data.persons)) {
-        for (const att of person.attachments ?? []) attachmentIds.add(att.id);
-    }
+function unlinkOrphanExcerpts(data: StromData, before: readonly StromData[]): void {
+    const attachmentIds = new Set(allMedia(data).map(a => a.id));
+    const hadIds = new Set(before.flatMap(d => allMedia(d).map(a => a.id)));
     for (const src of Object.values(data.sources ?? {})) {
         for (const exc of src.excerpts ?? []) {
-            if (exc.fromAttachmentId && !attachmentIds.has(exc.fromAttachmentId)) {
+            if (exc.fromAttachmentId && hadIds.has(exc.fromAttachmentId) && !attachmentIds.has(exc.fromAttachmentId)) {
                 delete exc.fromAttachmentId;
                 delete exc.region;
             }
@@ -676,25 +1591,24 @@ function unlinkOrphanExcerpts(data: StromData): void {
     }
 }
 
-/** Point every citation of a deduplicated source at the kept entry (no duplicates left in a list). */
-function remapSourceReferences(data: StromData, remap: Map<string, string>): void {
+/**
+ * Point every citation of a deduplicated source at the kept entry (no
+ * duplicates left in a list); each keeps its QUAY, its own or that of the
+ * incoming source it cited (`incoming`), as its own where the kept entry's
+ * differs (spec 077).
+ */
+function remapSourceReferences(data: StromData, remap: Map<string, string>, incoming: Record<string, Source> | undefined): void {
     if (remap.size === 0) return;
-    const fix = (ids: string[] | undefined): string[] | undefined =>
-        ids ? [...new Set(ids.map(id => remap.get(id) ?? id))] : ids;
+    remapCitations(data, remap, incoming);
+    for (const att of allMedia(data)) {
+        const places = att.places.map(pl => ('sourceId' in pl && remap.has(pl.sourceId) ? { ...pl, sourceId: remap.get(pl.sourceId)! } : pl));
+        att.places = places.filter((pl, i) => places.findIndex(o => samePlace(o, pl)) === i);
+    }
     for (const person of Object.values(data.persons)) {
-        for (const field of PERSON_CITATION_FIELDS) if (person[field]) person[field] = fix(person[field]);
-        for (const ev of person.events ?? []) {
-            if (ev.sourceIds) ev.sourceIds = fix(ev.sourceIds);
-        }
-        for (const att of person.attachments ?? []) {
-            if (att.sourceId && remap.has(att.sourceId)) att.sourceId = remap.get(att.sourceId);
-        }
+        rewriteStorySources(person.story, ids => ids.map(id => remap.get(id) ?? id));
     }
     for (const partnership of Object.values(data.partnerships)) {
-        if (partnership.sourceIds) partnership.sourceIds = fix(partnership.sourceIds);
-        for (const ev of partnership.events ?? []) {
-            if (ev.sourceIds) ev.sourceIds = fix(ev.sourceIds);
-        }
+        rewriteStorySources(partnership.story, ids => ids.map(id => remap.get(id) ?? id));
     }
 }
 
@@ -794,7 +1708,8 @@ export function mergePersonData(
     incoming: Person,
     conflicts: FieldConflict[],
     personIdMap?: Map<PersonId, PersonId>,
-    incomingPersons?: Record<PersonId, Person>
+    incomingPersons?: Record<PersonId, Person>,
+    options: { notesOnlyWhenEmpty?: boolean } = {}
 ): void {
     const marriedBefore = existing.marriedSurname;
     // Merge non-conflicting data (fill in missing values). An unknown sex is
@@ -802,6 +1717,9 @@ export function mergePersonData(
     if (existing.gender === 'unknown' && incoming.gender !== 'unknown' && isGender(incoming.gender)) {
         existing.gender = incoming.gender;
     }
+    // An empty name is a gap like the others (the plan's step 5 says it fills it, 134 N4).
+    if (!existing.firstName?.trim() && incoming.firstName?.trim()) existing.firstName = incoming.firstName;
+    if (!existing.lastName?.trim() && incoming.lastName?.trim()) existing.lastName = incoming.lastName;
     if (!existing.birthDate && incoming.birthDate) {
         existing.birthDate = incoming.birthDate;
     }
@@ -814,7 +1732,7 @@ export function mergePersonData(
     if (!existing.deathPlace && incoming.deathPlace) {
         existing.deathPlace = incoming.deathPlace;
     }
-    for (const key of ['birthAddress', 'deathCause', 'deathAge', 'deathAddress'] as const) {
+    for (const key of ['birthAddress', 'birthAge', 'deathCause', 'deathAge', 'deathAddress'] as const) {
         if (!existing[key] && incoming[key]) existing[key] = incoming[key];
     }
 
@@ -824,6 +1742,8 @@ export function mergePersonData(
     if (!existing.photo && incoming.photo) {
         existing.photo = incoming.photo;
         if (incoming.photoOriginalName) existing.photoOriginalName = incoming.photoOriginalName;
+        if (incoming.photoDate) existing.photoDate = incoming.photoDate;
+        else delete existing.photoDate;
     }
 
     // Titles of the name: fill when missing. Two different titles are no
@@ -833,10 +1753,21 @@ export function mergePersonData(
     if (!existing.titleAfter && incoming.titleAfter) existing.titleAfter = incoming.titleAfter;
     // The surname after marriage: the incoming one fills a gap; two different
     // ones are a conflict (detectConflicts) resolved below.
-    if (!existing.marriedSurname && incoming.marriedSurname) existing.marriedSurname = incoming.marriedSurname;
+    if (!existing.marriedSurname && incoming.marriedSurname) {
+        existing.marriedSurname = incoming.marriedSurname;
+        // With the married name's own given names, when it has them.
+        if (incoming.marriedFirstName) existing.marriedFirstName = incoming.marriedFirstName;
+    } else if (!existing.marriedFirstName && incoming.marriedFirstName && existing.marriedSurname === incoming.marriedSurname
+        && incoming.marriedFirstName !== existing.firstName) {
+        // The same married name read again from a file that gives its own given names (a tree loaded before they were kept).
+        existing.marriedFirstName = incoming.marriedFirstName;
+    }
 
     // Open question / reference number / death-status: fill when missing.
     if (!existing.question && incoming.question) existing.question = incoming.question;
+    // The contact (spec 134 K0.10): the incoming addresses join the existing
+    // ones, each once ("Only empty details": only when the person has none).
+    if (incoming.emails?.length && !(options.notesOnlyWhenEmpty && existing.emails?.length)) addEmails(existing, incoming.emails);
     if (!existing.refn && incoming.refn) {
         existing.refn = incoming.refn;
         if (incoming.refnType) existing.refnType = incoming.refnType;
@@ -846,15 +1777,11 @@ export function mergePersonData(
     }
 
     // Notes: keep both. Genealogy notes are cheap to store and expensive to
-    // re-research, so when both sides wrote something different we concatenate
-    // rather than silently drop the incoming note.
-    if (incoming.notes && incoming.notes.trim()) {
-        if (!existing.notes || !existing.notes.trim()) {
-            existing.notes = incoming.notes;
-        } else if (existing.notes.trim() !== incoming.notes.trim()) {
-            existing.notes = `${existing.notes}\n---\n${incoming.notes}`;
-        }
-    }
+    // re-research, so the incoming note's parts the existing one does not
+    // already say are appended (mergeNoteText) — never the same text twice.
+    // ("Only empty details": a note only when the person has none.)
+    const notes = options.notesOnlyWhenEmpty && existing.notes?.trim() ? existing.notes : mergeNoteText(existing.notes, incoming.notes);
+    if (notes !== existing.notes) existing.notes = notes;
 
     // Apply conflict resolutions
     for (const conflict of conflicts) {
@@ -873,7 +1800,11 @@ export function mergePersonData(
                 if (useIncoming) {
                     if (conflict.field === 'firstName') existing.firstName = incoming.firstName;
                     else if (conflict.field === 'lastName') existing.lastName = incoming.lastName;
-                    else existing.marriedSurname = incoming.marriedSurname;
+                    else {
+                        existing.marriedSurname = incoming.marriedSurname;
+                        if (incoming.marriedFirstName) existing.marriedFirstName = incoming.marriedFirstName;
+                        else delete existing.marriedFirstName;
+                    }
                 }
                 addLosingNameVariant(existing, winner, loser);
                 break;
@@ -884,6 +1815,11 @@ export function mergePersonData(
                     // photoOriginalName always travels WITH the photo it names.
                     if (incoming.photoOriginalName) existing.photoOriginalName = incoming.photoOriginalName;
                     else delete existing.photoOriginalName;
+                    if (incoming.photoDate) existing.photoDate = incoming.photoDate;
+                    else delete existing.photoDate;
+                    // The original of the losing portrait goes with it; the
+                    // winner's comes in carryPortraitSources (spec 107).
+                    delete existing.photoSource;
                 }
                 break;
             default:
@@ -917,12 +1853,43 @@ export function mergePersonData(
         const seen = new Set(existing.events.map(e => e.id));
         const byContent = new Map(existing.events.map(e => [eventKey(e), e] as const));
         for (const event of incoming.events) {
-            if (seen.has(event.id)) continue;
+            if (seen.has(event.id)) {
+                // The same event of the same tree: it takes the share the incoming copy is in.
+                const same = existing.events.find(e => e.id === event.id);
+                if (same) adoptShare(same, event);
+                continue;
+            }
+            // A tree loaded before the value on the event's line was kept (`1 EDUC Gymnázium`): its
+            // event without it is this one, and takes it.
+            const valued = !byContent.has(eventKey(event)) ? lineValueTwin(byContent, event) : undefined;
+            if (valued) {
+                valued.note = event.note;
+                valued.gedcomValue = event.gedcomValue;
+                byContent.set(eventKey(valued), valued);
+            }
+            // A tree loaded before the file's e-mails were the person's contact: its event with
+            // the e-mails as lines of the note is this one, and its lines go (the contact has them).
+            const mailed = !byContent.has(eventKey(event)) ? emailTwin(existing.events, event) : undefined;
+            if (mailed) {
+                byContent.delete(eventKey(mailed));
+                if (event.note) mailed.note = event.note; else delete mailed.note;
+                mailed.gedcomEmails = [...event.gedcomEmails!];
+                byContent.set(eventKey(mailed), mailed);
+            }
             const twin = byContent.get(eventKey(event));
             if (twin) {
-                if (event.sourceIds?.length) {
-                    twin.sourceIds = [...new Set([...(twin.sourceIds ?? []), ...event.sourceIds])];
+                // …and so does one without the address it wrote in parts (`2 ADDR` / `3 ADR1 …`).
+                if (!twin.address && event.address && event.gedcomAddress) {
+                    twin.address = event.address;
+                    twin.gedcomAddress = structuredClone(event.gedcomAddress);
                 }
+                if (!twin.gedcomValue && event.gedcomValue && twin.note === event.note) twin.gedcomValue = event.gedcomValue;
+                if (!twin.gedcomAddress && event.gedcomAddress && twin.address === event.address) twin.gedcomAddress = structuredClone(event.gedcomAddress);
+                unionCitations(twin, event, 'sourceIds');
+                // The same record of a shared event: the kept copy is in it.
+                adoptShare(twin, event);
+                // The e-mail the file wrote (its note line is the same): a tree loaded before it was kept takes it.
+                if (!twin.gedcomEmails?.length && event.gedcomEmails?.length) twin.gedcomEmails = [...event.gedcomEmails];
                 continue;
             }
             // Wholesale clone: participants and sourceIds must not stay
@@ -936,11 +1903,9 @@ export function mergePersonData(
         }
     }
 
-    // Merge source citations: union of source ids (the person, the birth, the death).
-    for (const field of PERSON_CITATION_FIELDS) {
-        const ids = incoming[field];
-        if (ids && ids.length > 0) existing[field] = [...new Set([...(existing[field] ?? []), ...ids])];
-    }
+    // Merge source citations: union of source ids (the person, the birth, the death),
+    // a citation only the incoming person has with its own QUAY.
+    for (const field of PERSON_CITATION_FIELDS) unionCitations(existing, incoming, field);
 
     // Merge written name variants: the spelling that made the match possible
     // ("Fischek") must survive the merge, or the next import of the same
@@ -968,16 +1933,6 @@ export function mergePersonData(
                     existing.parentRelTypes[pid as PersonId] = type;
                 }
             }
-        }
-    }
-
-    // Merge attachments: union by id, keeping the existing one on id clash.
-    // The same document under a fresh id (identical data URL) is not added twice.
-    if (incoming.attachments && incoming.attachments.length > 0) {
-        if (!existing.attachments) existing.attachments = [];
-        for (const att of incoming.attachments) {
-            if (existing.attachments.some(a => sameAttachment(a, att))) continue;
-            existing.attachments.push({ ...att });
         }
     }
 
@@ -1013,6 +1968,18 @@ function findExistingPartnership(
  * partnership conflict dialog (detectPartnershipConflicts) is applied by
  * executeMerge afterwards.
  */
+/**
+ * A child the incoming tree gives a couple both trees know belongs under it,
+ * whatever the scope: the child is a person of the import, not a detail of the
+ * couple (enforceRelationshipSymmetry later keeps only children that list both).
+ */
+function joinUnionChildren(existing: Partnership, incoming: Partnership, personIdMap?: Map<PersonId, PersonId>): void {
+    for (const cid of incoming.childIds) {
+        const mapped = personIdMap ? personIdMap.get(cid) : cid;
+        if (mapped && !existing.childIds.includes(mapped)) existing.childIds.push(mapped);
+    }
+}
+
 export function mergePartnershipData(
     existing: Partnership,
     incoming: Partnership,
@@ -1031,20 +1998,29 @@ export function mergePartnershipData(
     }
     if (!existing.endPlace && incoming.endPlace) existing.endPlace = incoming.endPlace;
     if (!existing.address && incoming.address) existing.address = incoming.address;
+    // The couple's photo (spec 107): the tree's own stays, the incoming one
+    // fills a gap, its name, date and original riding along.
+    if (!existing.photo && incoming.photo) {
+        existing.photo = incoming.photo;
+        if (incoming.photoOriginalName) existing.photoOriginalName = incoming.photoOriginalName;
+        else delete existing.photoOriginalName;
+        if (incoming.photoDate) existing.photoDate = incoming.photoDate;
+        else delete existing.photoDate;
+        if (incoming.photoOriginal) existing.photoOriginal = incoming.photoOriginal;
+        else delete existing.photoOriginal;
+    }
     // Ages are keyed by person: incoming ids become the merged tree's ids.
     for (const [pid, age] of Object.entries(incoming.ages ?? {})) {
         const key = personIdMap?.get(pid as PersonId) ?? pid;
         if (!existing.ages?.[key]) existing.ages = { ...(existing.ages ?? {}), [key]: age };
     }
-    if (!existing.note && incoming.note) {
-        existing.note = incoming.note;
-    }
+    // The couple's note: both sides' text, each part once (mergeNoteText).
+    const note = mergeNoteText(existing.note, incoming.note);
+    if (note !== existing.note) existing.note = note;
     // Source citations: union like persons' sourceIds — a marriage record cited
     // on either side is evidence for the union and must survive the merge.
-    if (incoming.sourceIds && incoming.sourceIds.length > 0) {
-        const merged = new Set([...(existing.sourceIds ?? []), ...incoming.sourceIds]);
-        existing.sourceIds = [...merged];
-    }
+    // The divorce's own the same way (a tree loaded before they were read takes them).
+    for (const field of PARTNERSHIP_CITATION_FIELDS) unionCitations(existing, incoming, field);
     // status is required, so a well-formed partnership always has one; fill only
     // if the existing side somehow lacks it. isPrimary is deliberately left
     // alone — which union shows first is the existing tree's own arrangement.
@@ -1052,13 +2028,7 @@ export function mergePartnershipData(
         existing.status = incoming.status;
     }
 
-    // Children: a child the incoming tree gives this couple belongs under it
-    // (enforceRelationshipSymmetry later keeps only children that list both).
-    const remapId = (id: PersonId): PersonId | undefined => personIdMap ? personIdMap.get(id) : id;
-    for (const cid of incoming.childIds) {
-        const mapped = remapId(cid);
-        if (mapped && !existing.childIds.includes(mapped)) existing.childIds.push(mapped);
-    }
+    joinUnionChildren(existing, incoming, personIdMap);
 
     // Wedding witnesses: union, one entry per person (or written name) and role.
     if (incoming.participants && incoming.participants.length > 0) {
@@ -1083,7 +2053,7 @@ export function mergePartnershipData(
         for (const event of incoming.events) {
             const twin = byContent.get(coupleEventKey(event));
             if (twin) {
-                if (event.sourceIds?.length) twin.sourceIds = [...new Set([...(twin.sourceIds ?? []), ...event.sourceIds])];
+                unionCitations(twin, event, 'sourceIds');
                 continue;
             }
             const cloned = structuredClone(event);
@@ -1140,8 +2110,16 @@ function enforceRelationshipSymmetry(data: StromData): void {
             list.push(person.id);
         }
     }
+    // The order a person's children already had stays (a hand reorder, a
+    // file's CHIL order); a child new to the person comes after them. Taking
+    // the derived list as it is would reorder every parent's children by the
+    // order the persons are stored in (spec 134 K0.8).
     for (const person of Object.values(persons)) {
-        person.childIds = childrenOf.get(person.id) ?? [];
+        const derived = childrenOf.get(person.id) ?? [];
+        const valid = new Set(derived);
+        const kept = [...new Set(person.childIds.filter(cid => valid.has(cid)))];
+        const keptSet = new Set(kept);
+        person.childIds = [...kept, ...derived.filter(cid => !keptSet.has(cid))];
     }
 
     // A partnership may only list children that acknowledge BOTH partners as
@@ -1154,6 +2132,78 @@ function enforceRelationshipSymmetry(data: StromData): void {
                 && child.parentIds.includes(partnership.person2Id);
         });
         partnership.childIds = [...new Set(kept)];
+    }
+}
+
+/**
+ * Remove what of the tree a conflict of relations replaces with the
+ * import's (spec 134 K5.5 "From the import"): parent links (the child's
+ * couples with that parent no longer list it) and couples (their persons,
+ * children and links stay; the couple's files stay with its two persons,
+ * portraits cut from its photo lose the link).
+ */
+function dropTreeRelations(data: StromData, relations: NonNullable<MergeState['relations']>): void {
+    for (const key of relations.dropLinks ?? []) {
+        const [childId, parentId] = key.split('<') as [PersonId, PersonId];
+        const child = data.persons[childId];
+        const parent = data.persons[parentId];
+        if (!child) continue;
+        child.parentIds = child.parentIds.filter(id => id !== parentId);
+        if (child.parentRelTypes?.[parentId]) {
+            delete child.parentRelTypes[parentId];
+            if (!Object.keys(child.parentRelTypes).length) delete child.parentRelTypes;
+        }
+        if (parent) parent.childIds = parent.childIds.filter(id => id !== childId);
+        for (const u of Object.values(data.partnerships)) {
+            if ((u.person1Id === parentId || u.person2Id === parentId) && u.childIds.includes(childId)) u.childIds = u.childIds.filter(id => id !== childId);
+        }
+    }
+    for (const id of relations.dropUnions ?? []) {
+        const u = data.partnerships[id];
+        if (!u) continue;
+        for (const pid of [u.person1Id, u.person2Id]) {
+            const p = data.persons[pid];
+            if (p) p.partnerships = p.partnerships.filter(x => x !== id);
+            if (p?.photoSource?.partnershipId === id) delete p.photoSource;
+        }
+        for (const att of Object.values(data.media ?? {})) {
+            if (!att.places?.some(pl => 'partnershipId' in pl && pl.partnershipId === id)) continue;
+            const kept = att.places.filter(pl => !('partnershipId' in pl && pl.partnershipId === id));
+            for (const pid of [u.person1Id, u.person2Id]) {
+                if (data.persons[pid] && !kept.some(pl => 'personId' in pl && pl.personId === pid && !('fact' in pl && pl.fact) && !('eventId' in pl && pl.eventId))) kept.push({ personId: pid });
+            }
+            att.places = kept;
+        }
+        delete data.partnerships[id];
+    }
+}
+
+/**
+ * Parent links of the incoming tree between two persons that both came into
+ * the merged tree, which no union brought (its other partner was skipped or
+ * left out): the link comes alone, as it does for an added child. A child
+ * with two parents takes no third, and a link that would make a person its
+ * own ancestor (a hand-picked match into the wrong generation) stays out.
+ */
+function carryLoneParentLinks(
+    mergedData: StromData,
+    state: MergeState,
+    personMap: ReadonlyMap<PersonId, PersonId>,
+): void {
+    for (const [incomingId, incoming] of Object.entries(state.incomingData.persons) as [PersonId, Person][]) {
+        const childId = personMap.get(incomingId);
+        const child = childId ? mergedData.persons[childId] : undefined;
+        if (!child) continue;
+        for (const incomingParent of incoming.parentIds ?? []) {
+            const parentId = personMap.get(incomingParent);
+            const parent = parentId ? mergedData.persons[parentId] : undefined;
+            if (!parent || parent.id === child.id || child.parentIds.includes(parent.id)) continue;
+            // Counted as the tree will hold them: a link to oneself does not stay.
+            if (child.parentIds.filter(id => id !== child.id && mergedData.persons[id]).length >= 2) continue;
+            if (isAncestorOrSelf(mergedData, child.id, parent.id)) continue;
+            child.parentIds.push(parent.id);
+            if (!parent.childIds.includes(child.id)) parent.childIds.push(child.id);
+        }
     }
 }
 
@@ -1267,4 +2317,12 @@ function validateMergedData(data: StromData): string[] {
     }
 
     return errors;
+}
+
+/**
+ * The same person in both trees keeps the earlier date of coming into a tree;
+ * without one here the person is older than the date (it stays without).
+ */
+function keepEarlierAddedAt(kept: Person, incoming: Person): void {
+    if (kept.addedAt && incoming.addedAt) kept.addedAt = earlierAddedAt(kept.addedAt, incoming.addedAt);
 }

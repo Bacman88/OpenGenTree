@@ -126,8 +126,9 @@ test.describe('linked in the view only: the card’s menu (desktop)', () => {
         await expect(caption).toHaveAttribute('aria-disabled', 'true');
         await expect(caption.locator('.view-link-icon')).toHaveCount(1);
         await expect(caption).not.toHaveAttribute('data-action', /./);
-        await expect(m.locator('.context-menu-item').first()).toHaveClass(/is-strong/);
-        await expect(m.locator('.context-menu-item').first()).toHaveCSS('font-weight', '500');
+        // The first row of the menu (the marks' block above it is no row of actions).
+        await expect(m.locator(':scope > .context-menu-item').first()).toHaveClass(/is-strong/);
+        await expect(m.locator(':scope > .context-menu-item').first()).toHaveCSS('font-weight', '500');
         // A divider between the ghost's block and the usual rows.
         const dividerAfter = await m.locator('[data-action="view-link-about:H0022"] + .context-menu-divider').count();
         expect(dividerAfter).toBe(1);
@@ -487,6 +488,32 @@ test.describe('linked in the view only: What research knows → Hypotheses', () 
         });
     }
 
+    test('6.1 (A122): "Show" is on at once, dashed with "Calculating the layout…" while the tree is laid out anew, then at rest', async ({ page }) => {
+        await setup(page);
+        const dialog = await openResearchDialog(page, 'P0010');
+        const b = variant(dialog, 'H0022', 'B');
+        // Every state the switch passes through (the layout is quicker than a poll could see).
+        await page.evaluate(() => {
+            const seen: string[] = [];
+            (window as unknown as { __pendSeen: string[] }).__pendSeen = seen;
+            const row = '[data-hypo="H0022"] .person-research-variant[data-variant="B"]';
+            new MutationObserver(() => {
+                const sw = document.querySelector(`${row} .view-link-switch[data-pend]`);
+                if (!sw) return;
+                const said = `${sw.getAttribute('aria-checked')}|${sw.getAttribute('aria-disabled')}|${document.querySelector(`${row} .pend-st`)?.textContent ?? ''}`;
+                if (seen.at(-1) !== said) seen.push(said);
+            }).observe(document.body, { subtree: true, childList: true, attributes: true });
+        });
+        await b.locator('.view-link-switch').click();
+        await expect(ghosts(page)).toHaveCount(5);
+        await expect(b.locator('.view-link-switch')).not.toHaveAttribute('data-pend', '1');
+        await expect(b.locator('.pend-st')).toHaveCount(0);
+        await expect(b.locator('.view-link-switch')).toHaveAttribute('aria-checked', 'true');
+        await expect(b.locator('.view-link-switch')).toBeFocused();
+        const seen = await page.evaluate(() => (window as unknown as { __pendSeen: string[] }).__pendSeen);
+        expect(seen[0]).toBe('true|true|Calculating the layout…');
+    });
+
     test('"Find" closes the dialog and brings the person and the family into view', async ({ page }) => {
         await setup(page);
         await store(page, [B]);
@@ -557,7 +584,7 @@ test.describe('linked in the view only: a phone (touch)', () => {
     test('a ghost’s sheet: its state, Unlink and what research knows above the tiles, 44px rows', async ({ page }) => {
         await setup(page);
         await store(page, [B]);
-        await card(page, 'Jakub').tap();
+        await card(page, 'Jakub').locator('.name').tap();
         const sheet = await settledSheet(page);
         const head = sheet.locator('.sheet-view-link-head');
         await expect(head.locator('.bottom-sheet-caption')).toHaveText('Linked in the view only · H0022 B');

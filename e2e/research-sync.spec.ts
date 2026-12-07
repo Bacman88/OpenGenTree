@@ -1,9 +1,31 @@
 import { test, expect, Page } from '@playwright/test';
 import { openApp, card } from './helpers.js';
 import {
-    BRIDGE, FakeBridge, HEAD, NEW_HEAD, UUID, block, dot, dropFile, editJan, fakeBridge, links, openResearch, openResearchMenu, poll, researchGed,
+    BRIDGE, FakeBridge, HEAD, NEW_HEAD, UUID, block, dot, dropFile, editJan, fakeBridge, links, openResearch, openResearchMenu, poll, pollUntilStuck, researchGed,
     acceptLoad, moveHead,
 } from './research-bridge.js';
+
+/**
+ * A result of a send that follows an edit is said once the edit's undo pill has stood its 3 s to be
+ * read (it carries the pill's Undo): run on Playwright's clock (installed by the test), a quarter of
+ * a second at a time, until a toast of `selector` says `text`. The installed clock also runs in real
+ * time, so on a loaded machine the pill may have stood its 3 s before the send's answer came: the
+ * result then shows at once, and 3 s run in one go would take half of its 6 s to be read (the toast
+ * gone before the check). Stopped where it shows, the toast keeps its own time.
+ */
+const pillRead = async (page: Page, text: string, selector = '.toast:not(.toast-held)') => {
+    for (let ran = 0; ran < 3000; ran += 250) {
+        const said = await page.evaluate(([sel, t]) =>
+            [...document.querySelectorAll(sel)].some(e => e.classList.contains('show') && (e.textContent ?? '').includes(t)), [selector, text]);
+        if (said) return;
+        await page.clock.runFor(250);
+    }
+};
+/**
+ * The toast said now: one waiting hidden under it (`.toast-held`, toast-slot.ts — the send's
+ * "Sending to the research…" under its result, when the send took a moment) is not the one read.
+ */
+const shownToast = (page: Page) => page.locator('.toast:not(.toast-held)');
 
 /**
  * A research that tells what it has (Strom Research 1.12+: `accepts` and
@@ -18,6 +40,7 @@ import {
 
 test.describe('the state of the tree and sending straight', () => {
     test('changes the research lacks: the block and the dot; Send posts without a dialog; then sent and waiting, no dot', { tag: '@smoke' }, async ({ page }) => {
+        await page.clock.install();
         await openResearch(page, { edit: true });
         const bridge = await fakeBridge(page);
         await poll(page);
@@ -28,7 +51,8 @@ test.describe('the state of the tree and sending straight', () => {
         await expect(block(page)).toHaveAttribute('data-state', 'unsent');
         await expect(block(page)).toContainText('Not in the research yet');
         await block(page).getByRole('menuitem', { name: 'Send changes' }).click();
-        await expect(page.locator('.toast')).toContainText('Sent to the research, 6 changes. Confirm them in the research.');
+        await pillRead(page, 'Sent to the research, 6 changes. Confirm them in the research.');
+        await expect(shownToast(page)).toContainText('Sent to the research, 6 changes. Confirm them in the research.');
         await expect(page.locator('#confirmation-modal')).not.toHaveClass(/active/);
         expect(bridge.posts).toHaveLength(1);
         const ged = bridge.posts[0];
@@ -55,22 +79,25 @@ test.describe('the state of the tree and sending straight', () => {
         await openResearchMenu(page);
         await expect(block(page)).toHaveAttribute('data-state', 'inSync');
         await page.evaluate(() => window.Strom.UI.researchSendNow());
-        await expect(page.locator('.toast')).toContainText('Nothing to send. The research has the same tree.');
+        await expect(shownToast(page)).toContainText('Nothing to send. The research has the same tree.');
         expect(bridge.posts).toHaveLength(0);
     });
 
     test('refused: a dialog in the app\'s words, the technical reason as details; Try again sends again', async ({ page }) => {
+        await page.clock.install();
         await openResearch(page, { edit: true });
         const bridge = await fakeBridge(page, { syncReply: { status: 500, body: { error: 'výzkum úpravy nezapsal', reason: 'P0002 already has birth parents in F0001' } } });
         await poll(page);
-        void page.evaluate(() => window.Strom.UI.researchSendNow());
+        // Started, not awaited in the page: the send waits for the dialog's answer, which may come after the test's end.
+        await page.evaluate(() => { void window.Strom.UI.researchSendNow(); });
         const dialog = page.locator('#confirmation-modal');
         await expect(dialog).toContainText("The research didn't accept the changes");
         await expect(dialog).toContainText('Details (to pass on): P0002 already has birth parents in F0001');
         await expect(dialog).not.toContainText('nezapsal');
         bridge.syncReply = { status: 200, body: { ok: true, changes: 6, inbox: true } };
         await dialog.getByRole('button', { name: 'Try again' }).click();
-        await expect(page.locator('.toast')).toContainText('Sent to the research, 6 changes');
+        await pillRead(page, 'Sent to the research, 6 changes');
+        await expect(shownToast(page)).toContainText('Sent to the research, 6 changes');
         expect(bridge.posts).toHaveLength(2);
     });
 
@@ -79,7 +106,8 @@ test.describe('the state of the tree and sending straight', () => {
         await fakeBridge(page, { syncReply: { status: 400, body: { error: 'tohle nevypadá jako rodokmen tohoto výzkumu', code: 'tree.foreign',
             text: "this does not look like the research's family tree" } } });
         await poll(page);
-        void page.evaluate(() => window.Strom.UI.researchSendNow());
+        // Started, not awaited in the page: the send waits for the dialog's answer, which may come after the test's end.
+        await page.evaluate(() => { void window.Strom.UI.researchSendNow(); });
         const dialog = page.locator('#confirmation-modal');
         await expect(dialog).toContainText("The research didn't accept the changes");
         await expect(dialog).toContainText("Reason from the research: this doesn't look like the research's family tree; it can be exported and loaded in the research as another family tree.");
@@ -90,12 +118,14 @@ test.describe('the state of the tree and sending straight', () => {
     });
 
     test('written with a change skipped (1.12): said so in the app\'s words', async ({ page }) => {
+        await page.clock.install();
         await openResearch(page, { edit: true });
         await fakeBridge(page, { syncReply: { status: 200, body: { ok: true, inbox: false, changes: 3, applied: 2,
             skipped: [{ n: 3, kind: 'family', why: 'P0002 already has birth parents in F0001' }] } } });
         await poll(page);
         await page.evaluate(() => window.Strom.UI.researchSendNow());
-        await expect(page.locator('.toast')).toContainText('The research wrote the rest but skipped 1 change. Those changes stay only in the app.');
+        await pillRead(page, 'The research wrote the rest but skipped 1 change. Those changes stay only in the app.');
+        await expect(shownToast(page)).toContainText('The research wrote the rest but skipped 1 change. Those changes stay only in the app.');
     });
 
     test('the bridge not running: the changes wait; Send takes the old way (the research starts it)', async ({ page }) => {
@@ -109,7 +139,7 @@ test.describe('the state of the tree and sending straight', () => {
         // Title and facts on the block's two lines; the sentence is its hint (menu 1020 §2.2).
         await expect(block(page).locator('.research-sync-title')).toHaveText("The research isn't running");
         await expect(block(page).locator('.research-sync-sub')).toHaveText(/^1 person changed\s·\s/);
-        await expect(block(page).locator('.research-sync-status')).toHaveAttribute('title', /The changes will wait, nothing is lost\./);
+        await expect(block(page).locator('.research-sync-status')).toHaveAttribute('title', /The changes wait in this browser for now\./);
         await page.evaluate(() => window.Strom.UI.researchSendNow());
         expect(bridge.posts).toHaveLength(0);
         expect(await links(page)).toContain(`strom-research://send?tree=${UUID}`);
@@ -117,6 +147,8 @@ test.describe('the state of the tree and sending straight', () => {
 
     test('the block\'s facts line: the time stays on the line of the word before it (never alone after a wrap)', async ({ page }) => {
         await page.setViewportSize({ width: 1440, height: 800 });
+        // The widest 12-hour time of the day, "11:13 PM": its "PM" stays on the line too (CI's wider font wrapped it).
+        await page.clock.setFixedTime(new Date(2026, 10, 11, 23, 13));
         await openResearch(page, { edit: true });
         const bridge = await fakeBridge(page);
         await poll(page);
@@ -124,7 +156,9 @@ test.describe('the state of the tree and sending straight', () => {
         await poll(page);
         await openResearchMenu(page);
         const sub = block(page).locator('.research-sync-sub');
-        await expect(sub).toHaveText(/^1 person changed\s·\s\d/);
+        await expect(sub).toHaveText(/^1 person changed\s·\s11:13\sPM$/);
+        // No place to break after "changed" ("11:13 PM" with a plain space wrapped "PM" alone on CI's wider font).
+        expect(await sub.textContent()).toMatch(/changed\u00a0·\u00a011:13\u00a0PM$/);
         // The narrow block wraps the line; "changed", "·" and the time share the last line.
         const tops = await sub.evaluate((el) => {
             const text = el.firstChild as Text;
@@ -183,6 +217,79 @@ test.describe('the state of the tree and sending straight', () => {
         await expect(block(page).locator('[data-action="startResearch"]')).toBeVisible();
     });
 
+    test('a slow bridge (a big research, its status in 5 s): its state as ever, never "not responding", a send goes; one ask at a time (1104)', async ({ page }) => {
+        // The research's 5 s run on the page's clock: the bridge answers when the test lets it, after them.
+        await page.clock.install();
+        await openResearch(page, { edit: true });
+        const bridge = await fakeBridge(page);
+        await poll(page);
+        let answer = () => {};
+        const slow = () => { bridge.statusGate = new Promise<void>(r => { answer = r; }); };
+        const answered = () => { answer(); bridge.statusGate = undefined; };
+        slow();
+        // The ask in the background waits for the answer (the old 3 s limit said "not responding" here).
+        const asked = poll(page);
+        await expect.poll(() => bridge.statusOpen ?? 0).toBe(1);
+        await page.clock.runFor(5000);
+        answered();
+        expect(await asked).toBe(true);
+        // Asks meanwhile from several places: one on its way; a quick one goes on with the last status known.
+        slow();
+        const quickAsked = page.evaluate(async (id) => {
+            const ui = window.Strom.UI as unknown as { askResearchBridge(id: string, ms: number): Promise<{ head?: string } | null>; pollResearchBridge(o?: object): Promise<boolean> };
+            const [polled, asked] = await Promise.all([ui.pollResearchBridge({ timeout: 16_000, reschedule: false }), ui.askResearchBridge(id, 1500)]);
+            return { polled, head: asked?.head ?? null };
+        }, UUID);
+        await expect.poll(() => bridge.statusOpen ?? 0).toBe(1);
+        await page.clock.runFor(5000);
+        answered();
+        const quick = await quickAsked;
+        expect(quick).toEqual({ polled: true, head: HEAD });
+        expect(bridge.statusOpenMax).toBe(1);
+        await expect(page.locator('#research-sync-pill')).not.toContainText("doesn't respond");
+        await openResearchMenu(page);
+        await expect(block(page)).toHaveAttribute('data-state', 'unsent');
+        await expect(block(page)).not.toContainText('strom live stop');
+        // Sent by hand: the ask before the send does not wait for the slow answer.
+        slow();
+        await block(page).getByRole('menuitem', { name: 'Send changes' }).click();
+        await page.clock.runFor(2000);   // past a quick ask's 1.5 s, long before the slow answer
+        await expect(shownToast(page)).toContainText('Sent to the research, 6 changes.');
+        expect(bridge.posts).toHaveLength(1);
+        expect(bridge.statusOpenMax).toBe(1);
+        answered();
+        await expect.poll(() => bridge.statusOpen ?? 0, { timeout: 10_000 }).toBe(0);
+    });
+
+    test('a bridge with status.parts (research 1.26.0): the light status, Awaiting action read apart only when its rev changes; an older one the full status (1104)', async ({ page }) => {
+        await openResearch(page, { edit: true });
+        const task = (id: string, what: string) => ({ id, what, on: 'user', at: new Date().toISOString() });
+        const bridge = await fakeBridge(page, { features: ['status.parts'], waiting: [task('T0001', 'Confirm the father of Jan')] });
+        const items = () => page.evaluate(() => (window.Strom.UI as unknown as { researchWaiting(): { items: { id: string }[] } | null })
+            .researchWaiting()?.items.map(i => i.id) ?? []);
+        await poll(page);
+        await poll(page);
+        await poll(page);
+        // The first answer full (what it can do not known yet), then light; the part read once.
+        expect(bridge.statusAsks).toEqual(['full', 'parts', 'parts']);
+        expect(bridge.partReads).toEqual(['waiting']);
+        expect(await items()).toEqual(['T0001']);
+        // A task more awaits the user: its rev changed, read once, shown.
+        bridge.waiting = [task('T0001', 'Confirm the father of Jan'), task('T0002', 'Pick a register')];
+        await poll(page);
+        await poll(page);
+        expect(bridge.partReads).toEqual(['waiting', 'waiting']);
+        expect(await items()).toEqual(['T0001', 'T0002']);
+        await openResearchMenu(page);
+        await expect(block(page)).toHaveAttribute('data-state', 'unsent');
+        // The bridge no longer says it (another version): the full status again.
+        bridge.features = [];
+        await poll(page);
+        await poll(page);
+        expect(bridge.statusAsks!.slice(-2)).toEqual(['parts', 'full']);
+        expect(await items()).toEqual(['T0001', 'T0002']);
+    });
+
     test('a stuck bridge (no answer in time): the way out, and "Start the research" beside it', async ({ page }) => {
         // The time an ask may take runs on the page clock (research-auto-send.spec.ts does the same).
         await page.clock.install();
@@ -190,9 +297,14 @@ test.describe('the state of the tree and sending straight', () => {
         const bridge = await fakeBridge(page);
         await poll(page);
         bridge.statusHang = true;
-        const asked = poll(page);
-        await page.clock.fastForward(4000);
-        await asked;
+        // Not after one ask without an answer (a big research is slow, 1104): after three in a row.
+        await pollUntilStuck(page, async (i) => {
+            if (i === 3) return;
+            await openResearchMenu(page);
+            await expect(block(page)).not.toHaveAttribute('data-state', 'bridgeDown');
+            await expect(block(page)).not.toContainText('strom live stop');
+            await page.evaluate(() => window.Strom.UI.closeActionsMenu());
+        });
         await openResearchMenu(page);
         await expect(block(page)).toHaveAttribute('data-state', 'bridgeDown');
         await expect(block(page)).toContainText('strom live stop');
@@ -229,16 +341,18 @@ test.describe('the state of the tree and sending straight', () => {
     });
 
     test('discarded in the research: its own state and one notice (not again after a reload); Send again', async ({ page }) => {
+        await page.clock.install();
         await openResearch(page, { edit: true });
         const bridge = await fakeBridge(page, { lastIntake: { id: 'I0041', at: '2026-09-30T09:00:00Z' } });
         await poll(page);
         await page.evaluate(() => window.Strom.UI.researchSendNow());
-        await expect(page.locator('.toast')).toContainText('Sent to the research');
+        await pillRead(page, 'Sent to the research');
+        await expect(shownToast(page)).toContainText('Sent to the research');
         // The user discarded it in the research.
         bridge.inbox = [];
         Object.assign(bridge.sends[0], { state: 'discarded', decidedAt: new Date().toISOString(), reason: 'zkouška' });
         await poll(page);
-        await expect(page.locator('.toast')).toContainText('was discarded in the research (zkouška)');
+        await expect(shownToast(page)).toContainText('was discarded in the research (zkouška)');
         await expect(dot(page)).toBeVisible();
         await openResearchMenu(page);
         await expect(block(page)).toHaveAttribute('data-state', 'rejected');
@@ -247,11 +361,11 @@ test.describe('the state of the tree and sending straight', () => {
         await page.reload();
         await expect(card(page, 'Jan')).toBeVisible();
         await poll(page);
-        await page.waitForTimeout(300);
+        await page.clock.runFor(300);
         await expect(page.locator('.toast', { hasText: 'discarded' })).toHaveCount(0);
         await openResearchMenu(page);
         await block(page).getByRole('menuitem', { name: 'Send again' }).click();
-        await expect(page.locator('.toast')).toContainText('Sent to the research');
+        await expect(shownToast(page)).toContainText('Sent to the research');
         await poll(page);
         await openResearchMenu(page);
         await expect(block(page)).toHaveAttribute('data-state', 'sentPending');
@@ -287,7 +401,8 @@ test.describe('after a send the research wrote', () => {
         const bridge = await fakeBridge(page);
         await poll(page);
         await page.evaluate(() => window.Strom.UI.researchSendNow());
-        await expect(page.locator('.toast')).toContainText('Sent to the research');
+        await pillRead(page, 'Sent to the research');
+        await expect(shownToast(page)).toContainText('Sent to the research');
         // Written in the research; no explicit ask from the test — the window coming back asks.
         bridge.inbox = [];
         Object.assign(bridge.sends[0], { state: 'written', decidedAt: new Date().toISOString() });
@@ -305,6 +420,7 @@ test.describe('after a send the research wrote', () => {
     });
 
     test('the user\'s own images stay with their people and sources when the written version is loaded; images of a person the research dropped are asked about', async ({ page }) => {
+        await page.clock.install();
         await openResearch(page);
         const bridge = await fakeBridge(page);
         await poll(page);
@@ -323,7 +439,8 @@ test.describe('after a send the research wrote', () => {
                 excerpts: (Object.values(d.sources).find((s: any) => s.refn === 'S0001') as any).excerpts?.length ?? 0 };
         });
         await page.evaluate(() => window.Strom.UI.researchSendNow());
-        await expect(page.locator('.toast')).toContainText('Sent to the research');
+        await pillRead(page, 'Sent to the research');
+        await expect(shownToast(page)).toContainText('Sent to the research');
         bridge.inbox = [];
         Object.assign(bridge.sends[0], { state: 'written', decidedAt: new Date().toISOString() });
         bridge.head = 'aa11bb22cc33';
@@ -342,7 +459,7 @@ test.describe('after a send the research wrote', () => {
         bridge.treeGed = researchGed('dd44ee55ff66')
             .replace(/0 @P0003@ INDI[\s\S]*?(?=0 @F0001@)/, '').replace('1 CHIL @P0003@\n', '');
         await poll(page);
-        await page.waitForTimeout(300);
+        await page.clock.runFor(300);
         expect(await page.evaluate(() => window.Strom.TreeManager.getActiveTreeMetadata()?.research?.head)).toBe('aa11bb22cc33');
         await page.evaluate(() => { void window.Strom.UI.researchLoadNewer(); });
         const dialog = page.locator('#confirmation-modal');
@@ -407,7 +524,8 @@ test('a newer version with the very same tree (the research committed only its f
     await openResearchMenu(page);
     await expect(block(page)).toHaveAttribute('data-state', 'newer');
     await page.evaluate(() => { void window.Strom.UI.researchLoadNewer(); });
-    await expect(page.locator('.toast')).toContainText('In sync with the research');
+    // The message (the load's progress toast runs beside it until the version is in).
+    await expect(page.locator('.toast:not(.toast--progress)')).toContainText('In sync with the research');
     await expect(page.locator('#research-load-modal.active')).toHaveCount(0);
     await expect.poll(() => page.evaluate(() => window.Strom.TreeManager.getActiveTreeMetadata()?.research?.head)).toBe(bridge.head);
     await poll(page);
@@ -418,6 +536,7 @@ test('a newer version with the very same tree (the research committed only its f
 
 test.describe('updating over changes the research does not have', () => {
     test('the pill; "Send, then load" waits for the research, then the new version loads by itself', async ({ page }) => {
+        await page.clock.install();
         await openResearch(page, { edit: true });
         const bridge = await fakeBridge(page, { head: NEW_HEAD, treeGed: researchGed(NEW_HEAD) });
         await poll(page);
@@ -431,7 +550,9 @@ test.describe('updating over changes the research does not have', () => {
         await expect(dialog).toContainText('the research has a newer version');
         await expect(dialog.locator('.confirm-aside-btn')).toHaveText('Load without changes');
         await dialog.getByRole('button', { name: 'Send, then load' }).click();
-        await expect(page.locator('.toast')).toContainText('Sent to the research');
+        await pillRead(page, 'Sent to the research', '.toast:not(.toast--progress)');
+        // The message (the load's progress toast, gone for the question, may still fade beside it).
+        await expect(page.locator('.toast:not(.toast--progress)')).toContainText('Sent to the research');
         await expect(pill).toContainText('Confirm the changes in the research, then the new version loads');
 
         // Written in the research: its record says so, the version holds the change.
@@ -441,7 +562,7 @@ test.describe('updating over changes the research does not have', () => {
         bridge.head = 'aa11bb22cc33';
         bridge.treeGed = researchGed('aa11bb22cc33').replace('1 NAME Jan /Fíšek/', '1 NAME Jan /Fíšek/\n1 BIRT\n2 PLAC Praha');
         await poll(page);
-        await expect(page.locator('.toast')).toContainText('Research version loaded.');
+        await expect(page.locator('.toast:not(.toast--progress)')).toContainText('Research version loaded.');
         // Sent by hand, nothing to send: only the Send button's empty place stays.
         await expect(pill).not.toHaveClass(/is-warn|is-wait/);
         await expect(pill.locator('#research-sync-send')).toHaveCount(0);
@@ -488,7 +609,7 @@ test.describe('updating over changes the research does not have', () => {
         await expect(dialog).toContainText("There are changes the research doesn't have");
         expect(await page.evaluate(() => window.Strom.TreeManager.getActiveTreeId())).toBe(researchTreeId);
         await dialog.locator('.confirm-aside-btn').click();
-        await expect(page.locator('.toast')).toContainText('Research version loaded.');
+        await expect(shownToast(page)).toContainText('Research version loaded.');
         const otherAfter = await page.evaluate((id) => window.Strom.TreeManager.getTreeData(id).then(d => JSON.stringify(d)), otherId);
         expect(otherAfter).toBe(otherBefore);
         expect(await page.evaluate(() => window.Strom.TreeManager.getActiveTreeMetadata().research.head)).toBe(NEW_HEAD);
@@ -511,6 +632,7 @@ test.describe('updating over changes the research does not have', () => {
 
 test.describe('Research for this tree and "Transcription verified"', () => {
     test('lead / evidence: saved at once, not retroactive, older sources linked; the send says evidence', async ({ page }) => {
+        await page.clock.install();
         await openResearch(page);
         const bridge = await fakeBridge(page);
         await poll(page);
@@ -522,7 +644,8 @@ test.describe('Research for this tree and "Transcription verified"', () => {
             dm.updatePerson(jan.id, { birthSourceIds: [src.id] });
         });
         await page.evaluate(() => window.Strom.UI.researchSendNow());
-        await expect(page.locator('.toast')).toContainText('Sent to the research');
+        await pillRead(page, 'Sent to the research');
+        await expect(shownToast(page)).toContainText('Sent to the research');
 
         await openResearchMenu(page, { expandMore: true });
         await page.locator('#research-item-tree-settings').click();

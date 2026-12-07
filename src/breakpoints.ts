@@ -50,10 +50,29 @@ export function isDesktop(): boolean {
 
 /** A phone held sideways: the side bar and the one 44px header. */
 export const MQ_PHONE_LANDSCAPE = `(max-width: ${TABLET_MAX}px) and (max-height: 500px) and (orientation: landscape)`;
+/** A phone held sideways and short (568×320): More's Anniversaries · Export… · For the family › as one line of tiles (index.html). */
+export const MQ_SHORT_PHONE_LANDSCAPE = `(max-width: ${TABLET_MAX}px) and (max-height: 359px) and (orientation: landscape)`;
+/** A short phone upright (360×640, 375×667): the More sheet's rows and tiles at 44 px (index.html). */
+export const MQ_SHORT_PHONE_PORTRAIT = `(max-width: ${MOBILE_MAX}px) and (max-height: 700px) and (orientation: portrait)`;
 /** The phone top bar (icon · tree name · magnifier): a phone either way up. */
 export const MQ_PHONE_BAR = `${MQ_MOBILE}, ${MQ_PHONE_LANDSCAPE}`;
 
-/** The phone top bar is in use (≤ 640px, or a phone sideways). */
+/** A pointer that hovers and points finely (a mouse), whatever the width. */
+export const MQ_MOUSE = '(hover: hover) and (pointer: fine)';
+
+/**
+ * The phone top bar is in use (≤ 640px, or a phone sideways). Not in an overview's window narrowed on a computer
+ * (spec 161 §6): with a mouse its menus float as on a computer, the width rules the rest.
+ */
 export function isPhoneBar(): boolean {
+    if (typeof document !== 'undefined' && document.documentElement?.classList?.contains('window-overview') && matches(MQ_MOUSE, () => false)) return false;
     return matches(MQ_PHONE_BAR, (w) => w <= MOBILE_MAX);
+}
+
+/** A mouse wider than a phone (a computer, a tablet with a mouse): where other windows of the app open (spec 097 §8). */
+export const MQ_MOUSE_WIDE = `(hover: hover) and (pointer: fine) and (min-width: ${MOBILE_MAX + 1}px)`;
+
+/** A mouse wider than a phone now (no matchMedia: no). */
+export function isMouseWide(): boolean {
+    return matches(MQ_MOUSE_WIDE, () => false);
 }

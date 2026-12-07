@@ -87,6 +87,8 @@ for (const width of [360, 600]) {
         await page.evaluate(() => window.Strom.UI.setDisplayViewMode('descendants'));
         const badge = page.locator('#descendants-badge');
         await expect(badge).toBeVisible();
+        // The view is laid out under the canvas overlay (§8 C5): the badge is drawn again when it ends.
+        await expect(page.locator('#tree-container > .canvas-busy')).toHaveCount(0);
         await expect(badge.locator('.depth-stepper')).toBeVisible();
         await expect(page.locator('#descendants-depth-down')).toBeHidden();
 
@@ -123,7 +125,7 @@ for (const width of [1280, 1440]) {
     test(`generation labels never overlap the focus chip or toolbar at ${width} px`, async ({ page }) => {
         await page.setViewportSize({ width, height: 860 });
         await openApp(page);
-        await page.getByRole('button', { name: 'Try a sample tree' }).click();
+        await page.getByRole('button', { name: 'Try the small sample' }).click();
         await expect(page.locator('.person-card').first()).toBeVisible();
         await expect(page.locator('#focus-controls')).toBeVisible();
 

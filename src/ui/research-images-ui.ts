@@ -8,22 +8,29 @@
  * never as an edit of the tree. See src/ui/module.ts for the composition pattern.
  */
 
+import { setImageSource } from '../image-src.js';
 import { DataManager } from '../data.js';
 import { TreeManager } from '../tree-manager.js';
 import { Source, SourceExcerpt, StromData, TreeId } from '../types.js';
 import { strings, getCurrentLanguage } from '../strings.js';
 import { uiModule } from './module.js';
-import { onComputer } from './research-ui.js';
+import { runBusy } from './busy.js';
+import { researchReachable } from './research-ui.js';
 import { heldReasonKey } from './sources.js';
+import { setTileState } from './image-slot.js';
+import { imageLoads, IMAGES_ARRIVED_EVENT, IMAGES_STATE_EVENT, type ImagesArrivedDetail } from '../image-loads.js';
 import { storedResearchBridge } from '../research-device.js';
 import { parseLiveBridge } from '../research-link.js';
+import { helpMark } from './help-mark.js';
 import { SourceImagesChoice } from '../privacy.js';
+import { barHtml } from './prog-bar.js';
 import {
     RESEARCH_IMAGE_EVENT, HeldImageMode, LoadError, LoadErrorKind, MissingList, QueueSnapshot, ResearchImageQueue,
     fetchMissingList, formatImageBytes, hasResearchImages, heldImageMode, knownImageError, loadErrorKind,
     loadResearchImage, pendingClips, primeResearchImages, pruneDeliveredImages, removeResearchImages,
     researchImagesPrimed, researchImagesTotal, shownExcerpts, sourceRefOf, storedImagesOf,
 } from '../research-images.js';
+import { bridgeHereOrMain } from '../windows/window-sat-research.js';
 
 function esc(text: string): string {
     return text
@@ -41,6 +48,8 @@ interface ImagesEnv {
     head: string | undefined;
     mode: HeldImageMode;
     auto: boolean;
+    /** A window of its own while the main window holds the running bridge: images load there, nothing loads here. */
+    viaMain: boolean;
 }
 
 /** The source viewer's load (one source, its excerpts one by one). */
@@ -58,6 +67,8 @@ let lastModeKey = '';
 
 /** The bulk load (one per tab). */
 let queue: ResearchImageQueue | null = null;
+/** sourceImagesListen ran. */
+let sourceImagesListening = false;
 let queueTreeId: string | null = null;
 let bulkView: 'line' | 'warn' | 'progress' | 'summary' = 'line';
 let bulkPlan: { list: MissingList | null; free: number | null; images: number; sources: number; bytes: number; ready: number } | null = null;
@@ -74,6 +85,12 @@ function sentenceJoin(parts: string[]): string {
     return parts.filter(Boolean).join(' ');
 }
 
+/** A held row's thumbnail during a bulk load (spec 116 §5): the source downloaded now, one that did not come, else as it is. */
+export function heldRowState(q: Pick<ResearchImageQueue, 'current' | 'hasFailed'>, sourceRef: string): 'loading' | 'failed' | null {
+    if (q.hasFailed(sourceRef)) return 'failed';
+    return q.current === sourceRef ? 'loading' : null;
+}
+
 export const researchImagesMethods = uiModule({
     /** The state of the open tree's research for its held images. */
     researchImagesEnv(): ImagesEnv {
@@ -81,13 +98,14 @@ export const researchImagesMethods = uiModule({
         const ctx = this.researchSyncLink();
         const link = ctx?.link;
         const base = link ? parseLiveBridge(storedResearchBridge(link.id)?.base)?.base ?? '' : '';
+        const where = bridgeHereOrMain(!!link && this.researchBridgeUp(link.id), base);
         const mode = heldImageMode({
-            onComputer: onComputer(),
+            onComputer: researchReachable(),
             linked: !!link,
-            bridgeUp: !!link && !!base && this.researchBridgeUp(link.id),
+            bridgeUp: where === 'here',
             features: link ? this.researchStatusOf(link.id)?.features : null,
         });
-        return { treeId, researchId: link?.id ?? null, base, head: link?.head, mode, auto: link?.autoLoadImages !== false };
+        return { treeId, researchId: link?.id ?? null, base, head: link?.head, mode, auto: link?.autoLoadImages !== false, viaMain: where === 'main' };
     },
 
     /** Listen once for stored images changing (a load, a removal, the first read of a tree). */
@@ -100,6 +118,39 @@ export const researchImagesMethods = uiModule({
         });
         const treeId = DataManager.getCurrentTreeId();
         if (treeId) void primeResearchImages(treeId);
+    },
+
+    /** Listen once for the tree's crops coming after the tree, or not (spec 116 §5): what shows sources follows once a frame. */
+    sourceImagesListen(): void {
+        if (sourceImagesListening || typeof window === 'undefined') return;
+        sourceImagesListening = true;
+        let raf = 0;
+        let failedToken = '';
+        const follow = () => {
+            if (raf) return;
+            raf = requestAnimationFrame(() => {
+                raf = 0;
+                this.onResearchImagesChanged(DataManager.getCurrentTreeId() ?? undefined);
+                this.refreshSourceEditorWaits();
+            });
+        };
+        window.addEventListener(IMAGES_ARRIVED_EVENT, (e) => {
+            if ((e as CustomEvent<ImagesArrivedDetail>).detail?.sourceIds?.length) follow();
+        });
+        window.addEventListener(IMAGES_STATE_EVENT, () => {
+            const token = imageLoads.failedKeys().filter(k => k.startsWith('excerpt:')).join(',');
+            if (token === failedToken) return;
+            failedToken = token;
+            follow();
+        });
+    },
+
+    /** The source editor's crops on their way: drawn again once one came or did not (spec 116 §5). */
+    refreshSourceEditorWaits(): void {
+        if (!document.getElementById('source-editor-modal')?.classList.contains('active') || !this.editingSourceId) return;
+        const box = document.getElementById('source-excerpts');
+        const now = imageLoads.waitingExcerpts(this.editingSourceId).map(w => `${w.key}~${w.state}`).join(',');
+        if (box && (box.dataset.waits ?? '') !== now) this.renderExcerptBlock();
     },
 
     /** Read the open tree's stored images (a no-op once read); views redraw when they come. */
@@ -123,7 +174,11 @@ export const researchImagesMethods = uiModule({
         if (document.getElementById('sources-modal')?.classList.contains('active')) {
             // While the bulk load runs, rows stay where they are: only their thumbnails and the count change.
             if (queue?.active && this.sourcesFilter === 'imageHeld') this.refreshHeldRows();
-            else this.renderSourcesList();
+            else {
+                this.renderSourcesList();
+                // The rows whose images did not come in the last run keep saying so (spec 116 §5).
+                if (queue && this.sourcesFilter === 'imageHeld') this.refreshHeldRows();
+            }
         }
         this.refreshCitationChips();
         // The person's sources panel: its thumbnails too.
@@ -250,7 +305,7 @@ export const researchImagesMethods = uiModule({
             run.clips.forEach((clip, i) => {
                 if (i < run.index || stored.has(clip) || viewerErrors.has(clip)) return;
                 chunks.push(i === run.index
-                    ? `<div class="viewer-excerpt-slot is-active" role="status"><span class="viewer-excerpt-slot-text">${esc(r.loading(i + 1, run.clips.length))}</span><span class="viewer-excerpt-slot-bar" aria-hidden="true"></span></div>`
+                    ? `<div class="viewer-excerpt-slot is-active" role="status"><span class="viewer-excerpt-slot-text">${esc(r.loading(i + 1, run.clips.length))}</span>${barHtml(null)}</div>`
                     : '<div class="viewer-excerpt-slot" aria-hidden="true"></div>');
             });
         } else if (open.length > 0) {
@@ -261,6 +316,9 @@ export const researchImagesMethods = uiModule({
             if (env.mode === 'fetch') {
                 const bytes = this.heldBytesOf(ref);
                 chunks.push(row(esc(text), ` <button type="button" class="secondary viewer-load-images">${esc(n > 1 ? r.loadMany : r.load)}</button>${bytes ? `<span class="muted viewer-load-size"> · ${esc(size(bytes))}</span>` : ''}`));
+            } else if (env.mode === 'bridgeOff' && env.viaMain) {
+                // A window of its own: the research runs (in the main window), so only that the image is in the research.
+                chunks.push(row(esc(text)));
             } else if (env.mode === 'bridgeOff') chunks.push(row(esc(`${shown > 0 ? r.heldMore(n) : r.heldN(n)} ${r.heldBridgeOff(n)}`)));
             else if (env.mode === 'device') chunks.push(row(esc(r.heldDevice)));
             else chunks.push(row(esc(r.held[heldReasonKey(src.imageHeld)])));
@@ -418,7 +476,7 @@ export const researchImagesMethods = uiModule({
         return bytes > 0 ? ` · ${strings.researchImages.sizeFromResearch(size(bytes))}` : '';
     },
 
-    /** Rows of the filtered list: thumbnails filled in place, the filter count updated (no reordering). */
+    /** Rows of the filtered list: thumbnails filled in place (the one downloaded under the veil), the filter count updated (no reordering). */
     refreshHeldRows(): void {
         const container = document.getElementById('sources-list');
         if (!container) return;
@@ -427,14 +485,23 @@ export const researchImagesMethods = uiModule({
             const id = row.querySelector<HTMLElement>('.source-row-open')?.dataset.sourceId;
             const src = id ? DataManager.getData().sources?.[id] : undefined;
             const first = src ? shownExcerpts(treeId, src)[0] : undefined;
-            const icon = row.querySelector('.source-row-icon, .source-row-thumb.is-held');
+            const icon = row.querySelector<HTMLElement>('.source-row-icon, .source-row-thumb.is-held, span.source-row-thumb[data-img-state]');
             if (src && first && icon) {
                 const img = document.createElement('img');
                 img.className = 'source-row-thumb';
                 img.alt = '';
-                img.src = first.dataUrl;
+                setImageSource(img, first.dataUrl);
                 icon.replaceWith(img);
                 row.querySelector('.source-held-tag')?.remove();
+            } else if (src && icon?.classList.contains('source-row-thumb')) {
+                // Spec 116 §5: the one being downloaded under the veil (not the dashed frame too); one that did not come struck through.
+                const ref = sourceRefOf(src);
+                const state = queue && queueTreeId === treeId && ref ? heldRowState(queue, ref) : null;
+                if (state && icon.dataset.imgState !== state) {
+                    icon.classList.remove('is-held');
+                    if (state === 'failed') setTileState(icon, 'failed', 0, null, 12);
+                    else setTileState(icon, 'loading', 0);
+                }
             }
         });
         const chip = document.querySelector<HTMLElement>('#sources-filter [data-filter="imageHeld"]');
@@ -445,6 +512,12 @@ export const researchImagesMethods = uiModule({
     renderResearchImagesBulk(): void {
         const box = document.getElementById('sources-bulk');
         if (!box) return;
+        // A followed tree's Sources window only reads (spec 117 §1).
+        if (this.sourcesReadOnly()) {
+            box.hidden = true;
+            box.innerHTML = '';
+            return;
+        }
         const r = strings.researchImages;
         const env = this.researchImagesEnv();
         const mine = queue && queueTreeId === env.treeId ? queue : null;
@@ -460,16 +533,20 @@ export const researchImagesMethods = uiModule({
         if (bulkView === 'progress' && mine) {
             const s = mine.snapshot;
             const paused = s.phase === 'paused';
-            const pct = s.total ? Math.round((s.done / s.total) * 100) : 0;
             box.hidden = false;
-            box.innerHTML = `<div class="sources-bulk-panel${paused ? ' is-paused' : ''}" role="status">
-                <p class="sources-bulk-progress">${esc(paused ? r.bulkPaused(s.done, s.total, size(s.bytes)) : r.bulkProgress(s.done, s.total, size(s.bytes)))}</p>
-                <div class="sources-bulk-bar" aria-hidden="true"><span style="width:${pct}%"></span></div>
-                <p class="sources-bulk-note">${esc(r.bulkCanClose)}</p>
-                <div class="sources-bulk-buttons">
-                    <button type="button" class="secondary" id="sources-bulk-pause">${esc(paused ? r.resume : r.pause)}</button>
-                    <button type="button" class="secondary" id="sources-bulk-stop">${esc(r.stop)}</button>
-                </div></div>`;
+            // 2h: what runs with "k of n" at the right, the bar, the size so far with Pause / Stop at the right.
+            box.innerHTML = `<div class="sources-bulk-panel${paused ? ' is-paused' : ''}">
+                <div class="prog sources-bulk-prog">
+                    <div class="prog-line" role="status"><span class="prog-t sources-bulk-progress">${esc(paused ? r.bulkHeadPaused : r.bulkHead)}</span>
+                        <span class="prog-k">${esc(strings.busy.kOfN(s.done, s.total))}</span></div>
+                    ${barHtml(s.total ? s.done / s.total : 0, { paused })}
+                    <div class="prog-line"><span>${esc(size(s.bytes))}</span>
+                        <span class="prog-acts sources-bulk-buttons">
+                            <button type="button" class="secondary" id="sources-bulk-pause">${esc(paused ? r.resume : r.pause)}</button>
+                            <button type="button" class="secondary" id="sources-bulk-stop">${esc(r.stop)}</button>
+                        </span></div>
+                </div>
+                <p class="sources-bulk-note">${esc(r.bulkCanClose)}</p></div>`;
             box.querySelector('#sources-bulk-pause')?.addEventListener('click', () => (paused ? mine.resume() : mine.pause()));
             box.querySelector('#sources-bulk-stop')?.addEventListener('click', () => mine.stop());
             return;
@@ -532,17 +609,22 @@ export const researchImagesMethods = uiModule({
         box.hidden = false;
         box.innerHTML = `<div class="sources-bulk-line"><span>${esc(r.bulkLine(images, held.length))}</span>
             <button type="button" class="link-button" id="sources-bulk-open">${esc(r.bulkLoad)}</button></div>`;
-        box.querySelector('#sources-bulk-open')?.addEventListener('click', () => void this.openBulkImageWarning());
+        // A202: the list of what is missing comes from the research (15 s at most): the link waits meanwhile.
+        const open = box.querySelector<HTMLElement>('#sources-bulk-open');
+        open?.addEventListener('click', () => void runBusy(open, ctl => this.openBulkImageWarning(ctl.signal), { kind: 'bridge' }));
+        box.querySelector('.sources-bulk-line')?.append(helpMark('imagesHeld'));
     },
 
     /** "Load all from the research…": the warning with counts, size and free space. */
-    async openBulkImageWarning(): Promise<void> {
+    async openBulkImageWarning(signal?: AbortSignal): Promise<void> {
         const env = this.researchImagesEnv();
         if (env.mode !== 'fetch') return;
         const held = this.heldSources();
         const images = held.reduce((n, h) => n + h.clips.length, 0);
         let list: MissingList | null = null;
-        try { list = await fetchMissingList(env.base); } catch { list = null; }
+        try { list = await fetchMissingList(env.base, signal); } catch { list = null; }
+        // The time ran out: the link says so, no warning comes later.
+        if (signal?.aborted) return;
         const known = new Map((list?.sources ?? []).map(s => [s.source, s]));
         // Sizes the research knows; the rest at their average.
         const withSize = held.filter(h => (known.get(sourceRefOf(h.src) ?? '')?.bytes ?? 0) > 0);
@@ -555,6 +637,7 @@ export const researchImagesMethods = uiModule({
             const est = await navigator.storage?.estimate?.();
             if (est && typeof est.quota === 'number' && typeof est.usage === 'number') free = Math.max(0, est.quota - est.usage);
         } catch { free = null; }
+        if (signal?.aborted) return;
         bulkPlan = { list, free, images, sources: held.length, bytes, ready };
         bulkView = 'warn';
         this.renderResearchImagesBulk();
@@ -588,7 +671,11 @@ export const researchImagesMethods = uiModule({
         bulkView = 'progress';
         q.subscribe(() => {
             this.refreshResearchMenu();
-            if (document.getElementById('sources-modal')?.classList.contains('active')) this.renderResearchImagesBulk();
+            if (document.getElementById('sources-modal')?.classList.contains('active')) {
+                this.renderResearchImagesBulk();
+                // The row being downloaded under the veil, one that did not come struck through (spec 116 §5).
+                if (this.sourcesFilter === 'imageHeld') this.refreshHeldRows();
+            }
         });
         void q.start().then(end => {
             lastSummary = end;
@@ -642,7 +729,10 @@ export const researchImagesMethods = uiModule({
         this.closeTreeManagerDialog();
         this.sourcesFilter = 'imageHeld';
         this.showSourcesDialog();
-        await this.openBulkImageWarning();
+        // A153: the list of what is missing comes from the research (15 s at most): the window's own link waits
+        // meanwhile, as when clicked there (A202); a progress toast without it.
+        const open = document.querySelector<HTMLElement>('#sources-bulk-open') ?? document.createElement('button');
+        await runBusy(open, ctl => this.openBulkImageWarning(ctl.signal), { kind: 'bridge', toastWhenGone: true });
     },
 
     // ==================== RESEARCH TREE SETTINGS ====================
@@ -750,7 +840,7 @@ export const researchImagesMethods = uiModule({
         if (choice === 'all' && allOff) choice = 'app';
         fieldset.dataset.choice = choice;
         const radio = (value: SourceImagesChoice, title: string, sub: string, disabled = false): string => `
-            <label class="content-radio${choice === value ? ' is-selected' : ''}${disabled ? ' is-disabled' : ''}">
+            <label class="content-radio sel-opt${choice === value ? ' is-selected' : ''}${disabled ? ' is-disabled' : ''}" data-sel-form="row">
                 <input type="radio" name="export-source-images" value="${value}"${choice === value ? ' checked' : ''}${disabled ? ' disabled' : ''}>
                 <span class="content-radio-text"><span class="content-radio-title">${esc(title)}</span>${sub ? `<span class="content-radio-sub">${esc(sub)}</span>` : ''}</span>
             </label>`;
@@ -829,10 +919,9 @@ export const researchImagesMethods = uiModule({
         if (!q) return true;
         const draw = (s: QueueSnapshot): void => {
             if (!progress) return;
-            const pct = s.total ? Math.round((s.done / s.total) * 100) : 0;
             progress.hidden = false;
             progress.innerHTML = `<p class="export-images-progress-text">${esc(x.loadingBefore(s.done, s.total))}</p>
-                <div class="sources-bulk-bar" aria-hidden="true"><span style="width:${pct}%"></span></div>
+                ${barHtml(s.total ? s.done / s.total : 0)}
                 <button type="button" class="secondary" id="export-images-stop">${esc(strings.researchImages.stop)}</button>`;
             progress.querySelector('#export-images-stop')?.addEventListener('click', () => q.stop());
         };

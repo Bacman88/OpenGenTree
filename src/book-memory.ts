@@ -17,14 +17,14 @@
  */
 
 import { PersonId } from './types.js';
-import { PrivacyMode } from './privacy.js';
+import { PRIVACY_ORDER, PrivacyMode } from './privacy.js';
 import { LineageIndex, RodId } from './lineage.js';
 import { chapterRods } from './book-model.js';
 import { ImageChoice } from './image-registry.js';
 import type { BookPresetValues } from './book-preset.js';
 import {
-    BOOK_PART_KEYS, BookDetail, BookLang, BookOptions, BookParts, BookPreset, BookSelectionSpec,
-    applyBookPreset, bookPresetOf, defaultBookOptions,
+    BOOK_PART_KEYS, BookDetail, BookLang, BookOptions, BookPartKey, BookParts, BookPreset, BookSelectionSpec,
+    applyBookPreset, bookPresetOf, defaultBookOptions, defaultBookParts,
 } from './book-options.js';
 
 /** The generations of a book of ancestors or descendants (§4.2): 1–12, 4 by default. */
@@ -41,6 +41,12 @@ export interface BookMemory {
     research: boolean;
     privacy: PrivacyMode;
     lang: BookLang;
+    /** A book of a house: people of the last ~100 years by name only (spec 030 K1.4a); absent = on. */
+    houseRecent?: boolean;
+    /** The Houses chapter's locations (spec 145 T3); absent = on. */
+    houseMaps?: boolean;
+    /** The stories of houses with a living person in them (spec 145 T8); absent = on. */
+    houseStoriesLiving?: boolean;
     /** The Custom preset's own values (§4.9), null before Custom is first chosen. */
     custom?: BookPresetValues | null;
     /** The last lineages chosen (kind 'rods'), offered again from the menu. */
@@ -68,7 +74,14 @@ export interface PagesChoices {
     photos: ImageChoice;
     groups: PagesGroups;
     include: PagesInclude;
+    /** The houses (spec 145 T6): pages linked with the people, only a mention, none. */
+    houses: PagesHouses;
+    /** The house pages' stories with a living person in them (spec 145 T8); absent = on. */
+    houseStoriesLiving?: boolean;
 }
+
+/** The option Houses of the family pages (spec 145 T6), as PageSetOptions.houses. */
+export type PagesHouses = 'pages' | 'mention' | 'none';
 
 /** The pages' rows when nothing is remembered: families as pages where it makes sense, images as they are, everything in. */
 export function defaultPagesChoices(): PagesChoices {
@@ -76,6 +89,7 @@ export function defaultPagesChoices(): PagesChoices {
         families: 'pages', clips: 'full', photos: 'full',
         groups: { history: true, childEvents: true, stories: true, sources: true, materials: true, pdf: true },
         include: { map: true, timelines: true },
+        houses: 'pages',
     };
 }
 
@@ -85,7 +99,7 @@ export type BookEntry =
     | { kind: 'rods'; rods: readonly RodId[] }
     | { kind: 'person'; person: PersonId };
 
-type StorageLike = Pick<Storage, 'getItem' | 'setItem'>;
+export type StorageLike = Pick<Storage, 'getItem' | 'setItem'>;
 
 export function bookMemoryKey(treeId: string): string {
     return `strom.book.${treeId}`;
@@ -94,11 +108,11 @@ export function bookMemoryKey(treeId: string): string {
 const LANGS: readonly BookLang[] = ['cs', 'en', 'de', 'pl'];
 const DETAILS: readonly BookDetail[] = ['brief', 'normal', 'all'];
 const PRESETS: readonly BookPreset[] = ['family', 'research', 'custom'];
-const PRIVACY: readonly PrivacyMode[] = ['full', 'initials', 'minimal', 'anonymous'];
 const OUTPUTS: readonly BookOutput[] = ['book', 'pages'];
 const FAMILIES: readonly PagesChoices['families'][] = ['pages', 'section'];
 const IMAGES: readonly ImageChoice[] = ['full', 'small', 'none'];
 const INCLUDE_KEYS: readonly (keyof PagesInclude)[] = ['map', 'timelines'];
+const HOUSES: readonly PagesHouses[] = ['pages', 'mention', 'none'];
 
 function oneOf<T extends string>(list: readonly T[], x: unknown): T | undefined {
     return typeof x === 'string' && (list as readonly string[]).includes(x) ? x as T : undefined;
@@ -120,12 +134,15 @@ export function parseBookMemory(raw: string | null | undefined): Partial<BookMem
     if (preset) out.preset = preset;
     const detail = oneOf(DETAILS, o.detail);
     if (detail) out.detail = detail;
-    const privacy = oneOf(PRIVACY, o.privacy);
+    const privacy = oneOf(PRIVACY_ORDER, o.privacy);
     if (privacy) out.privacy = privacy;
     const lang = oneOf(LANGS, o.lang);
     if (lang) out.lang = lang;
     if (typeof o.notes === 'boolean') out.notes = o.notes;
     if (typeof o.research === 'boolean') out.research = o.research;
+    if (typeof o.houseRecent === 'boolean') out.houseRecent = o.houseRecent;
+    if (typeof o.houseMaps === 'boolean') out.houseMaps = o.houseMaps;
+    if (typeof o.houseStoriesLiving === 'boolean') out.houseStoriesLiving = o.houseStoriesLiving;
     const parts = parseParts(o.parts);
     if (parts) out.parts = parts as BookParts;
     if (o.custom === null) out.custom = null;
@@ -163,11 +180,12 @@ function parseParts(v: unknown): Partial<BookParts> | null {
     return any ? parts : null;
 }
 
+/** A part missing from a stored entry takes its default (the index of houses, newer than most entries, off). */
 function allParts(): BookParts {
-    return Object.fromEntries(BOOK_PART_KEYS.map(k => [k, true])) as BookParts;
+    return defaultBookParts();
 }
 
-/** Custom's stored values: the detail and both switches must be there; a missing part counts as ticked. */
+/** Custom's stored values: the detail and both switches must be there; a missing part takes its default. */
 function parseCustom(v: unknown): BookPresetValues | null {
     if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
     const o = v as Record<string, unknown>;
@@ -188,6 +206,9 @@ function parsePagesChoices(v: unknown): PagesChoices | null {
     if (clips) { out.clips = clips; any = true; }
     const photos = oneOf(IMAGES, o.photos);
     if (photos) { out.photos = photos; any = true; }
+    const houses = oneOf(HOUSES, o.houses);
+    if (houses) { out.houses = houses; any = true; }
+    if (typeof o.houseStoriesLiving === 'boolean') { out.houseStoriesLiving = o.houseStoriesLiving; any = true; }
     if (o.include && typeof o.include === 'object' && !Array.isArray(o.include)) {
         const src = o.include as Record<string, unknown>;
         for (const k of INCLUDE_KEYS) if (typeof src[k] === 'boolean') { out.include[k] = src[k] as boolean; any = true; }
@@ -215,7 +236,7 @@ export function loadBookMemory(storage: StorageLike | null | undefined, treeId: 
  */
 export function saveBookMemory(
     storage: StorageLike | null | undefined, treeId: string | null | undefined, options: BookOptions,
-    extra: { output?: BookOutput; pages?: PagesChoices; preset?: BookPreset; custom?: BookPresetValues | null } = {},
+    extra: { output?: BookOutput; pages?: PagesChoices; preset?: BookPreset; custom?: BookPresetValues | null; omitParts?: readonly BookPartKey[] } = {},
 ): void {
     if (!storage || !treeId) return;
     try {
@@ -225,12 +246,15 @@ export function saveBookMemory(
         const custom = extra.custom !== undefined ? extra.custom : prev?.custom;
         const memory: BookMemory = {
             preset: extra.preset ?? bookPresetOf(options),
-            parts: { ...options.parts },
+            parts: withoutParts(options.parts, extra.omitParts),
             detail: options.detail,
             notes: options.notes,
             research: options.research,
             privacy: options.privacy,
             lang: options.lang,
+            ...(options.houseRecent !== undefined ? { houseRecent: options.houseRecent } : {}),
+            ...(options.houseMaps !== undefined ? { houseMaps: options.houseMaps } : {}),
+            ...(options.houseStoriesLiving !== undefined ? { houseStoriesLiving: options.houseStoriesLiving } : {}),
             ...(custom !== undefined ? { custom: custom ? { ...custom, parts: { ...custom.parts } } : null } : {}),
             ...(lastRods?.length ? { lastRods } : {}),
             ...((extra.output ?? prev?.output) ? { output: extra.output ?? prev?.output } : {}),
@@ -238,6 +262,16 @@ export function saveBookMemory(
         };
         storage.setItem(bookMemoryKey(treeId), JSON.stringify(memory));
     } catch { /* not kept */ }
+}
+
+/**
+ * The parts to keep: a part the tree could not have when it was saved (the Houses chapter, the index of houses) is
+ * not kept, so its default, which follows the tree's houses, still applies later (spec 030 §8).
+ */
+function withoutParts(parts: BookParts, omit: readonly BookPartKey[] | undefined): BookParts {
+    const out = { ...parts };
+    for (const k of omit ?? []) delete (out as Partial<BookParts>)[k];
+    return out;
 }
 
 function clonePages(p: PagesChoices): PagesChoices {
@@ -254,8 +288,11 @@ export function pagesChoicesFromMemory(memory: Partial<BookMemory> | null): Page
  * fields over them, the entry's selection, no title (automatic). A remembered
  * preset without its parts (an entry cut short) is applied as a preset.
  */
-export function bookOptionsFromMemory(appLang: BookLang, memory: Partial<BookMemory> | null, selection: BookSelectionSpec): BookOptions {
-    let base = defaultBookOptions(memory?.lang ?? appLang);
+export function bookOptionsFromMemory(
+    appLang: BookLang, memory: Partial<BookMemory> | null, selection: BookSelectionSpec, houseDefault = false,
+): BookOptions {
+    // The house parts on by default when the tree has a house with its history done (bookHouseDefaults).
+    let base = { ...defaultBookOptions(memory?.lang ?? appLang), parts: defaultBookParts(houseDefault) };
     if (memory?.preset && memory.preset !== 'custom' && !memory.parts) base = applyBookPreset(base, memory.preset);
     return {
         ...base,
@@ -264,6 +301,9 @@ export function bookOptionsFromMemory(appLang: BookLang, memory: Partial<BookMem
         ...(memory?.notes !== undefined ? { notes: memory.notes } : {}),
         ...(memory?.research !== undefined ? { research: memory.research } : {}),
         ...(memory?.privacy ? { privacy: memory.privacy } : {}),
+        ...(memory?.houseRecent !== undefined ? { houseRecent: memory.houseRecent } : {}),
+        ...(memory?.houseMaps !== undefined ? { houseMaps: memory.houseMaps } : {}),
+        ...(memory?.houseStoriesLiving !== undefined ? { houseStoriesLiving: memory.houseStoriesLiving } : {}),
         selection,
     };
 }

@@ -47,7 +47,9 @@ vi.mock('../storage.js', () => ({
 import { TreeManager } from '../tree-manager.js';
 import { DataManager, DataLockedError } from '../data.js';
 import { SettingsManager } from '../settings.js';
-import { StromData, TreeId, TreeMetadata, STROM_DATA_VERSION, LAST_FOCUSED, PersonId } from '../types.js';
+import { StromData, TreeId, TreeMetadata, PersonId } from '../types.js';
+import { LAST_FOCUSED } from '../model-values.js';
+import { STROM_DATA_VERSION } from '../version.js';
 
 const events: Array<{ treeId?: string; dataVersion?: number }> = [];
 const refused: string[] = [];
@@ -156,7 +158,7 @@ describe('a tree saved by a newer app is read-only and never written', () => {
         expect(DataManager.getAllPersons()).toHaveLength(1);
 
         // The research: neither a whole new version nor its marks.
-        DataManager.replaceWithSourceData(tree(STROM_DATA_VERSION));
+        DataManager.replaceWithSourceData(T2, tree(STROM_DATA_VERSION));
         DataManager.replaceQualityDismissed([{ type: 'x', persons: ['p0'] } as never]);
         expect(DataManager.getData().qualityDismissed).toBeUndefined();
 

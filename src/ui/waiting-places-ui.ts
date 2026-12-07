@@ -24,8 +24,9 @@ import {
 } from '../places-bridge.js';
 import { waitingDaysAgo, waitingPhase } from '../research-waiting.js';
 import {
-    isPlaceQuestion, placeQuestionChoices, pickableCandidates, candidateLetter, placeQuestionKeys, placeQuestionFacts,
+    isPlaceQuestion, placeQuestionChoices, placesUnknownEverywhere, pickableCandidates, candidateLetter, placeQuestionKeys, placeQuestionFacts,
     placeQuestionsPersons, conflictOrigin, bulkAcceptable, bulkKeepable, bulkHandConflicts, placeAreas,
+    waitingMapPoints, waitingMapView, spreadPins,
     type PlaceQuestion, type PlaceChoiceButton,
 } from '../waiting-places.js';
 import { checkCandidate } from '../place-check.js';
@@ -33,25 +34,35 @@ import { checkFindingText } from '../places-dialog.js';
 import { findTreePoints } from '../place-find.js';
 import { formatPlaceDate } from '../place-identity.js';
 import { collectPlaces } from '../places.js';
-import { fitBounds, pointInViewport } from '../map.js';
+import { pointInViewport } from '../map.js';
+import { distanceKm } from '../person-page-map.js';
+import { sameCoords } from '../place-records.js';
 import { drawTiles, dotsHtml, mapSize, type SmallMapView } from './places-find-ui.js';
 import { fetchStatus, liveSession } from './research-ui.js';
 import { normalizeModal } from './modal-skeleton.js';
 import { uiModule } from './module.js';
+import { satResearchForward } from '../windows/window-sat-research.js';
+import { runBusy } from './busy.js';
+import { helpMark } from './help-mark.js';
+import type { ToastWorkEnd } from './toast.js';
+import { guardEdit } from './browse-mode-ui.js';
 
 const MODAL_ID = 'waiting-places-modal';
 /** How long the toasts with Undo stand. */
 const TOAST_MS = 8000;
+/** An answer's Undo working in its toast: the bridge's 15 s and a little more. */
+const PLACES_UNDO_MS = 20_000;
 /** An answered question stays hidden this long while the research's status still lists it. */
 const ANSWERED_HIDE_MS = 30_000;
 /** The small map beside the candidates (CSS px; on a phone it takes the card's width). */
 const MAP_W = 300;
 const MAP_H = 260;
-const MAP_MAX_ZOOM = 13;
 /** How long the research's status is waited for after an answer (not followed live). */
 const STATUS_TIMEOUT_MS = 4000;
 /** "Keep all" names the places up to this many. */
 const KEEP_NAMES = 3;
+/** The identity (`data-action`) of the button whose write runs: its state follows it through a redraw. */
+const WORKING = 'waiting-place-working';
 
 interface Preview {
     kind: 'accept' | 'keep';
@@ -70,6 +81,8 @@ const view = {
     answered: new Map<string, number>(),
     /** A write runs (one at a time). */
     busy: false,
+    /** The button whose write runs (its question, its `data-wait-act`): it says the work, the rest wait locked (B30, B31). */
+    busyOn: null as { place: string; act: string } | null,
     /** Questions whose map is shown (a phone held sideways). */
     mapOpen: new Set<string>(),
     /** The question the window was opened at (its card stays marked through redraws). */
@@ -82,6 +95,8 @@ export interface WaitingPlacesAccess {
     canUndo: boolean;
     base: string | null;
     features: readonly string[];
+    /** The research takes Don't know for a conflict and a form too. */
+    unknownAll: boolean;
 }
 
 function geos(): Record<string, import('../types.js').PlaceGeo> | undefined {
@@ -104,7 +119,11 @@ export const waitingPlacesMethods = uiModule({
     waitingPlacesAccess(): WaitingPlacesAccess {
         const ctx = this.placesResearchContext();
         const canAnswer = !!ctx.researchId && !!ctx.base && ctx.features.includes(PLACES_ANSWER_FEATURE);
-        return { canAnswer, canUndo: canAnswer && ctx.features.includes(PLACES_UNDO_FEATURE), base: ctx.base, features: ctx.features };
+        const version = ctx.researchId ? this.researchStatusOf(ctx.researchId)?.version : undefined;
+        return {
+            canAnswer, canUndo: canAnswer && ctx.features.includes(PLACES_UNDO_FEATURE), base: ctx.base, features: ctx.features,
+            unknownAll: placesUnknownEverywhere(version),
+        };
     },
 
     /** The place questions to do, in the research's order, without those just answered here. */
@@ -123,9 +142,17 @@ export const waitingPlacesMethods = uiModule({
     /**
      * "Answer in Waiting" from the Places dialog, the map or the person card:
      * the window at that place's card; without the bridge's answers,
-     * "Awaiting action" as before.
+     * "Awaiting action" as before. A satellite (no bridge of its own) has the
+     * main window open it there and come forward.
      */
     openWaitingPlaces(place?: string): void {
+        // View mode (spec 153 §6): no confirming of locations.
+        if (!guardEdit('research')) return;
+        const main = this.placesResearchContext().viaMain ? satResearchForward() : null;
+        if (main?.mainOpen()) {
+            main.run('waiting-places', place ? { focus: place } : {}, true);
+            return;
+        }
         if (this.waitingPlacesShown()) this.showWaitingPlaces(place);
         else this.showResearchWaiting();
     },
@@ -155,6 +182,7 @@ export const waitingPlacesMethods = uiModule({
                     <button type="button" class="secondary" id="waiting-places-close" data-dismiss>${this.escapeHtml(strings.buttons.close)}</button>
                 </div>
             </div>`;
+        overlay.querySelector('#waiting-places-x')?.before(helpMark('places'));
         document.body.appendChild(overlay);
         const modal = overlay.querySelector('.modal') as HTMLElement;
         normalizeModal(modal);
@@ -172,7 +200,8 @@ export const waitingPlacesMethods = uiModule({
             const close = overlay.querySelector('#waiting-places-close') as HTMLButtonElement;
             (close.offsetParent ? close : overlay.querySelector('#waiting-places-x') as HTMLButtonElement).focus();
         }
-        // What the research says now (an older list may be shown first).
+        // What the research says now (an older list may be shown first); `data-status` says when it is read.
+        overlay.dataset.status = 'reading';
         void this.refreshWaitingPlacesStatus();
     },
 
@@ -244,12 +273,12 @@ export const waitingPlacesMethods = uiModule({
             <div class="waiting-places-title"><span class="waiting-places-name">${esc(W.group)}</span>
                 <span class="waiting-places-count">${esc(W.questions(items.length))}</span></div>
             ${access.canAnswer && (accept.length > 0 || keep.length > 0) ? `<div class="waiting-places-bulk">
-                ${accept.length > 0 ? `<button type="button" class="secondary waiting-places-accept${p?.kind === 'accept' && !p.area ? ' is-on' : ''}" data-wait-act="accept-all">${esc(W.acceptAll(accept.length))}</button>` : ''}
-                ${keep.length > 0 ? `<button type="button" class="secondary waiting-places-keep${p?.kind === 'keep' ? ' is-on' : ''}" data-wait-act="keep-all">${esc(W.keepAll(keep.length))}</button>` : ''}
+                ${accept.length > 0 ? `<button type="button" class="secondary waiting-places-accept sel-opt${p?.kind === 'accept' && !p.area ? ' is-on' : ''}" data-wait-act="accept-all">${esc(W.acceptAll(accept.length))}</button>` : ''}
+                ${keep.length > 0 ? `<button type="button" class="secondary waiting-places-keep sel-opt${p?.kind === 'keep' ? ' is-on' : ''}" data-wait-act="keep-all">${esc(W.keepAll(keep.length))}</button>` : ''}
             </div>` : ''}
             ${access.canAnswer && areas.length > 0 ? `<div class="waiting-places-areas" role="group" aria-label="${esc(W.byArea)}">
                 <span class="waiting-places-areas-label">${esc(W.byArea)}</span>
-                ${areas.map((a, i) => `<button type="button" class="waiting-places-area${p?.area === a.name ? ' is-on' : ''}" data-area="${i}" data-wait-act="area-${i}" aria-pressed="${p?.area === a.name}">${esc(W.area(a.name, a.places.length))}</button>`).join('')}
+                ${areas.map((a, i) => `<button type="button" class="waiting-places-area sel-opt${p?.area === a.name ? ' is-on' : ''}" data-area="${i}" data-wait-act="area-${i}" aria-pressed="${p?.area === a.name}">${esc(W.area(a.name, a.places.length))}</button>`).join('')}
             </div>` : ''}
             ${p ? this.waitingPlacesPreviewHtml(p, items, access) : ''}`;
         head.querySelector<HTMLButtonElement>('.waiting-places-accept')?.addEventListener('click', () =>
@@ -303,7 +332,8 @@ export const waitingPlacesMethods = uiModule({
             <strong class="waiting-places-preview-title">${esc(title)}</strong>
             <ul>${lines.map(l => `<li>${esc(l)}</li>`).join('')}</ul>
             <div class="waiting-places-preview-buttons">
-                <button type="button" class="primary waiting-places-go" data-wait-act="bulk-go"${view.busy || (p.kind === 'accept' && p.dry === null) ? ' disabled' : ''}>${esc(go)}</button>
+                <button type="button" class="primary waiting-places-go" data-wait-act="bulk-go"${view.busy && view.busyOn?.act === 'bulk-go' ? ` data-action="${WORKING}"`
+                    : view.busy || (p.kind === 'accept' && p.dry === null) ? ' disabled' : ''}>${esc(go)}</button>
                 <button type="button" class="secondary waiting-places-cancel" data-wait-act="bulk-cancel">${esc(W.cancel)}</button>
             </div>
         </div>`;
@@ -356,7 +386,7 @@ export const waitingPlacesMethods = uiModule({
         ].filter(Boolean).join(' · ');
         const titleId = `waiting-place-${w.place}`;
         card.setAttribute('aria-labelledby', titleId);
-        const choices = access.canAnswer ? placeQuestionChoices(w) : [];
+        const choices = access.canAnswer ? placeQuestionChoices(w, { unknownAll: access.unknownAll }) : [];
         const sel = view.selected.get(w.place) ?? (w.question === 'conflict' ? 'c1' : '');
         card.innerHTML = `
             <header class="waiting-place-head">
@@ -390,10 +420,10 @@ export const waitingPlacesMethods = uiModule({
             });
         });
         card.querySelectorAll<HTMLButtonElement>('.waiting-place-pick').forEach(btn => {
-            btn.onclick = () => void this.answerWaitingPlace(w, btn.dataset.cand as PlaceAnswerTake);
+            btn.onclick = () => void this.answerWaitingPlace(w, btn.dataset.cand as PlaceAnswerTake, btn.dataset.waitAct ?? '');
         });
         card.querySelectorAll<HTMLButtonElement>('.waiting-place-choice').forEach(btn => {
-            btn.onclick = () => void this.answerWaitingPlace(w, btn.dataset.take as PlaceAnswerTake);
+            btn.onclick = () => void this.answerWaitingPlace(w, btn.dataset.take as PlaceAnswerTake, btn.dataset.waitAct ?? '');
         });
         const toggle = card.querySelector<HTMLButtonElement>('.waiting-place-maptoggle');
         if (toggle) toggle.onclick = () => {
@@ -401,7 +431,11 @@ export const waitingPlacesMethods = uiModule({
             else view.mapOpen.add(w.place);
             this.renderWaitingPlaces();
         };
-        if (view.busy) card.querySelectorAll<HTMLButtonElement>('.waiting-place-pick, .waiting-place-choice').forEach(b => { b.disabled = true; });
+        if (view.busy) card.querySelectorAll<HTMLButtonElement>('.waiting-place-pick, .waiting-place-choice').forEach(b => {
+            // The one working keeps its state through a redraw (its identity), the others are locked.
+            if (view.busyOn?.place === w.place && view.busyOn.act === b.dataset.waitAct) b.dataset.action = WORKING;
+            else b.disabled = true;
+        });
         return card;
     },
 
@@ -412,7 +446,7 @@ export const waitingPlacesMethods = uiModule({
         const letter = candidateLetter(c.id);
         const warn = this.waitingCandidateWarning(w, c);
         const where = [c.district, c.country].filter(Boolean).join(' · ');
-        return `<div class="waiting-place-cand${selected ? ' is-selected' : ''}" data-cand="${c.id}" data-tone="${warn ? 'warn' : 'plain'}">
+        return `<div class="waiting-place-cand sel-opt${selected ? ' is-selected' : ''}" data-sel-form="row" data-cand="${c.id}" data-tone="${warn ? 'warn' : 'plain'}">
             <span class="waiting-place-letter" aria-hidden="true">${letter}</span>
             <div class="waiting-place-cand-text">
                 <span class="waiting-place-cand-name">${esc(c.name)}</span>
@@ -435,10 +469,13 @@ export const waitingPlacesMethods = uiModule({
         const now = w.current?.label || w.forms?.[0] || w.place;
         const c = w.candidates?.[0];
         const where = c ? [c.district, c.country].filter(Boolean).join(' · ') : '';
+        // Where the location now is and how far from the suggestion: decidable without the map.
+        const nowWhere = w.current ? [this.waitingNowWhere(w, now), c ? this.waitingNowFar(w.current, c) : ''].filter(Boolean).join(' · ') : '';
         return `<div class="waiting-place-cand is-current${sel === 'now' ? ' is-selected' : ''}" data-cand="now">
                 <span class="waiting-place-letter is-current" aria-hidden="true">•</span>
                 <div class="waiting-place-cand-text">
                     <span class="waiting-place-cand-name">${esc(W.now(now))}</span>
+                    ${nowWhere ? `<span class="waiting-place-cand-where waiting-place-now-where">${esc(nowWhere)}</span>` : ''}
                     <span class="waiting-place-cand-where">${esc(src)}</span>
                 </div>
             </div>
@@ -451,6 +488,35 @@ export const waitingPlacesMethods = uiModule({
                     ${this.waitingSourceHtml(c)}
                 </div>
             </div>` : ''}`;
+    },
+
+    /**
+     * Where a conflict's location now is: the geocoder's full name of the
+     * place at that point without the name itself, at most three parts
+     * ("Lhotov, Lhotov District, Czechia"), else its coordinates.
+     */
+    waitingNowWhere(w: PlaceQuestion, name: string): string {
+        const cur = w.current!;
+        const all = geos();
+        for (const key of placeQuestionKeys(w)) {
+            const geo = all?.[key];
+            if (!geo?.label || !sameCoords(geo, cur)) continue;
+            const parts = geo.label.split(',').map(x => x.trim()).filter(Boolean);
+            const own = parts[0] && parts[0].toLocaleLowerCase() === name.trim().toLocaleLowerCase() ? parts.slice(1) : parts;
+            // A geocoder's long name (municipality, district, region, …, postcode, country): three parts are enough.
+            const rest = own.filter(x => !/^[\d\s-]+$/.test(x));
+            if (rest.length) return (rest.length > 3 ? [rest[0]!, rest[1]!, rest[rest.length - 1]!] : rest).join(', ');
+        }
+        // As the app writes coordinates elsewhere (a point placed by hand): a decimal point, four places.
+        return strings.places.waiting.nowAt(cur.lat.toFixed(4), cur.lon.toFixed(4));
+    },
+
+    /** How far the location now is from the suggestion ("34 km from the suggestion"). */
+    waitingNowFar(cur: { lat: number; lon: number }, c: WaitingPlaceCandidate): string {
+        const W = strings.places.waiting;
+        const km = distanceKm(cur, c);
+        if (km < 1) return W.nowNear;
+        return W.nowFar(km.toLocaleString(getCurrentLanguage(), { maximumFractionDigits: km < 10 ? 1 : 0 }));
     },
 
     /** A form question: how the facts write it, and what Yes and No do. */
@@ -524,23 +590,22 @@ export const waitingPlacesMethods = uiModule({
             const tree = findTreePoints(data, '', nameOf).filter(p => !own.has(p.key));
             const cands = w.question === 'conflict' ? (w.candidates ?? []).slice(0, 1) : pickableCandidates(w);
             const { width, height } = mapSize(map, MAP_W, MAP_H);
-            const points = [...cands, ...(w.current ? [w.current] : [])];
-            const fit = fitBounds(points.length ? [...points, ...tree] : tree, width, height, 26);
-            const v: SmallMapView = { center: fit.center, zoom: Math.min(fit.zoom, MAP_MAX_ZOOM) };
+            // The question's own points decide the view; the family's places are dots where they fall in it.
+            const v: SmallMapView = waitingMapView(waitingMapPoints(w), tree, width, height);
             drawTiles(map.querySelector('.place-mini-tiles') as HTMLElement, v, width, height);
             const esc = (s: string): string => this.escapeHtml(s);
             const sel = view.selected.get(w.place) ?? (w.question === 'conflict' ? 'c1' : '');
-            const pin = (at: { lat: number; lon: number }, cand: string, text: string, tone: string, title: string): string => {
-                const xy = pointInViewport(at, v.center, v.zoom, width, height);
-                return `<button type="button" class="place-mini-pin${sel === cand ? ' is-selected' : ''}" data-cand="${cand}" data-tone="${tone}" style="left:${xy.x.toFixed(1)}px;top:${xy.y.toFixed(1)}px" title="${esc(title)}" aria-label="${esc(`${text}: ${title}`)}" tabindex="-1">${esc(text)}</button>`;
-            };
-            const pins = [
-                ...(w.current ? [pin(w.current, 'now', '•', 'current', w.current.label || w.forms?.[0] || w.place)] : []),
-                ...cands.map(c => pin(c, c.id, candidateLetter(c.id), this.waitingCandidateWarning(w, c) ? 'warn' : 'near', c.name)),
-            ].join('');
-            const marks = map.querySelector('.place-mini-marks') as HTMLElement;
-            marks.innerHTML = dotsHtml(tree, v, width, height, esc) + pins;
-            marks.querySelectorAll<HTMLButtonElement>('.place-mini-pin').forEach(b => {
+            const marks: { at: { lat: number; lon: number }; cand: string; text: string; tone: string; title: string }[] = [
+                ...(w.current ? [{ at: w.current, cand: 'now', text: '•', tone: 'current', title: w.current.label || w.forms?.[0] || w.place }] : []),
+                ...cands.map(c => ({ at: c, cand: c.id, text: candidateLetter(c.id), tone: this.waitingCandidateWarning(w, c) ? 'warn' : 'near', title: c.name })),
+            ];
+            // Pins on one spot stand side by side: the location now never hides under a letter.
+            const xy = spreadPins(marks.map(m => pointInViewport(m.at, v.center, v.zoom, width, height)), width, height);
+            const pins = marks.map((m, i) =>
+                `<button type="button" class="place-mini-pin${sel === m.cand ? ' is-selected' : ''}" data-cand="${m.cand}" data-tone="${m.tone}" style="left:${xy[i]!.x.toFixed(1)}px;top:${xy[i]!.y.toFixed(1)}px" title="${esc(m.title)}" aria-label="${esc(`${m.text}: ${m.title}`)}" tabindex="-1">${esc(m.text)}</button>`).join('');
+            const layer = map.querySelector('.place-mini-marks') as HTMLElement;
+            layer.innerHTML = dotsHtml(tree, v, width, height, esc) + pins;
+            layer.querySelectorAll<HTMLButtonElement>('.place-mini-pin').forEach(b => {
                 b.onclick = () => this.selectWaitingCandidate(w.place, b.dataset.cand!);
             });
         });
@@ -552,13 +617,12 @@ export const waitingPlacesMethods = uiModule({
      * Refused: why, and nothing changes (a question changed meanwhile:
      * "Awaiting action" is read again).
      */
-    async answerWaitingPlace(w: PlaceQuestion, take: PlaceAnswerTake): Promise<void> {
+    async answerWaitingPlace(w: PlaceQuestion, take: PlaceAnswerTake, act = ''): Promise<void> {
         const access = this.waitingPlacesAccess();
         if (view.busy || !access.canAnswer || !access.base || !take) return;
-        view.busy = true;
-        this.renderWaitingPlaces();
-        const res = await postPlacesAnswer(access.base, { place: w.place, take }, access.features);
-        view.busy = false;
+        const base = access.base;
+        const res = await this.waitingPlacesWrite({ place: w.place, act }, () => postPlacesAnswer(base, { place: w.place, take }, access.features));
+        if (!res) { this.renderWaitingPlaces(); return; }
         if (!res.ok) {
             this.showWaitingPlacesRefusal(res);
             this.renderWaitingPlaces();
@@ -571,10 +635,28 @@ export const waitingPlacesMethods = uiModule({
         if (view.preview) view.preview.places = view.preview.places.filter(p => p !== w.place);
         const undo = res.kind === 'one' && res.undo && access.canUndo ? res.undo : '';
         this.showToast(this.waitingAnswerText(w, take), TOAST_MS, undo ? {
-            action: { label: strings.places.waiting.undo, run: () => void this.undoWaitingPlaces(undo, [w.place]) },
+            action: { label: strings.places.waiting.undo, run: () => this.undoWaitingPlaces(undo, [w.place]),
+                work: { label: strings.busy.reverting, sub: w.place, timeoutMs: PLACES_UNDO_MS } },
         } : {});
         this.renderWaitingPlaces();
         await this.waitingPlacesWritten();
+    },
+
+    /**
+     * One write of the questions (one at a time): the others locked, the clicked button says "Sending…" from the
+     * click until the research answers (B30, B31). Undefined: it failed on its way (said at the button).
+     */
+    async waitingPlacesWrite<T>(on: { place: string; act: string }, write: () => Promise<T>): Promise<T | undefined> {
+        view.busy = true;
+        view.busyOn = on;
+        this.renderWaitingPlaces();
+        const el = document.querySelector<HTMLElement>(`#${MODAL_ID} [data-action="${WORKING}"]`);
+        try {
+            return el ? await runBusy(el, write, { label: strings.busy.sending, kind: 'local' }) : await write();
+        } finally {
+            view.busy = false;
+            view.busyOn = null;
+        }
     },
 
     /** What a toast says after an answer. */
@@ -601,10 +683,10 @@ export const waitingPlacesMethods = uiModule({
         const access = this.waitingPlacesAccess();
         if (!p || view.busy || !access.canAnswer || !access.base) return;
         const W = strings.places.waiting;
-        view.busy = true;
-        this.renderWaitingPlaces();
-        const res = await postPlacesAnswer(access.base, { places: p.places, take: p.kind === 'accept' ? 'first' : 'keep' }, access.features);
-        view.busy = false;
+        const base = access.base;
+        const res = await this.waitingPlacesWrite({ place: '', act: 'bulk-go' },
+            () => postPlacesAnswer(base, { places: p.places, take: p.kind === 'accept' ? 'first' : 'keep' }, access.features));
+        if (!res) { this.renderWaitingPlaces(); return; }
         if (!res.ok || res.kind !== 'bulk') {
             if (!res.ok) this.showWaitingPlacesRefusal(res);
             this.renderWaitingPlaces();
@@ -618,25 +700,23 @@ export const waitingPlacesMethods = uiModule({
         const undo = res.undo && access.canUndo && res.done.length ? res.undo : '';
         this.showToast(sub || main, TOAST_MS, {
             ...(sub ? { title: main } : {}),
-            ...(undo ? { action: { label: W.undo, run: () => void this.undoWaitingPlaces(undo, res.done) } } : {}),
+            ...(undo ? { action: { label: W.undo, run: () => this.undoWaitingPlaces(undo, res.done),
+                work: { label: strings.busy.reverting, timeoutMs: PLACES_UNDO_MS } } } : {}),
         });
         this.renderWaitingPlaces();
         await this.waitingPlacesWritten();
     },
 
-    /** Undo an answer step (one question or a bulk step) at the research. */
-    async undoWaitingPlaces(undo: string, places: readonly string[]): Promise<void> {
+    /** Undo an answer step (one question or a bulk step) at the research: it works in its toast (B32), its end said there. */
+    async undoWaitingPlaces(undo: string, places: readonly string[]): Promise<ToastWorkEnd | undefined> {
         const access = this.waitingPlacesAccess();
-        if (!access.canUndo || !access.base) return;
+        if (!access.canUndo || !access.base) return undefined;
         const res = await postPlacesUndo(access.base, { undo }, access.features);
-        if (!res.ok) {
-            this.showWaitingPlacesRefusal(res);
-            return;
-        }
+        if (!res.ok) return { ok: false, text: this.waitingPlacesRefusalText(res), retry: res.code !== 'later' && res.code !== 'archive' };
         for (const id of places) view.answered.delete(id);
-        this.showToast(strings.places.waiting.undone, 4000);
         this.renderWaitingPlaces();
-        await this.waitingPlacesWritten();
+        void this.waitingPlacesWritten();
+        return { ok: true, text: strings.places.waiting.undone };
     },
 
     /** After a write: the research's status (its waiting list) and its places are read again. */
@@ -651,12 +731,15 @@ export const waitingPlacesMethods = uiModule({
             const s = liveSession();
             if (s && !s.ended && s.researchId === ctx.researchId) {
                 try {
+                    const asked = s.workingEvents ?? 0;
                     const status = await fetchStatus(`${ctx.base}/status?poll=1`);
-                    if (status && !s.ended) this.onLiveStatus(s, status);
+                    if (status && !s.ended) this.onLiveStatus(s, status, asked);
                 } catch { /* not answering: what is known stays */ }
             } else {
                 // Not followed live: the remembered list is what the research says now.
                 await this.askResearchBridge(ctx.researchId, STATUS_TIMEOUT_MS);
+                // The overview viewing it without following takes in what the bridge said (drawn below).
+                this.syncOverviewViewing(false);
             }
         }
         // A question the research no longer lists is no longer hidden here.
@@ -665,10 +748,17 @@ export const waitingPlacesMethods = uiModule({
         this.refreshActionMenuBadges();
         this.renderLivePanel();
         this.renderWaitingPlaces();
+        const overlay = document.getElementById(MODAL_ID);
+        if (overlay) overlay.dataset.status = 'read';
     },
 
     /** A refused answer or undo, said; a question changed meanwhile reads "Awaiting action" again. */
     showWaitingPlacesRefusal(res: PlacesWriteRefusal): void {
+        this.showToast(this.waitingPlacesRefusalText(res), 6000, { kind: 'waiting-failed' });
+    },
+
+    /** The words of a refused answer or undo (a question changed meanwhile reads "Awaiting action" again). */
+    waitingPlacesRefusalText(res: PlacesWriteRefusal): string {
         const W = strings.places.waiting;
         const r = strings.places.research;
         let text: string;
@@ -681,6 +771,6 @@ export const waitingPlacesMethods = uiModule({
             case 'archive': text = res.reason || r.errArchive; break;
             default: text = res.reason || W.errFailed;
         }
-        this.showToast(text, 6000, { kind: 'waiting-failed' });
+        return text;
     },
 });

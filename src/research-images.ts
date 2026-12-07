@@ -460,10 +460,18 @@ export interface MissingList {
 }
 
 /** `GET <token>/excerpts?missing=1`: what the research left out and can give (null when it cannot say). */
+/** The list of what is missing waits for the research this long (§10.3): then it is not known (null). */
+export const MISSING_LIST_TIMEOUT_MS = 15_000;
+
 export async function fetchMissingList(base: string, signal?: AbortSignal, fetchImpl?: FetchLike): Promise<MissingList | null> {
     const f: FetchLike = fetchImpl ?? ((u, i) => fetch(u, i));
+    // Its own limit beside the caller's signal: a caller without one (the export dialog) no longer waits for ever.
+    const own = new AbortController();
+    const timer = setTimeout(() => own.abort(), MISSING_LIST_TIMEOUT_MS);
+    const stop = (): void => own.abort();
+    if (signal?.aborted) own.abort(); else signal?.addEventListener('abort', stop, { once: true });
     try {
-        const res = await f(withAppVersion(`${base}/excerpts?missing=1`), { method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store', signal });
+        const res = await f(withAppVersion(`${base}/excerpts?missing=1`), { method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store', signal: own.signal });
         if (!res.ok) return null;
         const body = await res.json() as Record<string, unknown>;
         const sources: MissingSource[] = (Array.isArray(body.sources) ? body.sources : []).flatMap((raw: unknown) => {
@@ -486,8 +494,12 @@ export async function fetchMissingList(base: string, signal?: AbortSignal, fetch
             sources,
         };
     } catch (err) {
-        if ((err as Error)?.name === 'AbortError') throw err;
+        // The caller's own abort goes back to it; the limit's end is "not known".
+        if (signal?.aborted) throw err;
         return null;
+    } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', stop);
     }
 }
 
@@ -583,6 +595,11 @@ export class ResearchImageQueue {
     get active(): boolean { return this.state.phase === 'running' || this.state.phase === 'paused'; }
     /** Source ids still to load (not reached yet). */
     get remaining(): string[] { return this.tasks.slice(this.index).map(t => t.sourceRef); }
+    /** The source being downloaded now (its row's thumbnail under the veil, spec 116 §5); null when none. */
+    get current(): string | null { return this.state.phase === 'running' && this.index < this.tasks.length ? this.tasks[this.index].sourceRef : null; }
+    /** The sources some of whose images did not come in this run (their rows' struck-through picture). */
+    hasFailed(sourceRef: string): boolean { return this.failedRefs.has(sourceRef); }
+    private readonly failedRefs = new Set<string>();
 
     subscribe(fn: (s: QueueSnapshot) => void): () => void {
         this.listeners.add(fn);
@@ -664,8 +681,10 @@ export class ResearchImageQueue {
             if (!reachedEnd) { this.end('bridgeOff'); return; }
             this.index++;
             this.state.done++;
-            if (failedHere) this.state.failedSources++;
-            else this.state.loaded++;
+            if (failedHere) {
+                this.state.failedSources++;
+                this.failedRefs.add(task.sourceRef);
+            } else this.state.loaded++;
             this.emit();
         }
         this.end('done');

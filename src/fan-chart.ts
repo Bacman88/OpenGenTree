@@ -14,22 +14,27 @@
  * decides how much text fits; sizes in the SVG are px / ppu.
  */
 
-import { StromData, Person, PersonId, ParentChildRelType, parentSlots } from './types.js';
+import { StromData, Person, PersonId, ParentChildRelType } from './types.js';
+import { parentSlots } from './model-values.js';
 import { dateSortKey } from './dates.js';
+import { imageAddrAttr, PREVIEW_PX } from './image-ref.js';
 import { shownName, shownNameFull } from './person-name.js';
 import { strings } from './strings.js';
-import { compareMarriages } from './marriage-order.js';
+import { marriageOrder } from './marriage-order.js';
 import { isDiagramStandIn } from './layout/pipeline/placeholders.js';
-import { LineageIndex, buildLineages } from './lineage.js';
+import { LineageIndex, RodId, buildLineages, rodOf, rodLabels } from './lineage.js';
 import {
-    posterFooterSvg, PosterFooterMeta, FOOTER_HEIGHT, POSTER_PADDING, POSTER_FONT, POSTER_BG,
+    posterFooterSvg, posterFooterHeight, PosterFooterMeta, POSTER_PADDING, POSTER_FONT, POSTER_BG,
 } from './export-image.js';
 import {
-    FanColorMode, FanTheme, FanPalette, FAN_PALETTES, fanFill, fanRodColors, FanRodColors, fanLegend, fanHasRepeats,
+    FanColorMode, FanTheme, FanPalette, FanStyle, FanPatternId, FAN_PATTERNS, fanPalette, fanFillLook, fanLegend, fanHasRepeats,
+    fanMixWhite, FAN_PRINT_DIM, FAN_PRINT_EDGE, FanRodGroup, fanRodOtherSwatch, fanPatternMarks, fanStyleFont,
 } from './fan-colors.js';
+import { assignFanRodColors, fanRodLegend, fanRodSides, FanRodAssignment } from './fan-rod-assign.js';
 import {
-    FanLabelSizes, FanMeasure, fanScreenSizes, fanPrintSizes, fanBaseSize, defaultFanMeasure, fanLabelBox, fitFanLabel, fitFanSectorLabel,
-    fanLabelSvg, fanCenteredRowsSvg, fanRadialRotation, fanYears, FanLabelBox,
+    FanLabelSizes, FanMeasure, fanScreenSizes, fanPrintSizes, fanBaseSize, defaultFanMeasure, fanLabelBox, fanBandLabelBoxes, fitFanLabel, fitFanSectorLabel,
+    fanLabelSvg, fanCenteredRowsSvg, fanFocusFallbackRows, fanRadialRotation, fanYears, FanLabelBox, FanContent,
+    FanLabel, sameFanText,
 } from './fan-labels.js';
 
 // ==================== GEOMETRY ====================
@@ -221,8 +226,9 @@ interface DescNode {
 }
 
 /**
- * A person's families for the descendant fan: unions in marriage order (the
- * wedding date, then the data order), each with its children by birth; an
+ * A person's families for the descendant fan: unions in the valid order of
+ * the marriages (marriageOrder: set by hand, else the wedding date or its
+ * latest possible date, then the data order), each with its children by birth; an
  * unknown partner (none recorded, a "?" stand-in) collects the stand-in
  * families and the children outside any union, in one band.
  */
@@ -241,10 +247,9 @@ function familiesOf(data: StromData, p: Person): Array<{ partner: Person | null;
         }
         return out;
     };
-    const unions = p.partnerships
-        .map((id, index) => ({ u: data.partnerships[id], index }))
-        .filter(e => !!e.u)
-        .sort((a, b) => compareMarriages({ startDate: a.u.startDate, index: a.index }, { startDate: b.u.startDate, index: b.index }));
+    const unions = marriageOrder(data, p.id, { standIns: 'last' })
+        .map(id => ({ u: data.partnerships[id] }))
+        .filter(e => !!e.u);
     const out: Array<{ partner: Person | null; childIds: PersonId[] }> = [];
     let unknown: { partner: null; childIds: PersonId[] } | null = null;
     for (const { u } of unions) {
@@ -372,6 +377,71 @@ export function buildFanModel(data: StromData, focusId: PersonId, opts: number |
 
 // ==================== SVG RENDERING ====================
 
+/**
+ * A person's portrait in the fan (spec 118 §6): the photo (`href`, a square
+ * data URL, or a pooled image's reference: the placeholder with
+ * `data-pool-ref`, which image-src.ts fills on screen), or a photo on its
+ * way — the initials on grey under a veil, or the stored photo under it
+ * while a newer one comes (spec 116).
+ */
+/**
+ * `preview`: a smaller address of the same photo (spec 159 U4, image-ref.ts
+ * previewRef), drawn while the portrait is at most PREVIEW_PX across on the
+ * screen; outputs give none.
+ */
+export type FanPortrait = { href: string; preview?: string; loading?: false } | { loading: true; initials: string; href?: string; preview?: string };
+
+/**
+ * The smallest portrait drawn on screen (its diameter, px at the current
+ * zoom, spec 118 K2.8): any sector of any ring, ancestors and descendants,
+ * gets one where it is at least this large and the text still fits.
+ */
+export const FAN_PORTRAIT_MIN_PX = 32;
+/** The same on a poster or a print: the diameter on paper, mm. */
+export const FAN_PORTRAIT_MIN_MM = 7;
+/**
+ * The paper the view's own print (Ctrl+P) puts the whole fan on, mm: an A4
+ * sheet on its side less the 1 cm margins, the drawing at most 85 % of its
+ * height (index.html's print rules). Letter is about the same.
+ */
+const FAN_PRINT_AREA_MM = { w: 277, h: 0.85 * 190 };
+
+/**
+ * The smallest portrait (px of a drawing at `ppu`) for the view's own print
+ * of the whole fan (`bounds`): FAN_PORTRAIT_MIN_MM on the paper, never under
+ * the screen's FAN_PORTRAIT_MIN_PX (spec 118 K2.8).
+ */
+export function fanPrintPortraitMinPx(bounds: FanBounds, ppu: number): number {
+    const mmPerUnit = Math.min(FAN_PRINT_AREA_MM.w / bounds.w, FAN_PRINT_AREA_MM.h / bounds.h);
+    return Math.max(FAN_PORTRAIT_MIN_PX, (FAN_PORTRAIT_MIN_MM / mmPerUnit) * ppu);
+}
+/** The largest portrait in a sector, fan units. */
+const PORTRAIT_MAX_U = 46;
+/** Between a sector's portrait and its text, px. */
+const PORTRAIT_GAP_PX = 4;
+/** The focus disc's portrait: radius and centre (above the middle) as parts of FOCUS_R. */
+const FOCUS_PHOTO_R = 0.36;
+const FOCUS_PHOTO_Y = -0.38;
+/** The focus disc's text under its portrait: the centre of its rows, as a part of FOCUS_R. */
+const FOCUS_TEXT_Y = 0.36;
+
+/**
+ * The people a fan may show a portrait of (spec 118 §6, K2.7): the focus,
+ * the ancestors, and in the two-way fan the descendants and their partners,
+ * each once, without the protected living. Which of them get one depends on
+ * the zoom (K2.8: buildFanSvg's `onPortrait` tells). Their photos are the caller's.
+ */
+export function fanPortraitPeople(model: FanModel, protect?: (p: Person) => boolean): Person[] {
+    const seen = new Set<PersonId>();
+    const out: Person[] = [];
+    for (const p of [model.focus, ...model.sectors.map(s => s.person), ...model.desc.map(s => s.person)]) {
+        if (!p || seen.has(p.id) || protect?.(p)) continue;
+        seen.add(p.id);
+        out.push(p);
+    }
+    return out;
+}
+
 export interface FanSvgOptions {
     /** Escape function for text content (renderer supplies its own). */
     esc: (text: string) => string;
@@ -393,31 +463,120 @@ export interface FanSvgOptions {
     relTypeLabel?: (type: Exclude<ParentChildRelType, 'biological'>) => string;
     /** Screen pixels per fan unit (labels are fitted for it); default 1. */
     ppu?: number;
+    /**
+     * The smallest portrait drawn (diameter, px of this drawing; spec 118 K2.8).
+     * Default FAN_PORTRAIT_MIN_PX on screen; a poster passes FAN_PORTRAIT_MIN_MM in its px.
+     */
+    portraitMinPx?: number;
+    /** Told of every portrait drawn (the person and the photo), in drawing order. */
+    onPortrait?: (p: Person, ph: FanPortrait) => void;
     /** The visible part (fan units): the viewBox; labels only for sectors in it (+ a ring's margin). Default: the whole fan. */
     viewport?: FanBounds;
+    /**
+     * The window's print of a highlighted group (spec 114 §7): the dimmed sectors
+     * printed as lighter fills. Only the fan window highlights; the person page's
+     * fan never does and keeps its styles as they were.
+     */
+    printHighlight?: boolean;
     colorMode?: FanColorMode;
+    /**
+     * The style (spec 118 §4): its palettes in every theme, the black-and-white
+     * patterns, the antique serif face. Default: colour (the screen's palettes).
+     */
+    style?: FanStyle;
     /** A living person whose name and dates stay hidden ("Living person"). */
     protect?: (person: Person) => boolean;
+    /**
+     * What the sectors and the focus disc write besides the names (spec 118
+     * §5): years (default, the ladder as always), dates with places where they
+     * fit, or names alone (one pixel larger).
+     */
+    content?: FanContent;
+    /**
+     * Portraits (spec 118 §6, K2.7–K2.8) in the focus disc and any sector
+     * where one is at least `portraitMinPx` across and the sector's text says
+     * beside it just what it says without one (the text comes first): a
+     * person's photo, or null (the sector stays as it is). Missing: no
+     * portraits. Asked only for the sectors in view that would show one,
+     * never for a protected person.
+     */
+    portrait?: (person: Person) => FanPortrait | null;
     /** A link per person (saved pages): the sector becomes an `<a>`. */
     linkFor?: (personId: PersonId) => string | null;
     /** Font sizes (default: screen sizes, desktop minimum). */
     sizes?: FanLabelSizes;
+    /**
+     * A file read by zooming in (the SVG file, 1129): a sector where nothing
+     * fits at `sizes.min` still gets a name, smaller, down to this size (px of
+     * this drawing). Missing: no text below the minimum (screen, print, PNG).
+     */
+    textFloor?: number;
     measure?: FanMeasure;
     /** Id of the SVG (prefix of its pattern and rail ids); unique per page. */
     uid?: string;
     /** The tree's family lines (rod colours); built from the model's data when missing. */
     rodIndex?: LineageIndex;
+    /**
+     * The family lines' colours as the window assigned them (spec 114 §3):
+     * the drawing, the poster and print take them as they are. Missing: the
+     * fan's own assignment, without memory.
+     */
+    rodColors?: FanRodAssignment;
+    /**
+     * A highlighted family line printed as it is seen (spec 114 §7; drawings
+     * with `embedStyles` only — the screen marks its sectors by class): its
+     * sectors outlined in a layer over all of them, the others' fills mixed
+     * toward white and their names lighter. Ignored when none of `hit` is drawn.
+     */
+    highlight?: FanHighlight;
     /** Sector keys to outline (e.g. a first occurrence). */
     marks?: Iterable<string>;
     /** An extra row in the focus disc and its tooltip (the way back after re-centring). */
     focusBack?: { row: string; title: string };
     /** False: shapes and titles only (during a gesture). */
     labels?: boolean;
+    /**
+     * "Hide others" of a selection of ancestors (spec 098 §11b): the sectors
+     * of people not in this set drawn as empty dashed outlines in their
+     * places (no name, years, fill or "+", not clickable, hidden from
+     * assistive technology); the geometry and the focus disc as always.
+     */
+    keepOnly?: ReadonlySet<PersonId>;
+    /**
+     * "Leave out the living" (spec 151 P2, story 4) of a living focus: the
+     * focus disc an empty dashed outline as well (no name, years, photo or
+     * tooltip, hidden from assistive technology), and a poster's title
+     * without a name ("Ancestors").
+     */
+    blankFocus?: boolean;
+}
+
+/** A family line highlighted in a printed fan: its id and its people (the faint spouses print as the others). */
+export interface FanHighlight {
+    rodId: RodId;
+    hit: ReadonlySet<PersonId>;
+}
+
+/** The highlight when any of its people is drawn in the model, else null. */
+export function fanDrawnHighlight(model: FanModel, h: FanHighlight | null | undefined): FanHighlight | null {
+    if (!h || !h.hit.size) return null;
+    if (h.hit.has(model.focus.id)) return h;
+    const drawn = (p: Person | null) => !!p && h.hit.has(p.id);
+    return model.sectors.some(s => drawn(s.person)) || model.desc.some(s => drawn(s.person)) ? h : null;
 }
 
 const fmt = (n: number) => n.toFixed(2);
 const rad = (d: number) => (d * Math.PI) / 180;
 const SANS = "'Instrument Sans', -apple-system, 'Segoe UI', sans-serif";
+const SERIF = "'Strom Serif', Georgia, serif";
+/** The face of a style's names (and of its poster legend). */
+const fontOf = (style: FanStyle) => (fanStyleFont(style) === 'serif' ? SERIF : SANS);
+
+/** A pattern of the black-and-white style in a drawing's `<defs>` (cell in px / ppu; the ink is the text colour). */
+function fanPatternDef(id: string, pat: FanPatternId, ppu: number): string {
+    const n = FAN_PATTERNS[pat].cell / ppu;
+    return `<pattern id="${id}" width="${fmt(n)}" height="${fmt(n)}" patternUnits="userSpaceOnUse">${fanPatternMarks(pat, 1 / ppu)}</pattern>`;
+}
 
 function pt(r: number, a: number): [number, number] {
     return [r * Math.cos(rad(a)), -r * Math.sin(rad(a))];
@@ -433,6 +592,23 @@ export function fanWedgePath(r1: number, r2: number, lo: number, hi: number): st
 }
 
 let uidCounter = 0;
+
+/** The family lines' colours of a drawing: the window's, or the fan's own (deterministic). */
+function fanRodColorsOf(model: FanModel, opts: Pick<FanSvgOptions, 'rodColors' | 'rodIndex' | 'style'>): FanRodAssignment {
+    return opts.rodColors ?? assignFanRodColors(model, opts.rodIndex ?? lineagesOf(model.data), null, { style: opts.style ?? 'color' });
+}
+
+/**
+ * A fan's colours when nothing was chosen (1. 12. 2026, Milan): by family
+ * lines when the drawn fan shows two of them or more (where each one comes
+ * from), else by sex (one line or none tells nothing). One rule for the person
+ * page, its saved file and the gift's fan. `rods`: the fan's line colours when
+ * the caller has them (another tree's lines); default the fan's own.
+ */
+export function fanDefaultColorMode(model: FanModel, rods?: FanRodAssignment): FanColorMode {
+    return (rods ?? fanRodColorsOf(model, {})).rods.length >= 2 ? 'rod' : 'gender';
+}
+
 const lineagesByData = new WeakMap<StromData, LineageIndex>();
 
 /** The tree's family lines (cached per data object): the rod colours and the legend's rows. */
@@ -446,8 +622,12 @@ function lineagesOf(data: StromData): LineageIndex {
     return index;
 }
 
-/** Theme rules of the drawing's classes under `scope`. */
-function themeRules(scope: string, T: FanPalette, fills: readonly string[], editable: boolean): string {
+/**
+ * Theme rules of the drawing's classes under `scope`. `halo` (black and white,
+ * px in fan units): the names drawn over a pattern get an outline in their
+ * sector's fill, so they stay legible.
+ */
+function themeRules(scope: string, T: FanPalette, fills: readonly string[], editable: boolean, halo = 0, pats = false, photos = false): string {
     let css = `${scope} .fan-fill{stroke:${T.bg}}`
         + `${scope} .fan-name{fill:${T.text}}`
         + `${scope} .fan-years,${scope} .fan-kekule{fill:${T.text}}`
@@ -456,8 +636,34 @@ function themeRules(scope: string, T: FanPalette, fills: readonly string[], edit
         + `${scope} .fan-hatch-line{stroke:${T.hatch}}`
         + `${scope} .fan-focus-disc{fill:${T.surface};stroke:${T.primary}}`
         + `${scope} .fan-mark{stroke:${T.primary}}`
-        + `${scope} .fan-back{fill:${T.primary}}`;
+        + `${scope} .fan-back{fill:${T.primary}}`
+        + (photos ? `${scope} .fan-photo-ring{stroke:${T.surface}}${scope} .fan-photo-wait{fill:${T.grey}}`
+            + `${scope} .fan-photo-initials{fill:${T.textLight}}${scope} .fan-photo-veil{fill:${T.textLight};fill-opacity:.3}` : '')
+        + (pats ? `${scope} .fan-pat-ink{stroke:${T.text};fill:${T.text}}` : '');
     fills.forEach((c, i) => { css += `${scope} .fc${i}{fill:${c}}`; });
+    if (halo > 0) {
+        fills.forEach((c, i) => {
+            css += `${scope} .fc${i}~text{stroke:${c};stroke-width:${fmt(halo)};paint-order:stroke;stroke-linejoin:round}`;
+        });
+    }
+    return css;
+}
+
+/**
+ * The window's print of a highlighted group (spec 114 §7): the dimmed and the
+ * faint sectors at full opacity, their fills mixed toward white (computed
+ * hexes) and their names lighter, so paper (even grey) shows the group.
+ */
+function printHighlightRules(scope: string, fills: readonly string[], style: FanStyle): string {
+    const T = fanPalette('print', style);
+    const s = `:is(${scope},[data-theme="dark"] ${scope})`;
+    const off = ':is(.evidence-dim,.evidence-faint)';
+    let css = `${s} :is(.fan-sector,.fan-focus)${off}{opacity:1!important}`
+        + `${s} ${off} :is(.fan-name,.fan-years,.fan-kekule){fill:${T.textLight}}`;
+    fills.forEach((c, i) => { css += `${s} ${off} .fc${i}{fill:${fanMixWhite(c, FAN_PRINT_DIM)}}`; });
+    // The patterns of the black-and-white style fade as their fills do.
+    css += `${s} ${off} .fan-pat{opacity:${fmt(1 - FAN_PRINT_DIM)}}`;
+    if (style === 'mono') css += `${s} .fan-hl-edge{stroke:${T.text}!important}`;
     return css;
 }
 
@@ -487,6 +693,7 @@ export function buildFanSvg(model: FanModel, opts: FanSvgOptions): string {
     const { esc } = opts;
     const ppu = opts.ppu && opts.ppu > 0 ? opts.ppu : 1;
     const mode: FanColorMode = opts.colorMode ?? 'gender';
+    const style: FanStyle = opts.style ?? 'color';
     const sizes = opts.sizes ?? fanScreenSizes(false);
     const measure = opts.measure ?? defaultFanMeasure;
     const uid = opts.uid ?? `fan${++uidCounter}`;
@@ -495,23 +702,46 @@ export function buildFanSvg(model: FanModel, opts: FanSvgOptions): string {
     const protect = (p: Person | null) => !!p && !!opts.protect && opts.protect(p);
     const embedded = !!opts.embedStyles;
     const embedTheme: FanTheme = opts.theme ?? 'light';
-    const rc: FanRodColors | null = mode === 'rod' ? fanRodColors(opts.rodIndex ?? lineagesOf(model.data)) : null;
+    const rc: FanRodAssignment | null = mode === 'rod' ? fanRodColorsOf(model, opts) : null;
     const marks = new Set(opts.marks ?? []);
+    const content: FanContent = opts.content ?? 'years';
+    // Names only: one pixel more for them (spec 118 §5).
+    const namesBoost = content === 'names' ? 1 : 0;
+    // A printed highlight (spec 114 §7): the line's sectors outlined over all, the rest toward white.
+    const hl = embedded ? fanDrawnHighlight(model, opts.highlight) : null;
+    const dimmed = (p: Person | null) => !!hl && !(p && hl.hit.has(p.id));
+    const hlEdges: string[] = [];
+    const hlEdge = (d: string) => {
+        if (hl) hlEdges.push(`<path class="fan-hl-edge" d="${d}"/>`);
+    };
 
     // Fill classes: one per distinct colour pair (light/dark) or embedded colour.
     const fillClass = new Map<string, number>();
     const fillsA: string[] = [];
     const fillsB: string[] = [];
-    const fillOf = (s: Parameters<typeof fanFill>[0]): string => {
-        const a = fanFill(s, mode, embedded ? embedTheme : 'light', rc);
-        const b = embedded ? a : fanFill(s, mode, 'dark', rc);
+    const defs: string[] = [];
+    // The black-and-white patterns: one <pattern> per kind drawn (spec 118 §8), a path over the fill.
+    const patsUsed = new Set<FanPatternId>();
+    const patId = (p: FanPatternId) => `${uid}p-${p}`;
+    let patOver = '';
+    const fillOf = (s: Parameters<typeof fanFillLook>[0], dim = false): string => {
+        const look = fanFillLook(s, mode, embedded ? embedTheme : 'light', rc, style);
+        let a = look.fill;
+        if (dim) a = fanMixWhite(a, FAN_PRINT_DIM);
+        const b = embedded ? a : fanFillLook(s, mode, 'dark', rc, style).fill;
         const k = `${a}${b}`;
         let i = fillClass.get(k);
         if (i == null) { i = fillsA.length; fillClass.set(k, i); fillsA.push(a); fillsB.push(b); }
+        patOver = '';
+        if (look.pattern) {
+            patsUsed.add(look.pattern);
+            patOver = `<path class="fan-pat" d="{d}" fill="url(#${patId(look.pattern)})" pointer-events="none"${dim ? ` opacity="${fmt(1 - FAN_PRINT_DIM)}"` : ''}/>`;
+        }
         return `fc${i}`;
     };
+    /** The pattern path of the fill just asked for (fillOf), over the path `d`. */
+    const patOf = (d: string) => patOver.replace('{d}', d);
 
-    const defs: string[] = [];
     const hw = 5 / ppu;
     defs.push(`<pattern id="${uid}h" width="${fmt(hw)}" height="${fmt(hw)}" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">`
         + `<line class="fan-hatch-line" x1="0" y1="0" x2="0" y2="${fmt(hw)}" stroke-width="${fmt(1.3 / ppu)}" stroke-opacity="0.3"/></pattern>`);
@@ -525,6 +755,15 @@ export function buildFanSvg(model: FanModel, opts: FanSvgOptions): string {
     };
     const labelOpts = { uid, defs, esc };
     const STROKE = 'stroke-width="1" vector-effect="non-scaling-stroke"';
+    // "Hide others" (spec 098 §11b): a sector outside the kept people is an empty outline in its place.
+    const keepOnly = opts.keepOnly ?? null;
+    let offCount = 0;
+    const off = (personId: PersonId | null): boolean => !!keepOnly && !(personId && (keepOnly.has(personId) || personId === model.focus.id));
+    const offSector = (key: string, d: string): string => {
+        offCount++;
+        return `<g class="fan-sector fan-sector--off" data-fan-off="${key}" aria-hidden="true" pointer-events="none">`
+            + `<path class="fan-empty-edge" d="${d}" fill="none" stroke-dasharray="4 3" ${STROKE}/></g>`;
+    };
 
     const wrap = (personId: PersonId | null, g: string) => {
         const href = personId && opts.linkFor ? opts.linkFor(personId) : null;
@@ -547,11 +786,74 @@ export function buildFanSvg(model: FanModel, opts: FanSvgOptions): string {
         };
     };
 
+    // ---- portraits (spec 118 §6)
+    const photoFilter = style === 'antique' ? 'sepia' : style === 'mono' ? 'grey' : null;
+    let photoFilterUsed = false;
+    let photoCount = 0;
+    /** A round photo (or its wait) centred at (cx, cy), radius r — fan units. */
+    const photoSvg = (ph: FanPortrait, cx: number, cy: number, r: number): string => {
+        const clip = `${uid}c${photoCount++}`;
+        const c = `cx="${fmt(cx)}" cy="${fmt(cy)}" r="${fmt(r)}"`;
+        defs.push(`<clipPath id="${clip}"><circle ${c}/></clipPath>`);
+        let out = '';
+        if (ph.href) {
+            if (photoFilter) photoFilterUsed = true;
+            const dpr = typeof globalThis.devicePixelRatio === 'number' && globalThis.devicePixelRatio > 0 ? globalThis.devicePixelRatio : 1;
+            const href = ph.preview && 2 * r * ppu * dpr <= PREVIEW_PX * 1.25 ? ph.preview : ph.href;
+            out += `<image ${imageAddrAttr(href, 'href')} x="${fmt(cx - r)}" y="${fmt(cy - r)}" width="${fmt(2 * r)}" height="${fmt(2 * r)}"`
+                + ` preserveAspectRatio="xMidYMid slice" clip-path="url(#${clip})"${photoFilter ? ` filter="url(#${uid}${photoFilter})"` : ''}/>`;
+        } else if (ph.loading) {
+            out += `<circle class="fan-photo-wait" ${c}/>`
+                + `<text class="fan-photo-initials" x="${fmt(cx)}" y="${fmt(cy + 0.28 * r)}" font-size="${fmt(0.8 * r)}" font-family="${SERIF}"`
+                + ` font-weight="600" text-anchor="middle">${esc(ph.initials)}</text>`;
+        }
+        // One slow veil for every photo on its way, in the window's phase (index.html, spec 116).
+        if (ph.loading) out += `<circle class="fan-photo-veil" ${c}/>`;
+        out += `<circle class="fan-photo-ring" ${c} fill="none" stroke-width="1.5" vector-effect="non-scaling-stroke"/>`;
+        const state = ph.loading ? ` data-img-state="${ph.href ? 'refresh' : 'loading'}"` : '';
+        return `<g class="fan-photo"${state} pointer-events="none">${out}</g>`;
+    };
+    const portraitMin = opts.portraitMinPx && opts.portraitMinPx > 0 ? opts.portraitMinPx : FAN_PORTRAIT_MIN_PX;
+    /** Note a portrait drawn (`svg`) for its person and give the drawing back. */
+    const drawn = (p: Person, ph: FanPortrait, svg: string): string => {
+        opts.onPortrait?.(p, ph);
+        return svg;
+    };
+    /**
+     * The portrait of a person in a sector of any ring (spec 118 K2.7, K2.8):
+     * a circle at the sector's inner edge, at the angle of its text, which
+     * moves outward past it. Null where there is none or it would be smaller
+     * than `portraitMin` at this scale — the photo is not even asked for then.
+     */
+    const portraitOf = (p: Person, s: { r1: number; r2: number; lo: number; hi: number }): { box: (b: FanLabelBox) => FanLabelBox; svg: (b: FanLabelBox) => string } | null => {
+        if (!opts.portrait || protect(p)) return null;
+        const w = s.r2 - s.r1;
+        const dU = Math.min(0.5 * w, 0.62 * rad(s.hi - s.lo) * (s.r1 + w / 3), PORTRAIT_MAX_U);
+        const dPx = dU * ppu;
+        if (dPx < portraitMin) return null;
+        const ph = opts.portrait(p);
+        if (!ph) return null;
+        const shift = dPx + PORTRAIT_GAP_PX;
+        return {
+            box: b => b.curved
+                ? { ...b, rc: b.rc + shift / 2 / ppu, cross: b.cross - shift }
+                : { ...b, rc: b.rc + shift / 2 / ppu, len: b.len - shift },
+            // `b` is the box the portrait made: the photo stands where its room began.
+            svg: b => {
+                const inner = b.rc * ppu - (b.curved ? b.cross : b.len) / 2 - shift;
+                const [cx, cy] = pt((inner + dPx / 2) / ppu, b.anchor);
+                return drawn(p, ph, photoSvg(ph, cx, cy, dU / 2));
+            },
+        };
+    };
+
     // ---- ancestors
     for (const s of model.sectors) {
         const d = fanWedgePath(s.r1, s.r2, s.lo, s.hi);
         if (!s.person) {
             if (!opts.editable) continue;
+            // A missing parent of someone hidden: no "+" either.
+            if (off(s.childId)) { body.push(offSector(s.key, d)); continue; }
             let plus = '';
             if (withLabels && inView(s)) {
                 const b = fanLabelBox(s, ppu);
@@ -569,8 +871,11 @@ export function buildFanSvg(model: FanModel, opts: FanSvgOptions): string {
             continue;
         }
         const p = s.person;
+        if (off(p.id)) { body.push(offSector(s.key, d)); continue; }
         const prot = protect(p);
-        const fc = fillOf({ kind: 'anc', person: p, generation: s.generation, ahnentafel: s.ahnentafel });
+        const dim = dimmed(p);
+        const fc = fillOf({ kind: 'anc', person: p, generation: s.generation, ahnentafel: s.ahnentafel }, dim);
+        if (hl && !dim) hlEdge(d);
         const nonBio = s.relType ? ' fan-nonbio' : '';
         const rep = s.repeatOf != null;
         const extra: string[] = [];
@@ -581,16 +886,22 @@ export function buildFanSvg(model: FanModel, opts: FanSvgOptions): string {
         if (withLabels && inView(s)) {
             const k = kekuleSvg(s);
             kek = k.svg;
-            const fit = fitFanSectorLabel(p, s, ppu, {
-                base: fanBaseSize(sizes, 'anc', s.generation), min: sizes.min, yearsDrop: sizes.yearsDrop,
-                protect: prot, repeat: rep, measure,
-            }, k.box);
-            if (fit) label = fanLabelSvg(fit.label, fit.box, ppu, labelOpts);
+            const lopts = {
+                base: fanBaseSize(sizes, 'anc', s.generation) + namesBoost, min: sizes.min, yearsDrop: sizes.yearsDrop,
+                protect: prot, repeat: rep, content, measure, floor: opts.textFloor,
+            };
+            // The text comes first (K2.8): a portrait only where the label says beside it
+            // just what it says without one; else the sector as without portraits.
+            const por = portraitOf(p, s);
+            const fit = fitFanSectorLabel(p, s, ppu, lopts, k.box);
+            const pfit = por && fit ? fitFanSectorLabel(p, s, ppu, lopts, b => por.box(k.box(b))) : null;
+            if (por && pfit && sameFanText(pfit.label, fit!.label)) label = por.svg(pfit.box) + fanLabelSvg(pfit.label, pfit.box, ppu, labelOpts);
+            else if (fit) label = fanLabelSvg(fit.label, fit.box, ppu, labelOpts);
         }
         if (marks.has(s.key)) over.push(`<path class="fan-mark" d="${d}" fill="none" stroke-width="3" vector-effect="non-scaling-stroke" pointer-events="none"/>`);
-        body.push(wrap(p.id, `<g class="fan-sector ${p.gender}${nonBio}${rep ? ' fan-repeat' : ''}" data-fan-key="${s.key}" data-fan-kind="anc"`
+        body.push(wrap(p.id, `<g class="fan-sector ${p.gender}${nonBio}${rep ? ' fan-repeat' : ''}${dim ? ' fan-hl-dim' : ''}" data-fan-key="${s.key}" data-fan-kind="anc"`
             + ` data-fan-ahnentafel="${s.ahnentafel}" data-fan-person="${esc(p.id)}"${rep ? ` data-fan-repeat-of="a${s.repeatOf}"` : ''}>`
-            + `<path class="fan-fill ${fc}" d="${d}" ${STROKE}/>`
+            + `<path class="fan-fill ${fc}" d="${d}" ${STROKE}/>` + patOf(d)
             + (rep ? `<path class="fan-hatch" d="${d}" fill="url(#${uid}h)" pointer-events="none"/>` : '')
             + (nonBio ? `<path class="fan-nonbio-edge" d="${d}" fill="none" stroke-dasharray="4 3" ${STROKE} pointer-events="none"/>` : '')
             + label + kek
@@ -602,18 +913,21 @@ export function buildFanSvg(model: FanModel, opts: FanSvgOptions): string {
         const d = fanWedgePath(s.r1, s.r2, s.lo, s.hi);
         const p = s.person;
         const rep = s.repeatOfKey != null;
+        if (off(p?.id ?? null)) { body.push(offSector(s.key, d)); continue; }
         if (marks.has(s.key)) over.push(`<path class="fan-mark" d="${d}" fill="none" stroke-width="3" vector-effect="non-scaling-stroke" pointer-events="none"/>`);
         if (s.kind === 'partner' && !p) {
             let label = '';
             if (withLabels && inView(s)) {
-                const box = fanLabelBox(s, ppu);
-                const fs = Math.max(sizes.min, Math.min(10, box.cross / 1.1));
-                if (box.curved && box.cross >= sizes.min && measure(strings.fan.unknownPartner, fs, false) <= box.len) {
-                    label = fanLabelSvg({ rows: [{ text: strings.fan.unknownPartner, fs, bold: false }], level: 4 }, box, ppu, labelOpts);
+                for (const box of fanBandLabelBoxes(s, ppu)) {
+                    const fs = Math.max(sizes.min, Math.min(10, box.cross / 1.1));
+                    if (box.cross >= sizes.min && measure(strings.fan.unknownPartner, fs, false) <= box.len) {
+                        label = fanLabelSvg({ rows: [{ text: strings.fan.unknownPartner, fs, bold: false }], level: 4 }, box, ppu, labelOpts);
+                        break;
+                    }
                 }
             }
-            body.push(`<g class="fan-sector unknown fan-partner fan-unknown-partner" data-fan-key="${s.key}" data-fan-kind="partner">`
-                + `<path class="fan-fill ${fillOf({ kind: 'partner', person: null })}" d="${d}" ${STROKE}/>`
+            body.push(`<g class="fan-sector unknown fan-partner fan-unknown-partner${hl ? ' fan-hl-dim' : ''}" data-fan-key="${s.key}" data-fan-kind="partner">`
+                + `<path class="fan-fill ${fillOf({ kind: 'partner', person: null }, !!hl)}" d="${d}" ${STROKE}/>` + patOf(d)
                 + `<path class="fan-hatch" d="${d}" fill="url(#${uid}h)" pointer-events="none"/>`
                 + label
                 + `<title>${esc(strings.fan.unknownPartner)}</title></g>`);
@@ -621,34 +935,60 @@ export function buildFanSvg(model: FanModel, opts: FanSvgOptions): string {
         }
         if (!p) continue;
         const prot = protect(p);
-        const fc = fillOf({ kind: s.kind, person: p });
+        const dim = dimmed(p);
+        const fc = fillOf({ kind: s.kind, person: p }, dim);
+        if (hl && !dim) hlEdge(d);
         const extra: string[] = [];
         if (s.kind === 'partner') extra.push(strings.fan.partner);
         if (rep) extra.push(strings.fan.repeatsShownBefore);
         let label = '';
         if (withLabels && inView(s)) {
-            const box = fanLabelBox(s, ppu);
+            // The text comes first (K2.7, K2.8): a portrait only where the label says beside it
+            // just what it says without one; else the sector as without portraits.
+            const por = portraitOf(p, s);
             if (s.kind === 'partner') {
-                // A thin band: one light row along the arc, the name or the surname.
-                if (box.curved && box.cross >= sizes.min) {
-                    const fs = Math.max(sizes.min, Math.min(10, box.cross / 1.1));
-                    const lab = fitFanLabel(p, { ...box, cross: fs * 1.18 }, { base: fs, min: fs, protect: prot, repeat: rep, measure });
-                    if (lab && lab.level >= 4) {
-                        label = fanLabelSvg({ rows: lab.rows.slice(0, 1).map(r => ({ ...r, bold: false })), level: lab.level }, box, ppu, labelOpts);
+                // A thin band: one light row, the name or the surname, along the arc, or along the
+                // radius where that says more (a narrow band zoomed in, 1201).
+                // A file read by zooming in (1129): a band too thin for the minimum still names the partner, smaller.
+                const row = (b: FanLabelBox, lo = sizes.min): FanLabel | null => {
+                    if (b.cross < lo) return null;
+                    const fs = Math.max(lo, Math.min(10, b.cross / 1.1));
+                    const lab = fitFanLabel(p, { ...b, cross: fs * 1.18 }, { base: fs, min: fs, protect: prot, repeat: rep, measure });
+                    return lab && lab.level >= 4
+                        ? { rows: lab.rows.slice(0, 1).map(r => ({ ...r, bold: false })), level: lab.level }
+                        : null;
+                };
+                const best = (lo?: number): { label: FanLabel; box: FanLabelBox } | null => {
+                    let out: { label: FanLabel; box: FanLabelBox } | null = null;
+                    for (const b of fanBandLabelBoxes(s, ppu)) {
+                        const l = row(b, lo);
+                        if (l && (!out || l.level < out.label.level)) out = { label: l, box: b };
                     }
-                }
+                    return out;
+                };
+                const found = best() ?? (opts.textFloor != null && opts.textFloor < sizes.min ? best(opts.textFloor) : null);
+                const plain = found?.label ?? null;
+                const box = found?.box;
+                const pbox = por && plain && box ? por.box(box) : null;
+                const prow = pbox ? row(pbox) : null;
+                if (por && pbox && prow && sameFanText(prow, plain!)) label = por.svg(pbox) + fanLabelSvg(prow, pbox, ppu, labelOpts);
+                else if (plain && box) label = fanLabelSvg(plain, box, ppu, labelOpts);
             } else {
-                const fit = fitFanSectorLabel(p, s, ppu, {
-                    base: fanBaseSize(sizes, 'desc', s.depth), min: sizes.min, yearsDrop: sizes.yearsDrop,
-                    protect: prot, repeat: rep, measure,
-                });
-                if (fit) label = fanLabelSvg(fit.label, fit.box, ppu, labelOpts);
+                // A thinner ring than the ancestors': its whole width before nothing (157 P1).
+                const lopts = {
+                    base: fanBaseSize(sizes, 'desc', s.depth) + namesBoost, min: sizes.min, yearsDrop: sizes.yearsDrop,
+                    protect: prot, repeat: rep, content, measure, floor: opts.textFloor, wholeRing: true,
+                };
+                const fit = fitFanSectorLabel(p, s, ppu, lopts);
+                const pfit = por && fit ? fitFanSectorLabel(p, s, ppu, lopts, por.box) : null;
+                if (por && pfit && sameFanText(pfit.label, fit!.label)) label = por.svg(pfit.box) + fanLabelSvg(pfit.label, pfit.box, ppu, labelOpts);
+                else if (fit) label = fanLabelSvg(fit.label, fit.box, ppu, labelOpts);
             }
         }
         const kindCls = s.kind === 'partner' ? ' fan-partner' : ' fan-desc';
-        body.push(wrap(p.id, `<g class="fan-sector ${p.gender}${kindCls}${rep ? ' fan-repeat' : ''}" data-fan-key="${s.key}" data-fan-kind="${s.kind}"`
+        body.push(wrap(p.id, `<g class="fan-sector ${p.gender}${kindCls}${rep ? ' fan-repeat' : ''}${dim ? ' fan-hl-dim' : ''}" data-fan-key="${s.key}" data-fan-kind="${s.kind}"`
             + ` data-fan-person="${esc(p.id)}"${rep ? ` data-fan-repeat-of="${s.repeatOfKey}"` : ''}>`
-            + `<path class="fan-fill ${fc}" d="${d}" ${STROKE}/>`
+            + `<path class="fan-fill ${fc}" d="${d}" ${STROKE}/>` + patOf(d)
             + (rep ? `<path class="fan-hatch" d="${d}" fill="url(#${uid}h)" pointer-events="none"/>` : '')
             + label
             + `<title>${esc(sectorTitle(p, { protect: prot, extra }))}</title></g>`));
@@ -658,43 +998,94 @@ export function buildFanSvg(model: FanModel, opts: FanSvgOptions): string {
     const f = model.focus;
     const fprot = protect(f);
     let flabel = '';
-    if (withLabels) {
+    if (opts.blankFocus) {
+        // "Leave out the living" (spec 151 P2): the centre's place kept, nothing of the person drawn.
+        offCount++;
+        body.push('<g class="fan-focus fan-focus--off" data-fan-key="f" data-fan-kind="focus" aria-hidden="true" pointer-events="none">'
+            + `<circle class="fan-empty-edge" cx="0" cy="0" r="${FOCUS_R}" fill="none" stroke-dasharray="4 3" ${STROKE}/></g>`);
+    } else if (withLabels) {
         const back = opts.focusBack;
-        const box: FanLabelBox = {
+        const fbox = (len: number, cross: number): FanLabelBox => ({
             curved: false, anchor: 0, aspan: 0, upper: false, mid: 0, rc: 0,
-            len: FOCUS_R * 1.7 * ppu - 6, cross: FOCUS_R * 1.25 * ppu - (back ? 14 : 0),
-        };
-        const fit = fitFanLabel(f, box, { base: sizes.focus, min: sizes.min, yearsDrop: sizes.yearsDrop, protect: fprot, measure });
+            len: FOCUS_R * len * ppu - 6, cross: FOCUS_R * cross * ppu - (back ? 14 : 0),
+        });
+        const fopts = { base: sizes.focus + namesBoost, min: sizes.min, yearsDrop: sizes.yearsDrop, protect: fprot, content, measure };
+        // The portrait (spec 118 §6) in the disc's upper part, the text below it — while the text
+        // keeps step 6 or better; else the disc as without it.
+        const fph = opts.portrait && !fprot ? opts.portrait(f) : null;
+        const photoR = FOCUS_PHOTO_R * FOCUS_R;
+        let photo = '';
+        let box = fbox(1.7, 1.25);
+        let fit: ReturnType<typeof fitFanLabel> = null;
+        if (fph && 2 * photoR * ppu >= portraitMin) {
+            const pbox = fbox(1.55, 0.62);
+            const pfit = fitFanLabel(f, pbox, fopts);
+            if (pfit && pfit.level <= 6) {
+                photo = drawn(f, fph, photoSvg(fph, 0, FOCUS_PHOTO_Y * FOCUS_R, photoR));
+                box = pbox;
+                fit = pfit;
+            }
+        }
+        if (!photo) fit = fitFanLabel(f, box, fopts);
         // A cut surname or the initials name the focus worse than the given name below;
         // the given name with the surname's initial stays (1101).
         const lab = fit && (fit.level < 7 || fprot || !f.firstName) ? fit : null;
         const rows: Array<{ text: string; fs: number; bold: boolean; cls?: string }> = lab
             ? lab.rows.slice()
-            : [{ text: fprot ? strings.fan.living : (f.firstName || shownNameFull(f)), fs: sizes.min, bold: true }];
+            : fanFocusFallbackRows(fprot ? strings.fan.living : (f.firstName || shownNameFull(f)), box, sizes.min, measure);
         if (back) rows.push({ text: back.row, fs: Math.max(sizes.min, 11), bold: true, cls: 'fan-name fan-back' });
-        flabel = fanCenteredRowsSvg(rows, ppu, esc);
+        const text = fanCenteredRowsSvg(rows, ppu, esc);
+        flabel = photo ? `${photo}<g transform="translate(0 ${fmt(FOCUS_TEXT_Y * FOCUS_R)})">${text}</g>` : text;
     }
-    const ftitle = `#1 · ${sectorTitle(f, { protect: fprot, extra: [] })}${opts.focusBack ? ` · ${opts.focusBack.title}` : ''}`;
-    body.push(wrap(null, `<g class="fan-focus ${f.gender}" data-fan-key="f" data-fan-kind="focus" data-fan-person="${esc(f.id)}">`
-        + `<circle class="fan-focus-disc" cx="0" cy="0" r="${FOCUS_R}" stroke-width="2" vector-effect="non-scaling-stroke"/>`
-        + flabel
-        + `<title>${esc(ftitle)}</title></g>`));
+    if (!opts.blankFocus) {
+        const ftitle = `#1 · ${sectorTitle(f, { protect: fprot, extra: [] })}${opts.focusBack ? ` · ${opts.focusBack.title}` : ''}`;
+        const fdim = dimmed(f);
+        if (hl && !fdim) hlEdges.push(`<circle class="fan-hl-edge" cx="0" cy="0" r="${FOCUS_R}"/>`);
+        body.push(wrap(null, `<g class="fan-focus ${f.gender}${fdim ? ' fan-hl-dim' : ''}" data-fan-key="f" data-fan-kind="focus" data-fan-person="${esc(f.id)}">`
+            + `<circle class="fan-focus-disc" cx="0" cy="0" r="${FOCUS_R}" stroke-width="2" vector-effect="non-scaling-stroke"/>`
+            + flabel
+            + `<title>${esc(ftitle)}</title></g>`));
+    }
+
+    for (const p of patsUsed) defs.push(fanPatternDef(patId(p), p, ppu));
+    // The photos in the antique style sepia, in black and white grey (spec 118 §6).
+    if (photoFilterUsed && photoFilter === 'sepia') {
+        defs.push(`<filter id="${uid}sepia" color-interpolation-filters="sRGB"><feColorMatrix type="matrix"`
+            + ` values="0.393 0.769 0.189 0 0 0.349 0.686 0.168 0 0 0.272 0.534 0.131 0 0 0 0 0 1 0"/></filter>`);
+    } else if (photoFilterUsed && photoFilter === 'grey') {
+        defs.push(`<filter id="${uid}grey" color-interpolation-filters="sRGB"><feColorMatrix type="saturate" values="0"/></filter>`);
+    }
 
     // ---- styles
     const scope = `#${uid}`;
+    // Black and white: the names over a pattern carry a halo of their sector's fill (3 px).
+    const halo = style === 'mono' ? 3 / ppu : 0;
+    const pats = patsUsed.size > 0;
+    // The photo rules only where a portrait (or its wait) is drawn: a drawing without one stays as it was.
+    const photos = photoCount > 0;
+    // The empty outlines' colour: editable (the "+" slots) or sectors hidden by "Hide others".
+    const edges = opts.editable || offCount > 0;
     let css: string;
     if (embedded) {
-        css = themeRules(scope, FAN_PALETTES[embedTheme], fillsA, opts.editable);
+        const T = fanPalette(embedTheme, style);
+        css = themeRules(scope, T, fillsA, edges, halo, pats, photos);
+        if (hl) {
+            css += `${scope} .fan-hl-dim :is(.fan-name,.fan-years,.fan-kekule){fill:${T.textLight}}`
+                + `${scope} .fan-hl-edge{fill:none;stroke:${style === 'mono' ? T.text : FAN_PRINT_EDGE};stroke-width:${fmt(2.5 / ppu)};`
+                + `stroke-dasharray:${fmt(5 / ppu)} ${fmt(3 / ppu)};stroke-linejoin:round}`;
+        }
     } else {
-        css = themeRules(scope, FAN_PALETTES.light, fillsA, opts.editable)
-            + themeRules(`[data-theme="dark"] ${scope}`, FAN_PALETTES.dark, fillsB, opts.editable)
-            + `@media print{${themeRules(`[data-theme="dark"] ${scope}`, FAN_PALETTES.print, fillsA, opts.editable)}}`;
+        css = themeRules(scope, fanPalette('light', style), fillsA, edges, halo, pats, photos)
+            + themeRules(`[data-theme="dark"] ${scope}`, fanPalette('dark', style), fillsB, edges, halo, pats, photos)
+            + `@media print{${themeRules(`[data-theme="dark"] ${scope}`, fanPalette('print', style), fillsA, edges, halo, pats, photos)}`
+            + (opts.printHighlight ? printHighlightRules(scope, fillsA, style) : '') + '}';
     }
     css += `${scope} text{pointer-events:none}`;
 
     const vb = `${fmt(view.x)} ${fmt(view.y)} ${fmt(view.w)} ${fmt(view.h)}`;
-    return `<svg class="fan-svg" id="${uid}" xmlns="http://www.w3.org/2000/svg" viewBox="${vb}" data-fan-shape="${model.shape}" role="img" font-family="${SANS}">`
-        + `<style>${css}</style><defs>${defs.join('')}</defs>${body.join('')}${over.join('')}</svg>`;
+    return `<svg class="fan-svg" id="${uid}" xmlns="http://www.w3.org/2000/svg" viewBox="${vb}" data-fan-shape="${model.shape}" data-fan-style="${style}" role="img" font-family="${fontOf(style)}">`
+        + `<style>${css}</style><defs>${defs.join('')}</defs>${body.join('')}${over.join('')}`
+        + (hlEdges.length ? `<g class="fan-hl-layer" pointer-events="none">${hlEdges.join('')}</g>` : '') + '</svg>';
 }
 
 // ==================== FAN POSTER ====================
@@ -738,6 +1129,16 @@ const POSTER_LEGEND_ROW = 22;
 const POSTER_GAP = 16;
 
 /**
+ * The smallest name in a fan poster saved as an SVG file (poster px, 1129):
+ * a file is read by zooming in, so a sector too narrow for the print minimum
+ * (6 pt) still carries its name, down to one poster pixel (0.26 mm at the
+ * poster's print scale; one screen pixel at 100 %, read at ~8× zoom) — the
+ * outer rings of a ten-ring half fan are 3.9 px across. Print, the PNG and
+ * the preview keep the minimum.
+ */
+export const FAN_SVG_TEXT_FLOOR_PX = 1;
+
+/**
  * Fan units → poster px: at least 1, more when the outer ring would leave no
  * room for even the smallest print text (at most 3×).
  */
@@ -749,14 +1150,112 @@ function posterScale(model: FanModel): number {
     return Math.max(1, Math.min(3, 12 / arc));
 }
 
-interface PosterLegendItem { text: string; color?: string; color2?: string; hatch?: boolean }
+export interface PosterLegendItem {
+    text: string;
+    color?: string;
+    color2?: string;
+    /** Black and white: the patterns over the swatch (and its second half). */
+    pattern?: FanPatternId;
+    pattern2?: FanPatternId;
+    hatch?: boolean;
+    /** The highlighted family line (spec 114 §7): bold and underlined, as the screen's pressed row. */
+    strong?: boolean;
+}
 
-function posterLegendItems(model: FanModel, mode: FanColorMode, rodIndex?: LineageIndex): PosterLegendItem[] {
-    const rc = mode === 'rod' ? fanRodColors(rodIndex ?? lineagesOf(model.data)) : null;
-    const items: PosterLegendItem[] = fanLegend(model, mode, 'print', rc)
-        .map(i => ({ text: i.who ? `${i.label} · ${i.who}` : i.label, color: i.color, color2: i.color2 }));
-    if (fanHasRepeats(model)) items.push({ text: strings.fan.legendRepeats, hatch: true });
-    return items;
+/** A part of the poster's legend on rows of its own: a side's lines after its heading, or the rest. */
+export interface PosterLegendPart {
+    head?: string;
+    /** The part's rows start after the headings' column. */
+    indent: boolean;
+    items: PosterLegendItem[];
+}
+
+type PosterRodOptions = Pick<FanSvgOptions, 'rodColors' | 'rodIndex' | 'highlight' | 'style'>;
+
+/** Width of the headings' column of the legend (spec 114 §7: 112 px and a 14 px gap). */
+const POSTER_LEGEND_HEAD_W = 126;
+
+/**
+ * The poster's legend: one part in the sex and line modes; by family lines a
+ * part per side with its heading (spec 114 §7), then "Other" (or "no family
+ * line") and the repeats on a row of their own. In the main-lines scope
+ * (spec 118 §3) "Other lines (N) · M×" in grey stands for the grey lines.
+ */
+function posterLegendParts(model: FanModel, mode: FanColorMode, opts: PosterRodOptions, theme: FanTheme = 'print'): PosterLegendPart[] {
+    const S = strings.fan;
+    const style = opts.style ?? 'color';
+    const pats = (i: { pattern?: FanPatternId; pattern2?: FanPatternId }) =>
+        ({ ...(i.pattern ? { pattern: i.pattern } : {}), ...(i.pattern2 ? { pattern2: i.pattern2 } : {}) });
+    const repeats: PosterLegendItem[] = fanHasRepeats(model) ? [{ text: S.legendRepeats, hatch: true }] : [];
+    if (mode !== 'rod') {
+        const items: PosterLegendItem[] = fanLegend(model, mode, theme, null, style)
+            .map(i => ({ text: i.who ? `${i.label} · ${i.who}` : i.label, color: i.color, color2: i.color2, ...pats(i) }));
+        return [{ indent: false, items: [...items, ...repeats] }];
+    }
+    const rc = fanRodColorsOf(model, opts);
+    const hl = fanDrawnHighlight(model, opts.highlight);
+    // A copy of the data (the living hidden) names each line as the copy does.
+    const legend = fanRodLegend(rc, theme, rc.index.data !== model.data ? copyRodLabeler(model, rc.index) : undefined, style);
+    const heads: Record<FanRodGroup, string> = { P: S.legendFatherSide, M: S.legendMotherSide, D: S.legendDescendants };
+    const parts: PosterLegendPart[] = legend.groups.map(g => ({
+        head: heads[g.group], indent: true,
+        items: g.items.map(i => ({ text: `${i.label} · ${i.who}`, color: i.color, ...pats(i), ...(hl?.rodId === i.key ? { strong: true } : {}) })),
+    }));
+    const grey = fanPalette(theme, style).grey;
+    const rest: PosterLegendItem[] = [];
+    if (legend.otherRods) {
+        const strong = !!hl && legend.other.some(i => i.key === hl.rodId);
+        rest.push(legend.grey
+            ? { text: `${S.legendOtherGrey(legend.otherRods)} · ${legend.otherPeople}×`, color: grey, ...(strong ? { strong } : {}) }
+            : { text: `${S.legendOther(legend.otherRods)} · ${legend.otherPeople}×`, ...fanRodOtherSwatch(legend.other), ...(strong ? { strong } : {}) });
+    } else if (legend.noRod) rest.push({ text: `${S.legendNoRod} · ${legend.noRod}×`, color: grey });
+    rest.push(...repeats);
+    if (rest.length) parts.push({ indent: parts.length > 0, items: rest });
+    return parts;
+}
+
+/**
+ * The legend of a fan drawn in a page (the person page, 1. 12. 2026): the
+ * poster's parts (a side's lines after its heading, then the rest) in the
+ * colours of `theme`. `rodIndex`: the tree's lines when the fan's data is a
+ * reduced copy; each line named as the copy names it.
+ */
+export function fanLegendParts(model: FanModel, mode: FanColorMode, theme: FanTheme, rodIndex?: LineageIndex): PosterLegendPart[] {
+    return posterLegendParts(model, mode, rodIndex ? { rodIndex } : {}, theme);
+}
+
+/**
+ * The names of the lines of a poster drawn from a copy of the data (the
+ * living hidden): each line named as the copy names it (through a drawn
+ * member), so a hidden surname never reaches the poster.
+ */
+function copyRodLabeler(model: FanModel, index: LineageIndex): (id: RodId) => string {
+    const own = lineagesOf(model.data);
+    const ownLabels = rodLabels(own);
+    const drawn = [model.focus, ...model.sectors.map(s => s.person), ...model.desc.map(s => s.person)];
+    return (id: RodId): string => {
+        for (const p of drawn) {
+            if (!p || rodOf(index, p.id) !== id) continue;
+            const r = rodOf(own, p.id);
+            if (r) return ownLabels.get(r) ?? '–';
+        }
+        return '–';
+    };
+}
+
+/** The highlighted line's name for the subtitle: as the drawing's data names it, through a drawn member. */
+function highlightLabel(model: FanModel, hl: FanHighlight): string {
+    const own = lineagesOf(model.data);
+    const drawn = [model.focus, ...model.sectors.map(s => s.person), ...model.desc.map(s => s.person)];
+    const p = drawn.find(x => !!x && hl.hit.has(x.id));
+    const r = p ? rodOf(own, p.id) : null;
+    return (r && rodLabels(own).get(r)) || '–';
+}
+
+/** A row of the poster's legend: a part's heading (its first row) and its items placed from the left. */
+interface PosterLegendRow {
+    head?: string;
+    cells: Array<{ item: PosterLegendItem; x: number; w: number }>;
 }
 
 interface PosterLayout {
@@ -765,48 +1264,90 @@ interface PosterLayout {
     scale: number;
     header: { x: number; y: number; w: number; h: number };
     fan: { x: number; y: number; w: number; h: number };
-    legend: { x: number; y: number; w: number; h: number; rows: Array<Array<{ item: PosterLegendItem; x: number; w: number }>> };
+    legend: { x: number; y: number; w: number; h: number; rows: PosterLegendRow[] };
     footer: number;
     title: string;
     subtitle: string;
 }
 
-function posterLayout(model: FanModel, mode: FanColorMode, hasFooter: boolean, measure: FanMeasure, rodIndex?: LineageIndex,
-    protect?: (p: Person) => boolean): PosterLayout {
-    const s = posterScale(model);
-    const b = model.bounds;
+/**
+ * The model as the poster's title, subtitle and legend see it under "Hide
+ * others" (spec 098 §11b): the people outside the kept set (the focus always
+ * kept) left out, so no name or count of theirs reaches the text around the
+ * fan. The drawing itself keeps their places as outlines (buildFanSvg).
+ */
+function keptFanModel(model: FanModel, keepOnly: ReadonlySet<PersonId> | null | undefined): FanModel {
+    if (!keepOnly) return model;
+    const kept = (p: Person | null) => !!p && (p.id === model.focus.id || keepOnly.has(p.id));
+    return {
+        ...model,
+        sectors: model.sectors.map(s => {
+            if (kept(s.person)) return s;
+            const { repeatOf: _r, ...rest } = s;
+            return { ...rest, person: null };
+        }),
+        desc: model.desc.map(s => {
+            if (kept(s.person)) return s;
+            const { repeatOfKey: _r, ...rest } = s;
+            return { ...rest, person: null };
+        }),
+    };
+}
+
+/** A line assignment counted over the kept people only (their slots as drawn): the lines of hidden people leave the legend. */
+function keptRodAssignment(a: FanRodAssignment, kept: FanModel): FanRodAssignment {
+    const { rods, noRod } = fanRodSides(kept, a.index);
+    return { ...a, noRod, rods: a.rods.filter(r => rods.has(r.id)).map(r => ({ ...r, count: rods.get(r.id)!.count })) };
+}
+
+function posterLayout(full: FanModel, mode: FanColorMode, meta: PosterFooterMeta, measure: FanMeasure,
+    rods: PosterRodOptions, protect?: (p: Person) => boolean, keepOnly?: ReadonlySet<PersonId> | null, blankFocus = false): PosterLayout {
+    const s = posterScale(full);
+    const b = full.bounds;
     const fanW = b.w * s, fanH = b.h * s;
     const S = strings.fan;
-    const title = S.posterTitle(protect?.(model.focus) ? S.living : shownName(model.focus), model.shape === 'two');
-    const subtitle = [
+    // The family lines' colours once for the subtitle and the legend (as the drawing has them).
+    if (mode === 'rod') rods = { ...rods, rodColors: fanRodColorsOf(full, rods) };
+    // The text around the fan names and counts only the people it draws (spec 098 §11b).
+    const model = keptFanModel(full, keepOnly);
+    if (model !== full && rods.rodColors) rods = { ...rods, rodColors: keptRodAssignment(rods.rodColors, model) };
+    // A focus left out (spec 151 P2): the title names what is shown, not whose fan it is.
+    const title = blankFocus ? S.posterTitleNoName(model.shape === 'two')
+        : S.posterTitle(protect?.(model.focus) ? S.living : shownName(model.focus), model.shape === 'two');
+    const subtitleParts = [
         S.posterGenerations(model.generations, model.shape === 'two' ? model.descGenerations : null),
         S.posterShape[model.shape],
-        S.posterColors[mode],
-    ].join(' · ');
+        mode === 'rod' && rods.rodColors?.main ? S.posterColorsMain : S.posterColors[mode],
+    ];
+    const hl = fanDrawnHighlight(model, rods.highlight);
+    if (hl) subtitleParts.push(S.posterHighlighted(highlightLabel(model, hl)));
+    const subtitle = subtitleParts.join(' · ');
     const titleW = Math.max(measure(title, POSTER_TITLE_FS, true), measure(subtitle, POSTER_SUB_FS, false));
     const contentW = Math.max(fanW, Math.min(titleW, 1600));
     const width = contentW + POSTER_PADDING * 2;
     const headerH = POSTER_TITLE_FS * 1.2 + 8 + POSTER_SUB_FS * 1.3;
 
-    // Legend: one row, wrapping when the poster is narrow.
-    const items = posterLegendItems(model, mode, rodIndex);
-    const rows: PosterLayout['legend']['rows'] = [];
-    let row: PosterLayout['legend']['rows'][number] = [];
-    let x = 0;
-    for (const item of items) {
-        const w = 14 + 6 + measure(item.text, POSTER_LEGEND_FS, false) + 18;
-        if (row.length && x + w > contentW) { rows.push(row); row = []; x = 0; }
-        row.push({ item, x, w });
-        x += w;
+    // Legend: a part per row (by family lines a side after its heading), wrapping when the poster is narrow.
+    const rows: PosterLegendRow[] = [];
+    for (const part of posterLegendParts(model, mode, rods)) {
+        const x0 = part.indent ? POSTER_LEGEND_HEAD_W : 0;
+        let row: PosterLegendRow = { ...(part.head ? { head: part.head } : {}), cells: [] };
+        let x = x0;
+        for (const item of part.items) {
+            const w = 14 + 6 + measure(item.text, POSTER_LEGEND_FS, !!item.strong) + 18;
+            if (row.cells.length && x + w > contentW) { rows.push(row); row = { cells: [] }; x = x0; }
+            row.cells.push({ item, x, w });
+            x += w;
+        }
+        if (row.cells.length) rows.push(row);
     }
-    if (row.length) rows.push(row);
     const legendH = rows.length * POSTER_LEGEND_ROW;
 
     const header = { x: POSTER_PADDING, y: POSTER_PADDING, w: Math.min(titleW, contentW), h: headerH };
     const fan = { x: POSTER_PADDING + (contentW - fanW) / 2, y: POSTER_PADDING + headerH + POSTER_GAP, w: fanW, h: fanH };
-    const legendW = rows.reduce((m, r) => Math.max(m, r[r.length - 1].x + r[r.length - 1].w), 0);
+    const legendW = rows.reduce((m, r) => Math.max(m, r.cells[r.cells.length - 1].x + r.cells[r.cells.length - 1].w), 0);
     const legend = { x: POSTER_PADDING, y: fan.y + fanH + POSTER_GAP, w: legendW, h: legendH, rows };
-    const footer = hasFooter ? FOOTER_HEIGHT : 0;
+    const footer = posterFooterHeight(meta, width);
     const height = legend.y + legendH + POSTER_PADDING + footer;
     return { width, height, scale: s, header, fan, legend, footer, title, subtitle };
 }
@@ -842,12 +1383,12 @@ function posterOccupancy(model: FanModel, L: PosterLayout): FanOccupancy {
 
 /**
  * Poster-space geometry for a fan chart of the model's shape: total pixel
- * size (header, fan, legend, optional footer) and a content predicate for
- * tile skipping.
+ * size (header, fan, legend, the footer `meta` gives) and a content predicate
+ * for tile skipping.
  */
-export function fanPosterGeometry(model: FanModel, hasFooter: boolean,
-    opts?: Pick<FanSvgOptions, 'colorMode' | 'measure' | 'rodIndex' | 'protect'>): FanPosterGeometry {
-    const L = posterLayout(model, opts?.colorMode ?? 'gender', hasFooter, opts?.measure ?? defaultFanMeasure, opts?.rodIndex, opts?.protect);
+export function fanPosterGeometry(model: FanModel, meta: PosterFooterMeta,
+    opts?: Pick<FanSvgOptions, 'colorMode' | 'measure' | 'rodIndex' | 'rodColors' | 'protect' | 'highlight' | 'style' | 'keepOnly' | 'blankFocus'>): FanPosterGeometry {
+    const L = posterLayout(model, opts?.colorMode ?? 'gender', meta, opts?.measure ?? defaultFanMeasure, opts ?? {}, opts?.protect, opts?.keepOnly, !!opts?.blankFocus);
     return { width: L.width, height: L.height, hasContent: posterOccupancy(model, L) };
 }
 
@@ -858,10 +1399,12 @@ export function fanPosterGeometry(model: FanModel, hasFooter: boolean,
  * poster footer (tree name · view label · date).
  */
 export function buildFanPosterSvg(model: FanModel, opts: FanPosterOptions, meta: PosterFooterMeta): string {
-    const hasFooter = !!(meta.treeName || meta.viewLabel || meta.dateLabel);
     const mode = opts.colorMode ?? 'gender';
+    const style: FanStyle = opts.style ?? 'color';
     const measure = opts.measure ?? defaultFanMeasure;
-    const L = posterLayout(model, mode, hasFooter, measure, opts.rodIndex, opts.protect);
+    // The family lines' colours once for the drawing, the subtitle and the legend.
+    if (mode === 'rod' && !opts.rodColors) opts = { ...opts, rodColors: fanRodColorsOf(model, opts) };
+    const L = posterLayout(model, mode, meta, measure, opts, opts.protect, opts.keepOnly, !!opts.blankFocus);
     const { esc } = opts;
 
     // Never editable (no "+" slots), always self-contained print colours.
@@ -869,14 +1412,19 @@ export function buildFanPosterSvg(model: FanModel, opts: FanPosterOptions, meta:
         // A fixed id: one fan per poster file, and the same view gives the same file.
         uid: 'fanposter', ...opts, editable: false, embedStyles: true, theme: 'print', ppu: L.scale, viewport: model.bounds,
         sizes: opts.sizes ?? fanPrintSizes(opts.mmPerPx ?? 0.26), marks: [], focusBack: undefined, labels: true,
+        // A portrait at least 7 mm across on paper (spec 118 K2.8).
+        portraitMinPx: opts.portraitMinPx ?? FAN_PORTRAIT_MIN_MM / (opts.mmPerPx ?? 0.26),
     });
-    // Nest the fan with an explicit viewport so its viewBox maps into poster px.
+    // Nest the fan with an explicit viewport so its viewBox maps into poster px. The arc rails
+    // also by xlink:href: a viewer of SVG 1.1 (older Inkscape, image viewers) reads no plain
+    // href and drew the names of rings 1–3 on no path at all (1129).
     const nested = fan.replace('<svg class="fan-svg"',
-        `<svg class="fan-svg" x="${fmt(L.fan.x)}" y="${fmt(L.fan.y)}" width="${fmt(L.fan.w)}" height="${fmt(L.fan.h)}"`);
+        `<svg class="fan-svg" x="${fmt(L.fan.x)}" y="${fmt(L.fan.y)}" width="${fmt(L.fan.w)}" height="${fmt(L.fan.h)}"`)
+        .replace(/<textPath href="(#[^"]+)"/g, '<textPath href="$1" xlink:href="$1"');
 
-    const T = FAN_PALETTES.print;
+    const T = fanPalette('print', style);
     const out: string[] = [];
-    out.push(`<svg xmlns="http://www.w3.org/2000/svg" width="${fmt(L.width)}" height="${fmt(L.height)}" viewBox="0 0 ${fmt(L.width)} ${fmt(L.height)}" font-family="${POSTER_FONT}">`);
+    out.push(`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${fmt(L.width)}" height="${fmt(L.height)}" viewBox="0 0 ${fmt(L.width)} ${fmt(L.height)}" font-family="${POSTER_FONT}">`);
     if (opts.fontFaceCss) out.push(`<defs><style><![CDATA[\n${opts.fontFaceCss}\n]]></style></defs>`);
     out.push(`<rect x="0" y="0" width="${fmt(L.width)}" height="${fmt(L.height)}" fill="${POSTER_BG}"/>`);
     const ty = L.header.y + POSTER_TITLE_FS;
@@ -884,25 +1432,47 @@ export function buildFanPosterSvg(model: FanModel, opts: FanPosterOptions, meta:
     out.push(`<text class="fan-poster-subtitle" x="${fmt(L.header.x)}" y="${fmt(ty + 8 + POSTER_SUB_FS * 1.1)}" font-size="${POSTER_SUB_FS}" fill="${T.textLight}">${esc(L.subtitle)}</text>`);
     out.push(nested);
 
-    // Legend row(s).
+    // Legend row(s); the black-and-white swatches carry their patterns (defined once, in the text's ink).
     const lg: string[] = [];
+    const legendPats = new Set<FanPatternId>();
+    const patRect = (pat: FanPatternId | undefined, x: number, y: number, w: number) => {
+        if (!pat) return;
+        legendPats.add(pat);
+        lg.push(`<rect x="${fmt(x)}" y="${fmt(y)}" width="${fmt(w)}" height="14" fill="url(#fanposter-lp-${pat})"/>`);
+    };
     L.legend.rows.forEach((row, ri) => {
         const y = L.legend.y + ri * POSTER_LEGEND_ROW;
-        for (const { item, x } of row) {
+        if (row.head) {
+            lg.push(`<text x="${fmt(L.legend.x)}" y="${fmt(y + 13.5)}" font-size="${POSTER_LEGEND_FS}" font-weight="600" fill="${T.textLight}">${esc(row.head)}</text>`);
+        }
+        for (const { item, x, w } of row.cells) {
             const sx = L.legend.x + x;
             if (item.hatch) {
                 lg.push(`<rect x="${fmt(sx)}" y="${fmt(y + 2)}" width="14" height="14" fill="${T.unknown}"/>`);
                 lg.push(`<path d="M${fmt(sx)} ${fmt(y + 16)}l14 -14M${fmt(sx)} ${fmt(y + 9)}l7 -7M${fmt(sx + 7)} ${fmt(y + 16)}l7 -7" stroke="${T.hatch}" stroke-opacity="0.3" stroke-width="1.3"/>`);
             } else if (item.color2) {
                 lg.push(`<rect x="${fmt(sx)}" y="${fmt(y + 2)}" width="7" height="14" fill="${item.color}"/><rect x="${fmt(sx + 7)}" y="${fmt(y + 2)}" width="7" height="14" fill="${item.color2}"/>`);
+                patRect(item.pattern, sx, y + 2, 7);
+                patRect(item.pattern2 ?? item.pattern, sx + 7, y + 2, 7);
             } else {
                 lg.push(`<rect x="${fmt(sx)}" y="${fmt(y + 2)}" width="14" height="14" fill="${item.color}"/>`);
+                patRect(item.pattern, sx, y + 2, 14);
             }
-            lg.push(`<text x="${fmt(sx + 20)}" y="${fmt(y + 13.5)}" font-size="${POSTER_LEGEND_FS}" fill="${T.text}">${esc(item.text)}</text>`);
+            lg.push(`<text x="${fmt(sx + 20)}" y="${fmt(y + 13.5)}" font-size="${POSTER_LEGEND_FS}"${item.strong ? ' font-weight="600"' : ''} fill="${T.text}">${esc(item.text)}</text>`);
+            // The highlighted line: underlined as the screen's pressed row (spec 114 §7).
+            if (item.strong) lg.push(`<rect class="fan-poster-strong" x="${fmt(sx)}" y="${fmt(y + 19)}" width="${fmt(w - 18)}" height="2" fill="${T.text}"/>`);
         }
     });
-    if (lg.length) out.push(`<g class="fan-poster-legend" font-family="${SANS}">${lg.join('')}</g>`);
-    if (hasFooter) out.push(posterFooterSvg(meta, L.height));
+    if (legendPats.size) {
+        const defs = [...legendPats].map(p => {
+            const n = FAN_PATTERNS[p].cell;
+            return `<pattern id="fanposter-lp-${p}" width="${n}" height="${n}" patternUnits="userSpaceOnUse">${fanPatternMarks(p, 1, T.text)}</pattern>`;
+        });
+        lg.unshift(`<defs>${defs.join('')}</defs>`);
+    }
+    if (lg.length) out.push(`<g class="fan-poster-legend" font-family="${fontOf(style)}">${lg.join('')}</g>`);
+    const footer = posterFooterSvg(meta, L.height, L.width);
+    if (footer) out.push(footer);
     out.push('</svg>');
     return out.join('\n');
 }

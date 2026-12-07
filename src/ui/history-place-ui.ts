@@ -13,9 +13,13 @@ import { researchActionLabel, researchMarkFlags, type ResearchNoteLink } from '.
 import { strings, getCurrentLanguage } from '../strings.js';
 import { manageCan, manageSwitchOn } from '../history-manage.js';
 import { historyPlaceOfferable, historyWaiting, pickHistoryText } from '../history.js';
-import { postBridgePlace, type HistoryWriteRefusal } from '../history-bridge.js';
-import { HISTORY_PLACE_DIRECT_FEATURE, researchLinkMark, researchUrlMark } from '../research-link.js';
+import { postBridgePlace, HISTORY_WRITE_TIMEOUT_MS, type HistoryWriteRefusal } from '../history-bridge.js';
+import { HISTORY_PLACE_DIRECT_FEATURE, researchDeviceAllows, researchLinkMark, researchUrlMark } from '../research-link.js';
 import { uiModule } from './module.js';
+import { runBusy } from './busy.js';
+
+/** Places whose history is asked again and not answered yet (B192). */
+const placeAgainAsking = new Set<string>();
 
 export const HISTORY_PLACE_DIALOG_ID = 'history-place-modal';
 
@@ -79,7 +83,8 @@ export const historyPlaceMethods = uiModule({
     historyPlaceCanFind(key: string): boolean {
         const d = this.historyManageDrawn();
         const place = d?.payload?.places[key];
-        if (!d?.payload || !historyPlaceOfferable(place)) return false;
+        // A place's history looked up is the computer's for now (spec 157 K2.2: `history-place`).
+        if (!d?.payload || !historyPlaceOfferable(place) || !researchDeviceAllows('history-place')) return false;
         return manageCan(d.env, 'place') && manageSwitchOn(d.payload, d.env, 'places') && !historyWaiting(d.payload, d.env.treeState);
     },
 
@@ -120,7 +125,7 @@ export const historyPlaceMethods = uiModule({
             + '</div>'
             + '<div class="buttons hpf-foot">'
             + `<button type="button" class="secondary" data-hpf="cancel">${esc(strings.buttons.cancel)}</button>`
-            + `<button type="button" class="primary" data-hpf="go"${st.busy ? ' disabled aria-busy="true"' : ''}>`
+            + `<button type="button" class="primary" id="hpf-go" data-hpf="go"${st.busy ? ' aria-disabled="true"' : ''}>`
             // The terminal: the research opens and its agent searches (AI); the direct form writes from here.
             + `${terminal ? researchActionLabel(h.placeGoTerminal, (st.link && researchUrlMark(st.link)) || researchLinkMark('history')) : esc(h.placeGo)}</button>`
             + '</div>';
@@ -156,23 +161,39 @@ export const historyPlaceMethods = uiModule({
             return;
         }
         const ctx = this.historyManageContext();
-        if (!ctx?.base) {
+        // A satellite writes it through the main window's bridge.
+        if (!ctx || !ctx.base && !ctx.viaMain) {
             st.note = { text: strings.history.manageNoBridge };
             this.renderHistoryPlaceFind();
             return;
         }
-        st.busy = true;
-        st.note = null;
-        this.renderHistoryPlaceFind();
+        const base = ctx.base;
         const before = this.researchHeadNow(st.rid);
-        const r = await postBridgePlace(ctx.base, st.id, ctx.features, this.historyOffCheck(st.rid, 'places'));
+        // The button says "Sending…" from the click until the research answers (B191); its id keeps it through the redraw.
+        const write = async () => {
+            st.busy = true;
+            st.note = null;
+            this.renderHistoryPlaceFind();
+            try {
+                return base ? await postBridgePlace(base, st.id, ctx.features, this.historyOffCheck(st.rid, 'places'))
+                    : await this.historyWriteViaMain({ step: 'place', place: st.id });
+            } finally {
+                st.busy = false;
+            }
+        };
+        const el = document.getElementById('hpf-go');
+        const r = el ? await runBusy(el, write, { label: strings.busy.sending, kind: 'write', timeoutMs: HISTORY_WRITE_TIMEOUT_MS + 5000 }) : await write();
         if (state !== st) return;
-        st.busy = false;
+        if (!r) {
+            this.renderHistoryPlaceFind();
+            return;
+        }
         if (r.ok) {
             // Only a research that says `history.place.direct`: first in line.
             this.closeHistoryPlaceFind();
             this.showToast(strings.history.placeToast(st.name), 6000, { kind: 'history-place' });
-            this.historyManageWritten(st.rid, before, r);
+            // Through the main window: its new head taken and the history read there.
+            if (base) this.historyManageWritten(st.rid, before, r);
             return;
         }
         if (r.code === 'link' && r.link) {
@@ -213,11 +234,21 @@ export const historyPlaceMethods = uiModule({
     async historyPlaceSearchAgain(key: string): Promise<void> {
         const d = this.historyManageDrawn();
         const id = d?.payload?.places[key]?.id;
-        if (!d?.base || !id) return;
-        const r = await postBridgePlace(d.base, id, d.features, this.historyOffCheck(d.rid, 'places'));
+        // Asked already and not answered (the detail drawn anew meanwhile has a new link): nothing more.
+        // A satellite asks through the main window's bridge.
+        const viaMain = !d?.base && !!this.historyManageContext()?.viaMain;
+        if (!d || !d.base && !viaMain || !id || placeAgainAsking.has(key)) return;
+        placeAgainAsking.add(key);
+        let r: Awaited<ReturnType<typeof postBridgePlace>>;
+        try {
+            r = d.base ? await postBridgePlace(d.base, id, d.features, this.historyOffCheck(d.rid, 'places'))
+                : await this.historyWriteViaMain({ step: 'place', place: id });
+        } finally {
+            placeAgainAsking.delete(key);
+        }
         if (r.ok) {
             this.showToast(strings.history.placeToast(d.names.place(key)), 6000, { kind: 'history-place' });
-            this.historyManageWritten(d.rid, this.researchHeadNow(d.rid), r);
+            if (d.base) this.historyManageWritten(d.rid, this.researchHeadNow(d.rid), r);
             return;
         }
         if (r.code === 'link' && r.link) {

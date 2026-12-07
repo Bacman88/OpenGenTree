@@ -9,17 +9,33 @@
  * already has such a direction. Bridge text is set as text, never HTML.
  */
 
-import { setResearchActionLabel } from './research-open-mark.js';
+import { scopedWaiting, waitingForImages } from '../research-waiting.js';
+import { deviceComputerName, inDeviceMode } from './device-mode-ui.js';
+import { researchMarkFlags, setResearchActionLabel } from './research-open-mark.js';
+import { workingWhyText } from './research-offline-ui.js';
 import { DataManager } from '../data.js';
 import { strings, getCurrentLanguage } from '../strings.js';
 import { formatLiveClock } from '../live-time.js';
 import { Person, PersonId } from '../types.js';
-import { LiveDirection, LiveDirectionKind, LiveWorker, ResearchDirectionDo, researchLinkMark } from '../research-link.js';
+import { LiveDirection, LiveDirectionKind, LiveWorker, ResearchDirectionDo, inShowcase, researchDeviceAllows, researchNow, researchLinkMark } from '../research-link.js';
 import { uiModule } from './module.js';
-import { LiveSession, el, liveSection, liveSession, pausedText, timeEl } from './research-ui.js';
+import { MQ_PHONE_BAR } from '../breakpoints.js';
+import { LiveFold, LiveSession, el, liveSection, researchSession, pausedText, workingHoldEl, workingSavingEl, timeEl, workingNumberBadge, lightsGroup } from './research-ui.js';
+import type { OverviewLinesState } from '../windows/overview-window.js';
 import { shownName, fitNameHtml } from '../person-name.js';
+import {
+    orderDirections, withPendingOrder, moveInOrder, dropInOrder, sameOrder, DirectionOrderWriter, DirectionMove, withBusyRetry,
+    foundParts, directionUnstarted, calendarDaysAgo,
+} from '../research-directions.js';
+import { DirectionStateDo, DirectionWriteRefused, directionRetryHelps, setDirectionState, writeDirectionOrder } from '../research-directions-write.js';
+import { undoInToast } from './toast.js';
+import { announceBusy, busyStatusEl, prepareBusy } from './busy.js';
+import { RowBusy, drawRowLinkBusy, drawRowMoreBusy, rowBusyStatusEl } from './row-busy.js';
+import { type LiveRun, type LineRunBlock, lineRunBlock, lineRunOf, liveRuns, runCount, runLimit, runLinesOn } from '../research-runs.js';
+import { lineRunWaitLine } from '../research-runs-text.js';
+import { markShowcaseOff } from './sample-why.js';
 
-type Mode = 'docked' | 'overlay' | 'sheet';
+type Mode = 'docked' | 'overlay' | 'sheet' | 'window';
 
 /** The direction whose detail is open (one at a time). */
 let expanded: string | null = null;
@@ -60,6 +76,15 @@ function shortDate(iso: string): string {
 }
 
 /** Two or more directions run: tasks name theirs, the queue filters by them. */
+/**
+ * What a direction's line says of the task at work: "Now: <task>" where no
+ * Now section is seen beside it, only "being worked on" while one is (that
+ * section names the task already; spec 057 D1).
+ */
+export function directionNowText(task: string, nowShown: boolean): string {
+    return nowShown ? strings.live.dirWorkedOn : strings.live.dirNow(task);
+}
+
 export function directionsMulti(s: LiveSession | null): boolean {
     return !!s && s.researches.filter(d => d.state === 'active').length >= 2;
 }
@@ -87,7 +112,7 @@ export function queueDirectionFilter(s: LiveSession | null): string {
 
 export function setQueueDirectionFilter(id: string): void {
     queueFilter = id;
-    queueFilterTree = id === 'all' ? null : liveSession()?.treeId ?? null;
+    queueFilterTree = id === 'all' ? null : researchSession()?.treeId ?? null;
 }
 
 /**
@@ -95,13 +120,38 @@ export function setQueueDirectionFilter(id: string): void {
  * queue pill): the focused one is focused again afterwards, on the same
  * direction, so a second Enter drops a selection made from the keyboard.
  * All directions, gone with the selection, hands focus to the line it
- * dropped. Returns the step to run after the redraw (focus moved
- * elsewhere meanwhile is left alone).
+ * dropped. A control of a direction's row in the overview (its ⋯, its
+ * head, its handle, an action of the row) is focused again in the row drawn
+ * anew: a status read after a write draws the overview again a second or
+ * more later, and took the focus away from the ⋯ it went back to. Returns
+ * the step to run after the redraw (focus moved elsewhere meanwhile is left
+ * alone).
  */
 export function keepLineFocus(): () => void {
     const a = document.activeElement as HTMLElement | null;
-    const id = a?.dataset.direction;
-    if (!a || !id) return () => {};
+    if (!a) return () => {};
+    const row = a.closest<HTMLElement>('#research-overview .research-direction[data-direction]');
+    if (row && row !== a && (a.dataset.do || a.dataset.move || a.matches('.research-direction__handle, .research-direction__more, .research-direction__head'))) {
+        const rowId = row.dataset.direction!;
+        const control = focusSelector(a);
+        return () => {
+            const now = document.activeElement;
+            if (now && now !== document.body && now.isConnected) return;
+            focusDirectionControl(rowId, control);
+        };
+    }
+    // A kind's chip of the queue (`queue.kind`): the same kind's chip again, else the row's first.
+    const kind = a.dataset.taskKind;
+    if (kind && a.matches('#research-overview .research-overview__queue-kinds .research-overview__filter')) {
+        return () => {
+            const now = document.activeElement;
+            if (now && now !== document.body && now.isConnected) return;
+            const all = [...document.querySelectorAll<HTMLElement>('#research-overview .research-overview__queue-kinds .research-overview__filter')];
+            (all.find(e => e.dataset.taskKind === kind) ?? all[0])?.focus();
+        };
+    }
+    const id = a.dataset.direction;
+    if (!id) return () => {};
     const sel = a.matches('#live-panel button.live-line, #live-panel .live-lines-all') ? '#live-panel button.live-line'
         : a.matches('#research-overview .research-overview__queue-filters .research-overview__filter')
             ? '#research-overview .research-overview__queue-filters .research-overview__filter' : null;
@@ -172,18 +222,9 @@ export function lineGlyphFor(s: LiveSession | null, research: string | undefined
     return d ? directionGlyph(d) : '';
 }
 
-/** Running ones first (the one worked on first, then the newest), then paused and ended. */
-function orderDirections(list: readonly LiveDirection[]): { active: LiveDirection[]; inactive: LiveDirection[] } {
-    const since = (d: LiveDirection): number => Date.parse(d.since ?? '') || 0;
-    const active = list.filter(d => d.state === 'active')
-        .sort((a, b) => Number(!!b.working) - Number(!!a.working) || since(b) - since(a));
-    const inactive = list.filter(d => d.state !== 'active').sort((a, b) => since(b) - since(a));
-    return { active, inactive };
-}
-
 /** The running directions in the section's order (the queue's filter pills follow it). */
 export function activeDirections(s: LiveSession): LiveDirection[] {
-    return orderDirections(s.researches).active;
+    return orderDirections(s.researches, !!s.caps?.directionsOrder).active.filter(d => d.state === 'active');
 }
 
 /**
@@ -197,6 +238,339 @@ export function outsideWork(s: LiveSession): LiveWorker[] {
 /** Running, but nothing to do and nobody on it. */
 function isEmpty(d: LiveDirection): boolean {
     return d.state === 'active' && d.tasks === 0 && (d.waiting ?? 0) === 0 && !d.working;
+}
+
+// ==================== DIRECTIONS MANAGED THROUGH THE BRIDGE (spec 038) ====================
+
+/** What the Directions section may do with the followed research. */
+export interface DirectionsView {
+    /** The bridge writes the directions (`caps.directionsWrite`); false: an older research, the terminal's links. */
+    managed: boolean;
+    /** An archive, or a research waiting for its agent: shown, never changed. */
+    readOnly: boolean;
+    /** The bridge does not answer now: the last state shown, nothing written. */
+    down: boolean;
+    /** Writes go through (managed, not read-only, the bridge answers). */
+    canWrite: boolean;
+    /** The bridge keeps the order of work (numbers and moves). */
+    ordered: boolean;
+    /** Moves go through now. */
+    canOrder: boolean;
+    /**
+     * The app on a phone without the research's bridge (touch, a phone's
+     * size, the bridge not answering): read-only, a tap shows the direction
+     * in the tree, one sentence says where directions are changed.
+     */
+    phoneOnly: boolean;
+}
+
+/** The app on a phone: a touch screen of a phone's size (upright or held sideways). */
+function onPhone(): boolean {
+    try { return !!window.matchMedia?.('(pointer: coarse)').matches && !!window.matchMedia(MQ_PHONE_BAR).matches; } catch { return false; }
+}
+
+/** "Ended" unfolded (a research that keeps the order). */
+let endedOpen = false;
+/** A move not in the research's status yet: the bridge it was made at, the ids in their new order, the row moved last. */
+let pendingOrder: { base: string; order: string[]; moved: string } | null = null;
+/** The writer of the order, one per bridge. */
+let orderWriter: { base: string; writer: DirectionOrderWriter } | null = null;
+/** The order is being written (the moved row's number shows a spinner). */
+let orderSaving = false;
+/** What a refused write says at its row (direction id → the box). */
+interface RowProblem { text: string; tone: 'warn' | 'danger'; retry?: () => void }
+const rowProblems = new Map<string, RowProblem>();
+/** Rows with a write on its way (§4, 4b: the row says it, also folded; its ⋯ and its state button wait). */
+const rowsBusy = new RowBusy();
+/** The bridge answered that its research is an archive (409 `directions.archive`): read-only from then on. */
+let archiveSaid: string | null = null;
+/** A row dragged now (its id): the overview is not redrawn under the drag. */
+let dragging: string | null = null;
+/** A redraw asked during a drag, done when it ends. */
+let redrawAfterDrag = false;
+/** The end confirmation's cleanup (null: none open). */
+let endPopoverCleanup: (() => void) | null = null;
+
+/**
+ * The lines' state this window holds, for the Research overview in its own
+ * window (K3): the selection, an order on its way, writes under way and
+ * refused, an archive said (nothing of the bridge's address).
+ */
+export function directionsWindowState(s: LiveSession | null): OverviewLinesState {
+    const base = s?.bridge.base ?? '';
+    return {
+        selected: queueDirectionFilter(s),
+        pendingOrder: pendingOrder && base && pendingOrder.base === base ? [...pendingOrder.order] : null,
+        orderSaving,
+        busy: rowsBusy.ids(),
+        shown: rowsBusy.snapshot(),
+        problems: [...rowProblems].map(([id, p]) => ({ id, text: p.text, tone: p.tone, retry: !!p.retry })),
+        archive: !!base && archiveSaid === base,
+    };
+}
+
+/**
+ * The overview's own window (K3): the lines' state as the main window said it
+ * (the selection, an order on its way, rows waiting or refused). Its "Try
+ * again" asks the main window (`retry`); the bridge's address is never here,
+ * so what was said for it stands for the window's empty one.
+ */
+export function applyDirectionsWindowState(st: OverviewLinesState, s: LiveSession | null, retry: (id: string) => void): void {
+    queueFilter = st.selected || 'all';
+    queueFilterTree = queueFilter === 'all' ? null : s?.treeId ?? null;
+    const base = s?.bridge.base ?? '';
+    pendingOrder = st.pendingOrder ? { base, order: [...st.pendingOrder], moved: pendingOrder?.moved ?? '' } : null;
+    orderSaving = st.orderSaving;
+    rowsBusy.mirror(st.busy.map(id => st.shown?.find(x => x.id === id) ?? { id, label: '', shown: false }));
+    rowProblems.clear();
+    for (const p of st.problems) {
+        rowProblems.set(p.id, { text: p.text, tone: p.tone, ...(p.retry ? { retry: () => retry(p.id) } : {}) });
+    }
+    archiveSaid = st.archive ? base : null;
+}
+
+/** "Try again" at a line whose write was refused (asked from the overview's window); false: nothing to try. */
+export function retryDirectionProblem(id: string): boolean {
+    const retry = rowProblems.get(id)?.retry;
+    if (!retry) return false;
+    retry();
+    return true;
+}
+
+/** Directions just created from the form: lit for 2 s (§2.7). */
+const freshDirections = new Set<string>();
+
+/** Light a direction just created for 2 s (its row, when the overview shows it). */
+export function markFreshDirection(id: string): void {
+    freshDirections.add(id);
+    setTimeout(() => {
+        freshDirections.delete(id);
+        document.querySelector(`#research-overview .research-direction[data-direction="${CSS.escape(id)}"]`)?.classList.remove('is-new');
+    }, 2000);
+}
+
+/** A row is dragged: the overview waits with its redraw (research-overview-ui). */
+export function directionDragActive(): boolean {
+    return dragging !== null;
+}
+
+/** A redraw the drag held back is due. */
+export function directionRedrawHeld(): void {
+    redrawAfterDrag = true;
+}
+
+/** Days ago in words ("yesterday", "3 days ago"); a date past a week. */
+function relativeDay(iso: string): string {
+    const ts = Date.parse(iso);
+    if (!Number.isFinite(ts)) return '';
+    const days = calendarDaysAgo(ts, researchNow());
+    if (days < 0 || days > 6) return shortDate(iso);
+    try {
+        return new Intl.RelativeTimeFormat(getCurrentLanguage(), { numeric: 'auto' }).format(-days, 'day');
+    } catch {
+        return shortDate(iso);
+    }
+}
+
+/** The direction's limits in words ("up to 8 generations", "before 1750"). */
+function limitTexts(d: LiveDirection): string[] {
+    const L = strings.live;
+    const out: string[] = [];
+    if (d.limits?.generations !== undefined) out.push(L.dirLimitGen(d.limits.generations));
+    if (d.limits?.before !== undefined) out.push(L.dirLimitBefore(d.limits.before));
+    return out;
+}
+
+/** What a refused write of a direction said at its row ('' none), for an action elsewhere to say it too. */
+export function directionProblemText(id: string): string {
+    return rowProblems.get(id)?.text ?? '';
+}
+
+/** What a refused direction write says at its row or in its form. */
+export function directionRefusedText(r: DirectionWriteRefused): string {
+    const L = strings.live;
+    switch (r.code) {
+        case 'busy': return L.dirBusy;
+        case 'archive': return L.dirArchive;
+        case 'network': return L.dirBridgeDown;
+        case 'held': return r.held?.said || (r.reason ? L.dirNotSavedSaid(r.reason) : L.dirNotSaved);
+        default: return r.reason ? L.dirNotSavedSaid(r.reason) : L.dirNotSaved;
+    }
+}
+
+/** The state a write leads to. */
+function stateAfter(what: DirectionStateDo): LiveDirection['state'] {
+    return what === 'pause' ? 'paused' : what === 'done' ? 'done' : 'active';
+}
+
+/** The write that puts a direction back in `state`. */
+function stateBack(state: LiveDirection['state']): DirectionStateDo {
+    return state === 'paused' ? 'pause' : state === 'done' ? 'done' : 'resume';
+}
+
+/** A control that cannot act while the bridge does not answer (it says why: `why`, else the directions' sentence). */
+export function holdForBridge(btn: HTMLElement, why: string = strings.live.dirBridgeDown): void {
+    btn.setAttribute('aria-disabled', 'true');
+    btn.classList.add('is-held');
+    btn.title = why;
+    btn.onclick = (e) => e.preventDefault();
+}
+
+/** Where each managed row is now (for the move animation). */
+function directionRowTops(): Map<string, number> {
+    const out = new Map<string, number>();
+    document.querySelectorAll<HTMLElement>('#research-overview .research-direction[data-direction]').forEach(r => {
+        out.set(r.dataset.direction!, r.getBoundingClientRect().top);
+    });
+    return out;
+}
+
+/** Rows that changed place slide there (180 ms; none with reduced motion). */
+function playDirectionMoves(before: ReadonlyMap<string, number>): void {
+    if (before.size === 0 || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+    document.querySelectorAll<HTMLElement>('#research-overview .research-direction[data-direction]').forEach(r => {
+        const was = before.get(r.dataset.direction!);
+        if (was === undefined || typeof r.animate !== 'function') return;
+        const dy = was - r.getBoundingClientRect().top;
+        if (Math.abs(dy) > 1) r.animate([{ transform: `translateY(${dy}px)` }, { transform: 'none' }], { duration: 180, easing: 'ease-out' });
+    });
+}
+
+/** A polite announcement for a screen reader (the order after a move). */
+function announceDirections(text: string): void {
+    let region = document.getElementById('research-directions-live');
+    if (!region) {
+        region = el('div', 'research-directions__sr');
+        region.id = 'research-directions-live';
+        region.setAttribute('aria-live', 'polite');
+        region.setAttribute('role', 'status');
+        document.body.appendChild(region);
+    }
+    region.textContent = '';
+    const target = region;
+    requestAnimationFrame(() => { target.textContent = text; });
+}
+
+/** The ids in the section's order now (a move not yet written included). */
+function shownOrder(s: LiveSession): string[] {
+    const { active } = orderDirections(s.researches, true);
+    const rows = pendingOrder && pendingOrder.base === s.bridge.base ? withPendingOrder(active, pendingOrder.order) : active;
+    return rows.map(d => d.id);
+}
+
+/** The research version that manages the directions from the app (the older research's footer names it). */
+const DIRECTIONS_WRITE_SINCE = '1.26.0';
+
+/** The box under a row's state line: a busy research (amber) or a refusal (red), Try again when it can help. */
+function directionProblemBox(p: RowProblem): HTMLElement {
+    const box = el('div', `research-direction__problem is-${p.tone}`);
+    box.setAttribute('role', 'alert');
+    box.appendChild(el('span', undefined, p.text));
+    if (p.retry) {
+        const retry = el('button', 'link-button research-direction__retry', strings.live.dirRetry);
+        retry.type = 'button';
+        retry.dataset.do = 'retry';
+        const run = p.retry;
+        retry.onclick = () => run();
+        box.appendChild(retry);
+    }
+    return box;
+}
+
+/** A selector finding the same control of a row after a redraw. */
+function focusSelector(a: HTMLElement): string {
+    if (a.dataset.do) return `[data-do="${CSS.escape(a.dataset.do)}"]`;
+    if (a.dataset.move) return `[data-move="${CSS.escape(a.dataset.move)}"]`;
+    const cls = ['research-direction__handle', 'research-direction__more', 'research-direction__head'].find(c => a.classList.contains(c));
+    return cls ? `.${cls}` : '.research-direction__head';
+}
+
+/** Focus a direction's control after a redraw (its head when the control is gone; `fallback` when the row is). */
+function focusDirectionControl(id: string, sel: string, fallback?: HTMLElement): void {
+    const row = document.querySelector<HTMLElement>(`#research-overview .research-direction[data-direction="${CSS.escape(id)}"]`);
+    const target = row?.querySelector<HTMLElement>(sel) ?? row?.querySelector<HTMLElement>('.research-direction__head')
+        ?? (fallback?.isConnected ? fallback : null);
+    target?.focus();
+}
+
+/** Where a row dragged to `y` lands: before the row whose middle is below it (the count of rows: last). */
+function dropIndexAt(list: HTMLElement, y: number): number {
+    const rows = [...list.querySelectorAll<HTMLElement>(':scope > .research-direction--managed')];
+    const i = rows.findIndex(r => {
+        const b = r.getBoundingClientRect();
+        return y < b.top + b.height / 2;
+    });
+    return i < 0 ? rows.length : i;
+}
+
+/** The line where a dragged row lands (2 px, a dot on the left). */
+function showDropLine(list: HTMLElement, index: number): void {
+    const rows = [...list.querySelectorAll<HTMLElement>(':scope > .research-direction--managed')];
+    let line = list.querySelector<HTMLElement>(':scope > .research-directions__drop');
+    if (!line) {
+        line = el('div', 'research-directions__drop');
+        line.setAttribute('aria-hidden', 'true');
+        list.appendChild(line);
+    }
+    const at = rows[index];
+    const last = rows[rows.length - 1];
+    const top = at ? at.offsetTop : last ? last.offsetTop + last.offsetHeight : 0;
+    line.style.top = `${top - 1}px`;
+}
+
+function hideDropLine(list: HTMLElement): void {
+    list.querySelector(':scope > .research-directions__drop')?.remove();
+}
+
+/** One item of a direction's ⋯ menu (null in a list: a separator). */
+interface DirectionMenuItem {
+    do: string;
+    label: string;
+    hint?: string;
+    /** The research link's mark (an action through the bridge has none). */
+    mark?: ReturnType<typeof researchLinkMark>;
+    /** Shown but not available (`aria-disabled`; its hint says why). */
+    disabled?: boolean;
+    run: () => void;
+}
+
+/**
+ * A direction's own run as its detail, its ⋯ and its row show it (spec 126 U10 §1):
+ * - `running`: its run (the research's word: also only its id, `d.run`);
+ * - `starting`: its start on its way (local, queue-start.ts);
+ * - `offer`: it can start, `n` tasks up next;
+ * - `held`: shown but not available, `why` (with `limit` "Settings ›" beside it).
+ * Null: not offered at all (an older research, an ended direction, an archive, a research waiting for its agent).
+ */
+export type LineRunOffer =
+    | { kind: 'running'; run: LiveRun | null; id: string }
+    | { kind: 'starting' }
+    | { kind: 'offer'; n: number }
+    | { kind: 'held'; why: string; limit: boolean; n: number; waiting?: number };
+
+/**
+ * The arc beside a worked direction's name: spinning while its agent works; still, in the warning colour, while the
+ * direction's own run waits (an archive, the limit), as its state line says.
+ */
+function workingArc(s: LiveSession, d: LiveDirection): HTMLElement {
+    const waits = runLinesOn(s.features) && lineRunOf(liveRuns(s), d.id)?.state === 'waiting';
+    const arc = el('span', waits ? 'agent-mark is-wait' : 'agent-mark agent-mark--spin');
+    arc.setAttribute('aria-hidden', 'true');
+    return arc;
+}
+
+/** The sentence of a held direction's run (null: the action is not drawn). */
+function lineRunWhy(block: LineRunBlock, runs: readonly LiveRun[]): string | null {
+    const L = strings.live;
+    switch (block) {
+        case 'paused': return L.lineRunPaused;
+        case 'empty': return L.lineRunEmpty;
+        case 'limit': return L.runsLimitReached(runCount(runs));
+        case 'noAgent': return L.lineRunNoAgent;
+        case 'oldRun': return L.lineRunOldRun;
+        case 'unknown': return L.lineRunCannot;
+        default: return null;
+    }
 }
 
 /** The people of a direction, as the app knows them (null: it has no person). */
@@ -262,11 +636,12 @@ export const researchDirectionsMethods = uiModule({
         const o = strings.otherResearch;
         const li = el('li', 'live-line-item');
         const name = g.direction?.name ?? strings.live.dirOutside;
-        const row = g.id ? el('button', 'live-line') : el('div', 'live-line live-line--outside');
+        const row = g.id ? el('button', 'live-line sel-opt') : el('div', 'live-line live-line--outside');
         if (g.id) {
             const id = g.id;
             const btn = row as HTMLButtonElement;
             btn.type = 'button';
+            btn.dataset.selForm = 'row';
             btn.dataset.direction = id;
             btn.setAttribute('aria-pressed', String(selected));
             btn.onclick = () => this.selectWorkingLine(id);
@@ -281,17 +656,32 @@ export const researchDirectionsMethods = uiModule({
         row.appendChild(glyph);
         const main = el('span', 'live-line__main');
         main.appendChild(el('span', 'live-line__name', name));
+        const working = researchSession()?.working ?? [];
         for (const w of g.workers) {
-            if (w.task) main.appendChild(el('span', 'live-line__task', w.task));
+            // Two or more runs while following: each run's session number in its colour (as in the fan).
+            const num = this.liveWorkingNumber(working.indexOf(w));
+            const saving = workingSavingEl(w, !!w.task);
+            if (w.task || num !== null || saving) {
+                const task = main.appendChild(el('span', 'live-line__task'));
+                if (num !== null) task.appendChild(workingNumberBadge(num));
+                if (w.task) task.append(w.task);
+                if (saving) task.appendChild(saving);
+            }
             const meta = el('span', 'live-line__meta');
             const person = personByRefn(w.person);
             const parts: (string | HTMLElement)[] = [];
             if (person) parts.push(fullName(person));
             else if (w.person) parts.push(w.person);
+            // How the task helps its line, or its branch outside the lines (under the line's name: without it).
+            const s = researchSession();
+            const why = s ? workingWhyText(w, s, true) : '';
+            if (why) parts.push(el('span', 'live-line__why', why));
             if (w.paused) parts.push(el('span', 'live-paused', pausedText(w)));
             else {
                 const since = timeEl(w.since, 'sincefor');
                 if (since) parts.push(since);
+                const hold = workingHoldEl(w);
+                if (hold) parts.push(hold);
             }
             parts.forEach((part, i) => meta.append(...(i > 0 ? [' · ', part] : [part])));
             if (parts.length > 0) main.appendChild(meta);
@@ -304,7 +694,7 @@ export const researchDirectionsMethods = uiModule({
 
     /** A click on a line: selected (lit up in the tree, Changes and Up next narrowed), again: all lines. */
     selectWorkingLine(id: string): void {
-        this.setWorkingLine(queueDirectionFilter(liveSession()) === id ? 'all' : id);
+        this.setWorkingLine(queueDirectionFilter(researchSession()) === id ? 'all' : id);
     },
 
     /**
@@ -318,14 +708,14 @@ export const researchDirectionsMethods = uiModule({
             window.addEventListener('strom:tree-switched', () => this.syncLineSelection());
         }
         setQueueDirectionFilter(id);
-        const s = liveSession();
+        const s = researchSession();
         const d = id === 'all' ? undefined : s?.researches.find(x => x.id === id);
         const ids = d ? directionPersonIds(d) ?? [] : [];
         if (d && ids.length > 0) {
             // Dropped meanwhile (a tree switch): the same people until the light ends with the selection.
             let lit = ids;
             this.startPersonHighlight('direction', d.name, ids, () => {
-                if (queueDirectionFilter(liveSession()) === d.id) lit = directionPersonIds(d) ?? [];
+                if (queueDirectionFilter(researchSession()) === d.id) lit = directionPersonIds(d) ?? [];
                 return lit;
             });
             selectionLit = true;
@@ -337,7 +727,7 @@ export const researchDirectionsMethods = uiModule({
 
     /** A selection that no longer stands (another tree, following ended) is dropped with its light. */
     syncLineSelection(): void {
-        if (queueDirectionFilter(liveSession()) === 'all' && selectionLit) this.endLineHighlight();
+        if (queueDirectionFilter(researchSession()) === 'all' && selectionLit) this.endLineHighlight();
     },
 
     /** End the tree's light the selection started (another highlight since is left alone). */
@@ -347,7 +737,12 @@ export const researchDirectionsMethods = uiModule({
     },
 
     /** The Directions section of the overview (two or more directions). */
-    appendOverviewDirections(body: HTMLElement, s: LiveSession, fold: { id: string; collapsed: boolean; onToggle: () => void }, mode: Mode): void {
+    appendOverviewDirections(body: HTMLElement, s: LiveSession, fold: LiveFold, mode: Mode, nowShown = false): void {
+        const view = this.directionsView(s);
+        if (view.managed) {
+            this.appendManagedDirections(body, s, fold, mode, view, nowShown);
+            return;
+        }
         const outside = outsideWork(s);
         // One direction is the whole research, unless work runs outside it.
         if (s.researches.length < 2 && (s.researches.length === 0 || outside.length === 0)) return;
@@ -376,6 +771,1029 @@ export const researchDirectionsMethods = uiModule({
             list.appendChild(toggle);
             if (inactiveOpen) for (const d of inactive) list.appendChild(this.directionRow(s, d, mode));
         }
+        // An older research: the directions are changed in its terminal; a newer one changes them here.
+        if (!this.activeResearchNoAgent()) host.appendChild(el('p', 'research-directions__foot', L.dirOldResearch(DIRECTIONS_WRITE_SINCE)));
+    },
+
+    /** What the Directions section may do with the followed research now. */
+    directionsView(s: LiveSession): DirectionsView {
+        const managed = !!s.caps?.directionsWrite;
+        // The showcase (spec 143 K4.1): its lines only shown, "+ New line" greyed.
+        const readOnly = managed && (this.activeResearchNoAgent() || archiveSaid === s.bridge.base || inShowcase());
+        const down = s.lostSince !== null;
+        const ordered = managed && !!s.caps?.directionsOrder && !readOnly;
+        const phoneOnly = managed && !readOnly && down && onPhone();
+        return { managed, readOnly, down, canWrite: managed && !readOnly && !down, ordered, canOrder: ordered && !down, phoneOnly };
+    },
+
+    /**
+     * The Directions section of a research that manages them through its
+     * bridge: always while the research is active (an empty state with + New
+     * direction), the bridge's order of work numbered (paused ones in it),
+     * moves by drag, arrows or Alt+↑↓, the state changed right here, ended
+     * ones folded below. An archive shows them read-only.
+     */
+    appendManagedDirections(body: HTMLElement, s: LiveSession, fold: LiveFold,
+        mode: Mode, view: DirectionsView, nowShown = false): void {
+        const L = strings.live;
+        const outside = outsideWork(s);
+        const viewOnly = view.readOnly || view.phoneOnly;
+        if (viewOnly && s.researches.length < 2 && (s.researches.length === 0 || outside.length === 0)) return;
+        if (pendingOrder && pendingOrder.base !== s.bridge.base) pendingOrder = null;
+        const { active: listed, inactive: ended } = orderDirections(s.researches, true);
+        const rows = pendingOrder ? withPendingOrder(listed, pendingOrder.order) : listed;
+        let aside: HTMLElement | undefined;
+        // A new line is the computer's (spec 094 §6): not offered on a device. The showcase: greyed, it says why.
+        const showcase = inShowcase();
+        const canNew = (!viewOnly || showcase) && researchDeviceAllows('direction-new');
+        const newOff = (add: HTMLElement): HTMLElement => markShowcaseOff(add, researchLinkMark('direction'), L.dirFormNew);
+        if (canNew) {
+            const add = el('button', 'link-button research-directions__new', L.dirNew);
+            add.type = 'button';
+            add.dataset.do = 'new';
+            if (showcase) newOff(add);
+            else if (view.down) holdForBridge(add);
+            else add.onclick = () => this.openDirectionForm({ mode: 'new', returnFocus: add });
+            aside = add;
+        }
+        // No directions at all: the title without a count, above the empty state.
+        const title = rows.length === 0 ? L.dirTitleEmpty : L.dirTitle(rows.filter(d => d.state === 'active').length);
+        const host = liveSection(body, { ...fold, title, aside });
+        host.classList.add('research-directions', 'research-directions--managed');
+        if (view.readOnly && !showcase) host.appendChild(el('p', 'research-directions__note', L.dirArchive));
+        else if (view.phoneOnly) host.appendChild(el('p', 'research-directions__note', L.dirPhoneOnly));
+        else if (view.down) host.appendChild(el('p', 'research-directions__note is-warn', L.dirBridgeDown));
+        const orderMode = s.caps?.orderMode;
+        if (orderMode && rows.length >= 2 && view.ordered) {
+            host.appendChild(el('p', 'research-directions__note', orderMode === 'strict' ? L.dirOrderStrict : L.dirOrderWeight));
+        }
+        if (rows.length === 0 && canNew) {
+            const empty = el('div', 'research-directions__empty');
+            empty.appendChild(el('p', 'research-directions__empty-text', L.dirEmptyNew));
+            const add = el('button', 'secondary research-directions__empty-new', L.dirNew);
+            add.type = 'button';
+            add.dataset.do = 'new';
+            if (showcase) newOff(add);
+            else if (view.down) holdForBridge(add);
+            else add.onclick = () => this.openDirectionForm({ mode: 'new', returnFocus: add });
+            empty.appendChild(add);
+            host.appendChild(empty);
+        }
+        const list = el('div', 'research-directions__list');
+        host.appendChild(list);
+        rows.forEach((d, i) => list.appendChild(this.managedDirectionRow(s, d, mode, i + 1, rows.length, view, nowShown)));
+        if (view.canOrder) this.wireDirectionDrop(list);
+        // Work outside the directions has no number and no place in the order: below them (none without directions);
+        // a research that groups it by branches shows them there, above the ended ones.
+        const branches = rows.length > 0 && this.appendOffLineSection(list, s, mode, view.canWrite, outside);
+        if (!branches && outside.length > 0 && rows.length > 0) list.appendChild(this.outsideDirectionRow(outside, mode));
+        if (ended.length > 0) {
+            const toggle = el('button', 'research-directions__inactive');
+            toggle.type = 'button';
+            toggle.dataset.ended = 'true';
+            toggle.setAttribute('aria-expanded', String(endedOpen));
+            const chevron = el('span', 'live-section__chevron', endedOpen ? '▾' : '▸');
+            chevron.setAttribute('aria-hidden', 'true');
+            toggle.append(chevron, el('span', undefined, L.dirEnded(ended.length)));
+            toggle.onclick = () => {
+                endedOpen = !endedOpen;
+                this.renderResearchOverview();
+            };
+            list.appendChild(toggle);
+            if (endedOpen) for (const d of ended) list.appendChild(this.endedDirectionRow(d, mode, view));
+        }
+    },
+
+    /**
+     * A direction of the order: handle, number, kind, the name (the arc
+     * while worked on, a chip while paused), one line of its state, ▲▼ on
+     * touch, ⋯; its detail when open.
+     */
+    managedDirectionRow(s: LiveSession, d: LiveDirection, mode: Mode, n: number, total: number, view: DirectionsView,
+        nowShown = false): HTMLElement {
+        const L = strings.live;
+        // The sheet (a narrow window, a phone): ▲▼ instead of the handle, a tap unfolds the row with its
+        // actions, no ⋯ (More… in the unfolded row); the app on a phone without the bridge only shows.
+        const sheet = mode === 'sheet';
+        const open = !view.phoneOnly && expanded === d.id;
+        const paused = d.state === 'paused';
+        const row = el('div', `research-direction research-direction--managed${paused ? ' is-paused' : ''}${open ? ' is-open' : ''}${freshDirections.has(d.id) ? ' is-new' : ''}`);
+        row.dataset.direction = d.id;
+        row.dataset.order = String(n);
+
+        if (sheet) {
+            // No handle column: the arrows move it.
+        } else if (view.canOrder) {
+            const handle = el('button', 'research-direction__handle');
+            handle.type = 'button';
+            handle.dataset.direction = d.id;
+            handle.setAttribute('aria-roledescription', L.dirHandle);
+            handle.setAttribute('aria-label', L.dirOrderSr(d.name, n, total));
+            const grip = el('span', undefined, '⋮⋮');
+            grip.setAttribute('aria-hidden', 'true');
+            handle.appendChild(grip);
+            handle.onkeydown = (e) => this.directionHandleKey(e, d.id);
+            this.wireDirectionTouchDrag(handle, row, d.id);
+            row.appendChild(handle);
+            if (window.matchMedia?.('(pointer: fine)').matches) this.wireDirectionDrag(row, d.id);
+        } else {
+            row.appendChild(el('span', 'research-direction__handle is-none'));
+        }
+
+        row.appendChild(el('span', 'research-direction__num', String(n)));
+
+        const icon = el('span', 'research-direction__icon', d.direction ? KIND_GLYPH[d.direction] : '');
+        icon.setAttribute('aria-hidden', 'true');
+        if (!d.direction) icon.classList.add('is-blank');
+        row.appendChild(icon);
+
+        const main = el('div', 'research-direction__main');
+        const head = el('button', 'research-direction__head');
+        head.type = 'button';
+        head.appendChild(el('span', 'research-direction__name', d.name));
+        if (d.working) head.appendChild(workingArc(s, d));
+        if (paused) head.appendChild(el('span', 'research-direction__chip', L.dirPausedChip(d.since ? shortDate(d.since) : '')));
+        if (view.phoneOnly) {
+            head.onclick = () => this.showDirectionInTree(d, mode);
+        } else {
+            head.setAttribute('aria-expanded', String(open));
+            head.onclick = () => {
+                expanded = open ? null : d.id;
+                this.renderResearchOverview();
+            };
+        }
+        main.appendChild(head);
+        const meta = this.managedDirectionMeta(s, d, mode, nowShown);
+        // Its state on its way (§4, 4b): "Pausing…" in its line, also folded.
+        const busyWords = rowBusyStatusEl(rowsBusy.view(d.id));
+        if (busyWords) meta.appendChild(busyWords);
+        if (meta.childElementCount > 0) main.appendChild(meta);
+        const problem = rowProblems.get(d.id);
+        if (problem) main.appendChild(directionProblemBox(problem));
+        if (open) main.appendChild(this.managedDirectionDetail(s, d, mode, view));
+        row.appendChild(main);
+
+        const side = el('div', 'research-direction__side');
+        // The moved row while its new order is written (§7, A20): "saving" with the small spinner at its end.
+        if (orderSaving && pendingOrder?.moved === d.id) {
+            side.appendChild(busyStatusEl(strings.busy.savingRow));
+        }
+        // A device's phone (spec 094 §4, 4.6): the order and the state through the ⋯'s sheet, no arrows.
+        const device = sheet && inDeviceMode();
+        if (view.ordered && !view.phoneOnly && !device) {
+            const order = shownOrder(s);
+            const at = order.indexOf(d.id);
+            const moves = el('div', 'research-direction__moves');
+            for (const [what, glyph, label] of [['up', '▲', L.dirMoveUp], ['down', '▼', L.dirMoveDown]] as const) {
+                const b = el('button', 'research-direction__move', glyph);
+                b.type = 'button';
+                b.dataset.move = what;
+                b.setAttribute('aria-label', `${label}: ${d.name}`);
+                const edge = what === 'up' ? at <= 0 : at < 0 || at >= order.length - 1;
+                if (edge) b.disabled = true;
+                else if (view.down) holdForBridge(b);
+                else b.onclick = () => this.moveDirection(d.id, what);
+                moves.appendChild(b);
+            }
+            side.appendChild(moves);
+        }
+        if (!view.readOnly && (!sheet || (device && researchDeviceAllows('direction')))) side.appendChild(this.directionMoreButton(s, d, view, device));
+        row.appendChild(side);
+        return row;
+    },
+
+    /** The ⋯ of a managed row (held while the bridge does not answer); `device`: a device's phone, its sheet of actions. */
+    directionMoreButton(s: LiveSession, d: LiveDirection, view: DirectionsView, device = false): HTMLElement {
+        const L = strings.live;
+        const more = el('button', 'live-queue-more research-direction__more', '⋯');
+        more.type = 'button';
+        more.dataset.direction = d.id;
+        more.setAttribute('aria-label', L.dirMenu);
+        more.setAttribute('aria-haspopup', 'menu');
+        if (view.down) holdForBridge(more);
+        // Its state on its way: the spinner in the ⋯'s place, no menu meanwhile.
+        else if (!drawRowMoreBusy(more, rowsBusy.view(d.id))) {
+            more.onclick = (e) => {
+                e.stopPropagation();
+                if (device) this.openDeviceDirectionSheet(more, s, d);
+                else this.openManagedDirectionMenu(more, s, d);
+            };
+        }
+        return more;
+    },
+
+    /**
+     * One line of a direction's state: its person · what runs now (or its
+     * tasks, what waits, when last) · its limits; a paused one says why, or
+     * that its running task finishes. While the Now section is seen in the
+     * same place, the task itself stands there: the line only says it is
+     * worked on (spec 057 D1).
+     */
+    managedDirectionMeta(s: LiveSession, d: LiveDirection, mode: Mode, nowShown = false): HTMLElement {
+        const L = strings.live;
+        const meta = el('div', 'research-direction__meta');
+        const run = s.working.find(w => w.research === d.id && !w.paused && w.task);
+        // Its own run (spec 126 U10 §1): "Agent at work: Claude" · "In Now ›" in place of the task (the sheet: the state only).
+        const own = this.lineRunOffer(s, d);
+        if (own?.kind === 'running' || own?.kind === 'starting') {
+            const focus = personByRefn(d.focus);
+            if (focus) {
+                const link = el('button', 'live-person-link');
+                link.innerHTML = fitNameHtml(focus, fullName(focus));
+                link.type = 'button';
+                link.onclick = () => this.overviewShowPerson(focus.id, mode);
+                meta.appendChild(link);
+            }
+            if (own.kind === 'starting') meta.appendChild(el('span', 'research-direction__run-meta', strings.live.runStateStarting));
+            else {
+                // A run that waits (an archive, the limit) says so, as Now and "Following:" do.
+                const agent = own.run?.agentName || d.agent || '';
+                const wait = lineRunWaitLine(own.run, agent);
+                const span = meta.appendChild(el('span', 'research-direction__run-meta', wait ?? L.lineRunWorkingMeta(agent)));
+                if (wait) span.classList.add('is-wait');
+                if (mode !== 'sheet') meta.appendChild(this.lineRunInNowLink(own.id, d.id));
+            }
+            if (d.state !== 'paused') for (const t of limitTexts(d)) meta.appendChild(el('span', 'research-direction__limit', t));
+            return meta;
+        }
+        if (d.state === 'paused') {
+            if (run) meta.appendChild(el('span', 'research-direction__now', L.dirFinishing(run.task)));
+            else if (d.reason) meta.appendChild(el('span', undefined, L.dirReason(d.reason)));
+            else if (d.tasks) meta.appendChild(el('span', undefined, L.dirTasks(d.tasks)));
+        } else {
+            const focus = personByRefn(d.focus);
+            if (focus) {
+                const link = el('button', 'live-person-link');
+                link.innerHTML = fitNameHtml(focus, fullName(focus));
+                link.type = 'button';
+                link.onclick = () => this.overviewShowPerson(focus.id, mode);
+                meta.appendChild(link);
+            }
+            if (run) {
+                const now = meta.appendChild(el('span', 'research-direction__now', directionNowText(run.task, nowShown)));
+                if (nowShown) now.title = L.dirNow(run.task);
+            }
+            else if (directionUnstarted(d) && !d.found) meta.appendChild(el('span', 'research-direction__empty', L.dirNoTasks));
+            else if (isEmpty(d)) meta.appendChild(el('span', 'research-direction__empty', L.dirEmpty));
+            else {
+                if (d.tasks) meta.appendChild(el('span', undefined, L.dirTasks(d.tasks)));
+                if (d.waiting) meta.appendChild(this.directionWaitingEl(s, d));
+                const last = d.last ? relativeDay(d.last.at) : '';
+                if (last) meta.appendChild(el('span', undefined, L.dirLastShort(last)));
+            }
+        }
+        // A paused one shows no limits (they stay in Edit).
+        if (d.state !== 'paused') for (const t of limitTexts(d)) meta.appendChild(el('span', 'research-direction__limit', t));
+        return meta;
+    },
+
+    /**
+     * The open detail of a managed direction: generations, what it found,
+     * its last session, then Pause / Restart (through the bridge), Work on it
+     * (its agent in the terminal) and Show in tree.
+     */
+    managedDirectionDetail(s: LiveSession, d: LiveDirection, mode: Mode, view: DirectionsView): HTMLElement {
+        const L = strings.live;
+        const detail = this.directionDetail(d, mode, { actions: false });
+        if (d.found) {
+            const found = d.found;
+            const line = el('div', 'research-direction__found');
+            line.appendChild(el('span', undefined, L.dirFoundIn(found.days)));
+            const people = found.people.map(personByRefn).filter((p): p is Person => !!p).map(p => p.id);
+            const parts = el('span', 'research-direction__found-parts');
+            for (const part of foundParts(found)) {
+                if (part === 'persons' && people.length > 0) {
+                    const link = el('button', 'live-person-link', L.dirFoundPersons(found.persons));
+                    link.type = 'button';
+                    link.dataset.do = 'found-people';
+                    link.onclick = () => { this.showDirectionFoundInTree(d, mode); };
+                    lightsGroup(link, 'direction-found', d.name);
+                    parts.appendChild(link);
+                } else {
+                    const text = part === 'sessions' ? L.dirFoundSessions(found.sessions)
+                        : part === 'persons' ? L.dirFoundPersons(found.persons) : L.dirFoundSources(found.sources);
+                    parts.appendChild(el('span', undefined, text));
+                }
+            }
+            line.appendChild(parts);
+            // Under the generations, above the last session.
+            const last = detail.querySelector('.research-direction__last');
+            detail.insertBefore(line, last);
+        }
+        const run = d.state === 'paused' ? s.working.find(w => w.research === d.id && !w.paused && w.task) : undefined;
+        if (run) detail.appendChild(el('div', 'research-direction__last', L.dirFinishingLong(d.since ? shortDate(d.since) : '', run.task)));
+        // The branches added to it (work outside the directions that now helps it).
+        this.appendDirectionBranches(detail, s, d, view.canWrite);
+
+        // Its own run (spec 126 U10 §1): above the actions, the button or its state.
+        const runBox = this.lineRunControl(s, d, mode, view);
+        if (runBox) detail.appendChild(runBox);
+
+        // A device's phone (spec 094 §4, 4.7): its actions are the ⋯'s sheet's, the detail only tells.
+        if (mode === 'sheet' && inDeviceMode()) return detail;
+        const actions = el('div', 'research-direction__actions');
+        if (!view.readOnly && d.state !== 'done') {
+            const what: DirectionStateDo = d.state === 'paused' ? 'resume' : 'pause';
+            const state = el('button', 'secondary research-direction__state', what === 'pause' ? L.dirPause : L.dirResume);
+            state.type = 'button';
+            state.dataset.do = what;
+            if (view.down) holdForBridge(state);
+            else if (rowsBusy.has(d.id)) {
+                // The row's state on its way: its words in the button past 120 ms (the width kept, §1.2).
+                const v = rowsBusy.view(d.id)!;
+                state.setAttribute('aria-disabled', 'true');
+                prepareBusy(state, v.label || strings.busy.saving);
+                state.dataset.busy = v.shown ? 'busy' : 'lock';
+                if (v.shown) state.setAttribute('aria-busy', 'true');
+            } else state.onclick = () => void this.changeDirectionState(d, what);
+            actions.appendChild(state);
+        }
+        const sheet = mode === 'sheet';
+        // The sheet: Edit in the row (the rest of the ⋯ behind More…).
+        if (sheet && !view.readOnly && d.state !== 'done') {
+            const edit = el('button', 'secondary research-direction__edit', L.dirEdit);
+            edit.type = 'button';
+            edit.dataset.do = 'edit';
+            if (view.down) holdForBridge(edit);
+            else edit.onclick = () => this.openDirectionForm({ mode: 'edit', direction: d, returnFocus: edit });
+            actions.appendChild(edit);
+        }
+        // Its agent at work: not for a paused one, never in an archive or while the research waits for its agent.
+        const work = d.state === 'active' && !sheet && !this.activeResearchNoAgent()
+            ? this.activeResearchLink('chat', { research: d.id }) : null;
+        if (work) {
+            const btn = setResearchActionLabel(el('button', 'link-button'), L.dirWork, researchLinkMark('chat'));
+            btn.type = 'button';
+            btn.dataset.do = 'work';
+            btn.onclick = () => this.launchResearchLink(work, 'agent');
+            actions.appendChild(btn);
+        }
+        if (directionPersonIds(d)) {
+            const btn = el('button', 'link-button', L.dirShow);
+            btn.type = 'button';
+            btn.dataset.do = 'show';
+            btn.onclick = () => this.showDirectionInTree(d, mode);
+            lightsGroup(btn, 'direction', d.name);
+            actions.appendChild(btn);
+        }
+        if (sheet && !view.readOnly) {
+            const more = el('button', 'link-button research-direction__sheet-more', L.dirMoreActions);
+            more.type = 'button';
+            more.dataset.do = 'more';
+            more.setAttribute('aria-haspopup', 'menu');
+            if (view.down) holdForBridge(more);
+            else more.onclick = (e) => {
+                e.stopPropagation();
+                this.openSheetDirectionMenu(more, s, d);
+            };
+            actions.appendChild(more);
+        }
+        if (actions.childElementCount > 0) detail.appendChild(actions);
+        return detail;
+    },
+
+    /**
+     * "N awaiting an answer" of a direction's row: with the research's direction at its items (`research`,
+     * spec 150 K1.2, K1.3) a link to them in Awaiting action; an older research: text as before.
+     */
+    directionWaitingEl(s: LiveSession, d: LiveDirection): HTMLElement {
+        const L = strings.live;
+        const n = d.waiting ?? 0;
+        if (scopedWaiting(s.waiting, { kind: 'line', id: d.id, name: d.name }).length === 0) {
+            return el('span', 'research-direction__waiting', L.dirWaiting(n));
+        }
+        const link = el('button', 'link-button research-direction__waiting is-link', L.dirWaitingOpen(n));
+        link.type = 'button';
+        link.onclick = (e) => {
+            e.stopPropagation();
+            this.openWaitingScope({ kind: 'line', id: d.id, name: d.name });
+        };
+        return link;
+    },
+
+    /** Its own run as the direction shows it (spec 126 U10 §1; null: not offered, see LineRunOffer). */
+    lineRunOffer(s: LiveSession, d: LiveDirection): LineRunOffer | null {
+        if (!runLinesOn(s.features) || d.state === 'done' || this.activeResearchNoAgent()) return null;
+        const runs = liveRuns(s);
+        const mine = lineRunOf(runs, d.id);
+        if (mine || d.run) return { kind: 'running', run: mine, id: mine?.id ?? d.run! };
+        // Nothing to start with: the research does not take the work link here.
+        // The showcase (spec 143 K4.1): no run of a line starts there.
+        if (!this.researchLinkAvailable('work') || inShowcase()) return null;
+        const starts = this.runStartsNow();
+        if (starts.some(x => x.scope === d.id && x.view.phase === 'starting')) return { kind: 'starting' };
+        // Starts of other runs on their way count against the most runs at once.
+        const others = starts.filter(x => x.scope !== d.id && x.view.phase === 'starting').length;
+        const block = lineRunBlock(d, runs, s.queueCounts, runLimit(s), others);
+        const n = s.queueCounts?.research[d.id] ?? d.tasks ?? 0;
+        if (!block) return { kind: 'offer', n };
+        if (block === 'running') return { kind: 'running', run: null, id: d.run ?? '' };
+        // Its queue empty while its tasks wait on the user (spec 150 K1.1): why it stands, the way to them.
+        if (block === 'empty') {
+            const waits = scopedWaiting(s.waiting, { kind: 'line', id: d.id, name: d.name });
+            if (waits.length > 0) {
+                const L = strings.live;
+                const why = waits.every(waitingForImages) ? L.lineRunStandsImages(waits.length) : L.lineRunStands(waits.length);
+                return { kind: 'held', why, limit: false, n, waiting: waits.length };
+            }
+        }
+        const why = lineRunWhy(block, runs);
+        return why ? { kind: 'held', why, limit: block === 'limit', n } : null;
+    },
+
+    /** "In Now ›" of a direction's own run: Now shown with the run's block flashed. */
+    lineRunInNowLink(runId: string, direction: string): HTMLElement {
+        const link = el('button', 'link-button research-direction__in-now', strings.live.lineRunInNow);
+        link.type = 'button';
+        link.dataset.run = runId;
+        link.onclick = (e) => {
+            e.stopPropagation();
+            this.showOverviewNowRun(runId, direction);
+        };
+        return link;
+    },
+
+    /**
+     * The block of a direction's own run in its detail (spec 126 U10 §1): the
+     * framed "Put an agent on this direction" (AI + terminal) with its
+     * sentence, held with the reason when it cannot start (never hidden);
+     * with its run the state "Agent at work · Claude · since 10:42" and
+     * "In Now ›". Not on the phone's sheet, read only, or where not offered.
+     */
+    lineRunControl(s: LiveSession, d: LiveDirection, mode: Mode, view: DirectionsView): HTMLElement | null {
+        if (mode === 'sheet' || view.readOnly) return null;
+        const offer = this.lineRunOffer(s, d);
+        if (!offer) return null;
+        const L = strings.live;
+        const box = el('div', 'research-direction__run');
+        box.dataset.lineRun = offer.kind;
+        if (offer.kind === 'running') {
+            const state = el('div', 'research-direction__run-state');
+            const dot = el('span', 'research-direction__run-dot');
+            dot.setAttribute('aria-hidden', 'true');
+            state.appendChild(dot);
+            const agent = offer.run?.agentName || d.agent || '';
+            const wait = lineRunWaitLine(offer.run, agent);
+            if (wait) {
+                state.classList.add('is-wait');
+                state.appendChild(el('span', undefined, wait));
+            } else {
+                state.appendChild(el('strong', undefined, L.lineRunWorking));
+                const at = offer.run?.since ? Date.parse(offer.run.since) : NaN;
+                const since = Number.isFinite(at) ? formatLiveClock(at, researchNow(), getCurrentLanguage()) : '';
+                const rest = agent && since ? L.lineRunWorkingSince(agent, since) : agent;
+                if (rest) state.appendChild(el('span', undefined, ` · ${rest}`));
+            }
+            box.appendChild(state);
+            if (offer.id) box.appendChild(this.lineRunInNowLink(offer.id, d.id));
+            return box;
+        }
+        const btn = el('button', 'secondary research-direction__state research-direction__run-btn');
+        btn.type = 'button';
+        btn.dataset.do = 'run';
+        setResearchActionLabel(btn, L.lineRun, researchLinkMark('work'));
+        box.appendChild(btn);
+        if (offer.kind === 'starting') {
+            btn.setAttribute('aria-disabled', 'true');
+            btn.setAttribute('aria-busy', 'true');
+            prepareBusy(btn, strings.busy.starting);
+            btn.dataset.busy = 'busy';
+            btn.onclick = (e) => e.preventDefault();
+            return box;
+        }
+        const why = el('p', 'research-direction__run-why');
+        if (offer.kind === 'held') {
+            btn.setAttribute('aria-disabled', 'true');
+            btn.classList.add('is-held');
+            btn.onclick = (e) => e.preventDefault();
+            why.id = `research-direction-run-why-${d.id}`;
+            btn.setAttribute('aria-describedby', why.id);
+            if (offer.waiting) {
+                // "Direction stalled: N tasks await action ›": its items in Awaiting action (spec 150 K1.2).
+                const open = el('button', 'link-button research-direction__run-waiting', offer.why);
+                open.type = 'button';
+                open.onclick = (e) => {
+                    e.stopPropagation();
+                    this.openWaitingScope({ kind: 'line', id: d.id, name: d.name });
+                };
+                why.appendChild(open);
+            } else why.appendChild(el('span', undefined, offer.why));
+            if (offer.limit) {
+                const settings = el('button', 'link-button research-direction__run-settings', L.runsSettingsLink);
+                settings.type = 'button';
+                settings.onclick = () => this.openRunsSettings();
+                why.append(' ', settings);
+            }
+        } else {
+            why.textContent = L.lineRunSub(offer.n);
+            btn.setAttribute('aria-haspopup', 'dialog');
+            if (view.down) holdForBridge(btn);
+            else btn.onclick = () => this.showLineRunDialog(s, d, btn);
+        }
+        box.appendChild(why);
+        return box;
+    },
+
+    /** An ended direction (folded below the order): no number; Restart beside it. */
+    endedDirectionRow(d: LiveDirection, mode: Mode, view: DirectionsView): HTMLElement {
+        const L = strings.live;
+        const open = mode !== 'sheet' && expanded === d.id;
+        const viewOnly = view.readOnly || view.phoneOnly;
+        const row = el('div', `research-direction research-direction--ended is-inactive${open ? ' is-open' : ''}`);
+        row.dataset.direction = d.id;
+        const icon = el('span', 'research-direction__icon', d.direction ? KIND_GLYPH[d.direction] : '');
+        icon.setAttribute('aria-hidden', 'true');
+        if (!d.direction) icon.classList.add('is-blank');
+        row.appendChild(icon);
+        const main = el('div', 'research-direction__main');
+        const head = el('button', 'research-direction__head');
+        head.type = 'button';
+        head.append(el('span', 'research-direction__name', d.name), el('span', 'research-direction__chip', L.dirDone));
+        if (mode === 'sheet') head.onclick = () => this.showDirectionInTree(d, mode);
+        else {
+            head.setAttribute('aria-expanded', String(open));
+            head.onclick = () => {
+                expanded = open ? null : d.id;
+                this.renderResearchOverview();
+            };
+        }
+        main.appendChild(head);
+        const bits = [d.reason ? L.dirReason(d.reason) : '', d.since ? L.dirSince(shortDate(d.since)) : ''].filter(Boolean);
+        if (bits.length > 0) {
+            const meta = el('div', 'research-direction__meta');
+            for (const b of bits) meta.appendChild(el('span', undefined, b));
+            main.appendChild(meta);
+        }
+        const problem = rowProblems.get(d.id);
+        if (problem) main.appendChild(directionProblemBox(problem));
+        if (open) main.appendChild(this.directionDetail(d, mode));
+        row.appendChild(main);
+        if (!viewOnly) {
+            const again = el('button', 'link-button research-direction__do', L.dirResume);
+            again.type = 'button';
+            again.dataset.do = 'resume';
+            if (view.down) holdForBridge(again);
+            // Its restart on its way (§5): the spinner after the link's text.
+            else if (!drawRowLinkBusy(again, rowsBusy.view(d.id))) again.onclick = () => void this.changeDirectionState(d, 'resume');
+            row.appendChild(again);
+        }
+        return row;
+    },
+
+    /** "Save as list…" of a line's ⋯ (spec 084 §6): the dialog with the line's rule, Keep up to date on. */
+    directionSaveListItem(d: LiveDirection): DirectionMenuItem {
+        return {
+            do: 'save-list', label: strings.research.dirSaveList,
+            run: () => this.showNewPersonList({ source: 'line', rule: { kind: 'line', directionId: d.id, lineName: d.name } }),
+        };
+    },
+
+    /**
+     * The ⋯ menu of a managed direction: Edit · Pause / Restart · End… ·
+     * the moves it can make · Save as list… · Work on it (its agent in the terminal).
+     */
+    /** "Check the line…" (spec 091 §1): the tree check's choice with the line's people. */
+    directionHealthItem(d: LiveDirection): DirectionMenuItem {
+        return {
+            do: 'health', label: strings.health.menuLine,
+            run: () => {
+                const ids = directionPersonIds(d);
+                this.openTreeHealthDialog({ scope: { kind: 'line', id: d.id, name: d.name || d.id, ...(ids ? { personIds: ids } : {}) } });
+            },
+        };
+    },
+
+    openManagedDirectionMenu(anchor: HTMLElement, s: LiveSession, d: LiveDirection): void {
+        const L = strings.live;
+        const items: (DirectionMenuItem | null)[] = [];
+        items.push({ do: 'edit', label: L.dirEdit, run: () => this.openDirectionForm({ mode: 'edit', direction: d, returnFocus: anchor }) });
+        if (d.state === 'active') items.push({ do: 'pause', label: L.dirPause, hint: L.dirPauseHint, run: () => void this.changeDirectionState(d, 'pause') });
+        else items.push({ do: 'resume', label: L.dirResume, hint: L.dirResumeHint, run: () => void this.changeDirectionState(d, 'resume') });
+        items.push({ do: 'done', label: L.dirEndMenu, hint: L.dirEndHint, run: () => this.openDirectionEnd(anchor, d) });
+        if (this.directionsView(s).canOrder) {
+            const order = shownOrder(s);
+            const at = order.indexOf(d.id);
+            const moves: DirectionMenuItem[] = [];
+            if (at > 0) moves.push({ do: 'up', label: L.dirMoveUp, run: () => this.moveDirection(d.id, 'up') });
+            if (at >= 0 && at < order.length - 1) moves.push({ do: 'down', label: L.dirMoveDown, run: () => this.moveDirection(d.id, 'down') });
+            // To the top only from the third place on (from the second it is Move up).
+            if (at > 1) moves.push({ do: 'top', label: L.dirMoveTop, run: () => this.moveDirection(d.id, 'top') });
+            if (moves.length > 0) items.push(null, ...moves);
+        }
+        // Save as list (spec 084 §6, 6e): stays in the app, so no mark.
+        if (!DataManager.listsReadOnly()) items.push(null, this.directionSaveListItem(d));
+        // The tree check of the line (spec 091 §1): the choice opens in the app, no mark.
+        items.push(this.directionHealthItem(d));
+        // Its own run (spec 126 U10 §1), before the conversation: held with the reason as its hint; absent while it runs.
+        const offer = this.lineRunOffer(s, d);
+        const runItem: DirectionMenuItem | null = offer?.kind === 'offer'
+            ? { do: 'run', label: L.lineRun, mark: researchLinkMark('work'), hint: L.lineRunHint, run: () => this.showLineRunDialog(s, d, anchor) }
+            : offer?.kind === 'held' || offer?.kind === 'starting'
+                ? { do: 'run', label: L.lineRun, mark: researchLinkMark('work'), hint: offer.kind === 'held' ? offer.why : strings.busy.starting, disabled: true, run: () => {} }
+                : null;
+        const work = d.state === 'active' && !this.activeResearchNoAgent() ? this.activeResearchLink('chat', { research: d.id }) : null;
+        if (runItem || work) items.push(null);
+        if (runItem) items.push(runItem);
+        if (work) {
+            items.push({
+                do: 'work', label: L.dirWork, mark: researchLinkMark('chat'), ...(runLinesOn(s.features) ? { hint: L.dirWorkHint } : {}),
+                run: () => this.launchResearchLink(work, 'agent'),
+            });
+        }
+        this.showDirectionMenu(anchor, d, items);
+    },
+
+    /**
+     * "Direction actions · {name}" of a device's phone (spec 094 §4, 4.7): a sheet
+     * from below with the moves the order allows, Pause / Restart, End… and
+     * Show in tree, each through the bridge without a mark. Working on the line
+     * with its agent: on a device that starts the agent (K3.15) the row as on
+     * the computer (AI + the terminal), else one quiet sentence says where.
+     */
+    openDeviceDirectionSheet(anchor: HTMLElement, s: LiveSession, d: LiveDirection): void {
+        const L = strings.live;
+        const rows: { id: string; label: string; sub?: string; run: () => void }[] = [];
+        if (this.directionsView(s).canOrder) {
+            const order = shownOrder(s);
+            const at = order.indexOf(d.id);
+            if (at > 0) rows.push({ id: 'device-dir-up', label: L.dirMoveUp, run: () => this.moveDirection(d.id, 'up') });
+            if (at >= 0 && at < order.length - 1) rows.push({ id: 'device-dir-down', label: L.dirMoveDown, run: () => this.moveDirection(d.id, 'down') });
+            if (at > 1) rows.push({ id: 'device-dir-top', label: L.dirMoveTop, run: () => this.moveDirection(d.id, 'top') });
+        }
+        if (d.state === 'active') rows.push({ id: 'device-dir-pause', label: L.dirPause, sub: L.dirPauseHint, run: () => void this.changeDirectionState(d, 'pause') });
+        else rows.push({ id: 'device-dir-resume', label: L.dirResume, sub: L.dirResumeHint, run: () => void this.changeDirectionState(d, 'resume') });
+        if (d.state !== 'done') rows.push({ id: 'device-dir-end', label: L.dirEndMenu, sub: L.dirEndHint, run: () => this.openDirectionEnd(anchor, d) });
+        if (directionPersonIds(d)) rows.push({ id: 'device-dir-show', label: L.dirShow, run: () => this.showDirectionInTree(d, 'sheet') });
+        rows.push({ id: 'device-dir-health', label: strings.health.menuLine, run: () => this.directionHealthItem(d).run() });
+        const pc = deviceComputerName();
+        // A device that starts the agent (K3.15 `agent.start`): the conversation as on the computer, through the gateway.
+        const work = d.state === 'active' && !this.activeResearchNoAgent() ? this.activeResearchLink('chat', { research: d.id }) : null;
+        const flags = researchMarkFlags(researchLinkMark('chat'));
+        const workRows = work ? [{ id: 'device-dir-work', label: L.dirWork, sub: L.dirWorkHint, ai: flags.ai, ext: flags.research, run: () => this.launchResearchLink(work, 'agent') }] : [];
+        // The quiet sentence after the rows (a block's own comes before its rows).
+        this.presentMenuSheet(L.dirActions(d.name), [
+            ...(workRows.length ? [{ rows: workRows }, { rows, divider: true }] : [{ rows }]),
+            ...(d.state === 'active' && pc && !work ? [{ rows: [], quiet: strings.device.dirWorkOnComputer(pc) }] : []),
+        ], { overlayClass: 'research-direction-sheet' });
+    },
+
+    /**
+     * More… of an unfolded row in the sheet: what the row does not show
+     * (End…, Move to the top, Work on it with its agent in the terminal);
+     * Pause, Edit, Show in tree and ▲▼ are on the row.
+     */
+    openSheetDirectionMenu(anchor: HTMLElement, s: LiveSession, d: LiveDirection): void {
+        const L = strings.live;
+        const items: (DirectionMenuItem | null)[] = [];
+        if (d.state !== 'done') items.push({ do: 'done', label: L.dirEndMenu, hint: L.dirEndHint, run: () => this.openDirectionEnd(anchor, d) });
+        if (this.directionsView(s).canOrder && shownOrder(s).indexOf(d.id) > 1) {
+            items.push({ do: 'top', label: L.dirMoveTop, run: () => this.moveDirection(d.id, 'top') });
+        }
+        if (!DataManager.listsReadOnly()) {
+            if (items.length > 0) items.push(null);
+            items.push(this.directionSaveListItem(d));
+        }
+        items.push(this.directionHealthItem(d));
+        const work = d.state === 'active' && !this.activeResearchNoAgent() ? this.activeResearchLink('chat', { research: d.id }) : null;
+        if (work) {
+            if (items.length > 0) items.push(null);
+            items.push({ do: 'work', label: L.dirWork, mark: researchLinkMark('chat'), run: () => this.launchResearchLink(work, 'agent') });
+        }
+        this.showDirectionMenu(anchor, d, items);
+    },
+
+    /**
+     * End a direction, asked first: a small dialog by its ⋯ with an optional
+     * reason (Enter ends, Esc cancels, focus back on the ⋯).
+     */
+    openDirectionEnd(anchor: HTMLElement, d: LiveDirection): void {
+        this.closeDirectionMenu();
+        this.closeDirectionEnd();
+        const L = strings.live;
+        const box = el('div', 'research-direction-end');
+        box.id = 'research-direction-end';
+        box.dataset.direction = d.id;
+        box.setAttribute('role', 'dialog');
+        box.setAttribute('aria-label', L.dirEndAsk(d.name));
+        box.appendChild(el('div', 'research-direction-end__title', L.dirEndAsk(d.name)));
+        box.appendChild(el('p', 'research-direction-end__text', L.dirEndText));
+        const label = el('label', 'research-direction-end__label', L.dirReasonLabel);
+        const input = el('input', 'research-direction-end__reason');
+        input.type = 'text';
+        input.maxLength = 400;
+        label.appendChild(input);
+        box.appendChild(label);
+        const buttons = el('div', 'research-direction-end__buttons');
+        const cancel = el('button', 'secondary', L.dirCancel);
+        cancel.type = 'button';
+        const confirm = el('button', 'primary', L.dirEndConfirm);
+        confirm.type = 'button';
+        confirm.dataset.do = 'done';
+        buttons.append(cancel, confirm);
+        box.appendChild(buttons);
+        document.body.appendChild(box);
+        const rect = anchor.getBoundingClientRect();
+        const narrow = window.innerWidth <= 640;
+        if (narrow) box.classList.add('is-sheet');
+        else {
+            const left = Math.max(8, Math.min(rect.right - box.offsetWidth, window.innerWidth - box.offsetWidth - 8));
+            const below = rect.bottom + 4;
+            const top = below + box.offsetHeight > window.innerHeight - 8 ? Math.max(8, rect.top - box.offsetHeight - 4) : below;
+            box.style.left = `${Math.round(left)}px`;
+            box.style.top = `${Math.round(top)}px`;
+        }
+        const back = (): void => {
+            this.closeDirectionEnd();
+            focusDirectionControl(d.id, focusSelector(anchor), anchor);
+        };
+        const end = (): void => {
+            const reason = input.value.trim();
+            this.closeDirectionEnd();
+            focusDirectionControl(d.id, focusSelector(anchor), anchor);
+            void this.changeDirectionState(d, 'done', { reason });
+        };
+        cancel.onclick = back;
+        confirm.onclick = end;
+        input.onkeydown = (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                end();
+            }
+        };
+        const onKey = (e: KeyboardEvent): void => {
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                back();
+            }
+        };
+        const onDown = (e: Event): void => {
+            if (!box.contains(e.target as Node)) this.closeDirectionEnd();
+        };
+        document.addEventListener('keydown', onKey, true);
+        const arm = setTimeout(() => document.addEventListener('pointerdown', onDown, true), 0);
+        endPopoverCleanup = () => {
+            clearTimeout(arm);
+            document.removeEventListener('keydown', onKey, true);
+            document.removeEventListener('pointerdown', onDown, true);
+        };
+        input.focus();
+    },
+
+    closeDirectionEnd(): void {
+        endPopoverCleanup?.();
+        endPopoverCleanup = null;
+        document.getElementById('research-direction-end')?.remove();
+    },
+
+    /**
+     * Pause, end or restart a direction through the bridge: the row at once
+     * in its new state, a toast with Undo (the state before, through the
+     * bridge again), a busy research tried once more after 3 s, a refusal
+     * said at the row. The research's new version is the tree's own.
+     */
+    async changeDirectionState(d: LiveDirection, what: DirectionStateDo,
+        opts: { reason?: string; undo?: boolean; undoFailed?: (said: string, final?: boolean) => void } = {}): Promise<boolean> {
+        this.closeDirectionMenu();
+        const s = researchSession();
+        if (!s || s.ended || !this.directionsView(s).canWrite || rowsBusy.has(d.id)) return false;
+        const L = strings.live;
+        const before = s.researches.find(x => x.id === d.id) ?? d;
+        const words = what === 'pause' ? strings.busy.pausing : what === 'resume' ? strings.busy.resuming : strings.busy.saving;
+        rowsBusy.start(d.id, words, () => this.redrawDirections());
+        rowProblems.delete(d.id);
+        this.redrawDirections();
+        const head = await this.waitingHeadBeforeWrite(s);
+        const r = await withBusyRetry(() => setDirectionState(s.bridge.base, d.id, what, opts.reason));
+        await rowsBusy.end(d.id);
+        if (researchSession() !== s || s.ended) return false;
+        if (!r.ok) {
+            if (r.code === 'archive') archiveSaid = s.bridge.base;
+            if (opts.undo) {
+                // Undo lives in a toast: its failure is said in one too (the change stays).
+                const said = r.code === 'held' ? r.held?.said || r.reason : r.reason;
+                this.redrawDirections();
+                // The toast's Undo working in it (§4): its end is said there.
+                if (opts.undoFailed) opts.undoFailed(said ? L.dirUndoFailedSaid(said) : L.dirUndoFailed, !!said);
+                else this.showToast(said ? L.dirUndoFailedSaid(said) : L.dirUndoFailed, 8000, { kind: 'direction', alert: true });
+                return false;
+            }
+            rowProblems.set(d.id, {
+                text: directionRefusedText(r), tone: r.code === 'busy' ? 'warn' : 'danger',
+                ...(directionRetryHelps(r) ? { retry: () => void this.changeDirectionState(d, what, opts) } : {}),
+            });
+            this.redrawDirections();
+            return false;
+        }
+        if (r.head) this.researchTakeOwnWriteHead(s.researchId, head, r.head, r.parent);
+        const next: LiveDirection = r.direction?.id === d.id ? r.direction : {
+            ...before, state: stateAfter(what), since: new Date().toISOString(),
+            ...(opts.reason ? { reason: opts.reason } : {}),
+        };
+        s.researches = s.researches.map(x => x.id === d.id ? next : x);
+        if (what === 'done' && expanded === d.id) expanded = null;
+        this.redrawDirections();
+        if (!opts.undo && before.state !== next.state) {
+            const message = what === 'pause' ? L.dirToastPaused : what === 'done' ? L.dirToastEnded : L.dirToastResumed;
+            const backTo = stateBack(before.state);
+            this.showToast(message, 6000, {
+                kind: 'direction',
+                action: {
+                    label: L.dirUndo, work: { label: strings.busy.reverting, sub: next.name },
+                    run: () => undoInToast(said => this.changeDirectionState(next, backTo,
+                        { undo: true, undoFailed: said, ...(before.reason ? { reason: before.reason } : {}) })),
+                },
+            });
+        }
+        this.researchStatusAfterWrite(s);
+        return true;
+    },
+
+    /**
+     * Move a direction in the order: at once in the section, written after
+     * 400 ms without another move (a series of moves is one write). The
+     * order said aloud for a screen reader; `focusHandle`: the moved row's
+     * handle keeps the focus.
+     */
+    moveDirection(id: string, move: DirectionMove | { drop: number }, focusHandle = false): void {
+        this.closeDirectionMenu();
+        const s = researchSession();
+        if (!s || s.ended || !this.directionsView(s).canOrder) return;
+        const current = shownOrder(s);
+        const next = typeof move === 'object' ? dropInOrder(current, id, move.drop) : moveInOrder(current, id, move);
+        if (sameOrder(next, current)) return;
+        pendingOrder = { base: s.bridge.base, order: next, moved: id };
+        rowProblems.delete(id);
+        this.directionOrderWriter(s).move(next);
+        this.redrawDirections();
+        const d = s.researches.find(x => x.id === id);
+        if (d) announceDirections(strings.live.dirOrderSr(d.name, next.indexOf(id) + 1, next.length));
+        if (focusHandle) {
+            document.querySelector<HTMLElement>(`#research-overview .research-direction__handle[data-direction="${CSS.escape(id)}"]`)?.focus();
+        }
+    },
+
+    /** The writer of the followed bridge's order (a new one for another bridge). */
+    directionOrderWriter(s: LiveSession): DirectionOrderWriter {
+        if (orderWriter?.base === s.bridge.base) return orderWriter.writer;
+        orderWriter?.writer.cancel();
+        const base = s.bridge.base;
+        const writer = new DirectionOrderWriter(async (order) => {
+            orderSaving = true;
+            announceBusy(strings.busy.savingRow);
+            this.redrawDirections();
+            const head = await this.waitingHeadBeforeWrite(s);
+            const r = await withBusyRetry(() => writeDirectionOrder(base, order));
+            orderSaving = false;
+            if (researchSession() !== s || s.ended) return;
+            const moved = pendingOrder?.moved;
+            if (r.ok) {
+                if (r.head) this.researchTakeOwnWriteHead(s.researchId, head, r.head, r.parent);
+                const said = r.order.length > 0 ? r.order : order;
+                s.researches = s.researches.map(x => said.includes(x.id) ? { ...x, order: said.indexOf(x.id) + 1 } : x);
+                if (!writer.waiting && pendingOrder && sameOrder(pendingOrder.order, order)) pendingOrder = null;
+                this.researchStatusAfterWrite(s);
+            } else if (!writer.waiting) {
+                // The order of the last status again; the box at the row moved last tries the same order again.
+                pendingOrder = null;
+                if (r.code === 'archive') archiveSaid = base;
+                if (moved) {
+                    rowProblems.set(moved, {
+                        text: r.code === 'busy' ? strings.live.dirOrderBusy : directionRefusedText(r),
+                        tone: r.code === 'busy' ? 'warn' : 'danger',
+                        ...(directionRetryHelps(r) ? {
+                            retry: () => {
+                                pendingOrder = { base, order, moved };
+                                rowProblems.delete(moved);
+                                writer.move(order);
+                                this.redrawDirections();
+                            },
+                        } : {}),
+                    });
+                }
+            }
+            this.redrawDirections();
+        });
+        orderWriter = { base, writer };
+        return writer;
+    },
+
+    /** Alt+↑ / Alt+↓ / Alt+Home on a handle: the row moves, the focus stays on its handle. */
+    directionHandleKey(e: KeyboardEvent, id: string): void {
+        if (!e.altKey || e.ctrlKey || e.metaKey) return;
+        const move: DirectionMove | null = e.key === 'ArrowUp' ? 'up' : e.key === 'ArrowDown' ? 'down' : e.key === 'Home' ? 'top' : null;
+        if (!move) return;
+        e.preventDefault();
+        this.moveDirection(id, move, true);
+    },
+
+    /** A row dragged by mouse (the source dimmed, a line where it lands; Esc cancels). */
+    wireDirectionDrag(row: HTMLElement, id: string): void {
+        row.draggable = true;
+        row.ondragstart = (e) => {
+            if ((e.target as HTMLElement | null)?.closest?.('input, textarea')) return;
+            dragging = id;
+            e.dataTransfer?.setData('text/plain', id);
+            if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+            row.classList.add('is-drag-source');
+        };
+        row.ondragend = () => {
+            row.classList.remove('is-drag-source');
+            this.endDirectionDrag();
+        };
+    },
+
+    /** The list takes a dragged row: the drop line follows, a drop moves it. */
+    wireDirectionDrop(list: HTMLElement): void {
+        list.ondragover = (e) => {
+            if (!dragging) return;
+            e.preventDefault();
+            if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+            showDropLine(list, dropIndexAt(list, e.clientY));
+        };
+        list.ondragleave = (e) => {
+            if (!list.contains(e.relatedTarget as Node | null)) hideDropLine(list);
+        };
+        list.ondrop = (e) => {
+            if (!dragging) return;
+            e.preventDefault();
+            const id = dragging;
+            const at = dropIndexAt(list, e.clientY);
+            this.endDirectionDrag(false);
+            this.moveDirection(id, { drop: at });
+        };
+    },
+
+    /**
+     * Touch (a tablet): the handle held 300 ms picks the row up, it follows
+     * the finger, lifting it drops the row there; a move before that scrolls.
+     */
+    wireDirectionTouchDrag(handle: HTMLElement, row: HTMLElement, id: string): void {
+        handle.onpointerdown = (e) => {
+            if (e.pointerType === 'mouse') return;
+            const list = row.parentElement;
+            if (!list) return;
+            const x0 = e.clientX;
+            const y0 = e.clientY;
+            let held = false;
+            const timer = setTimeout(() => {
+                held = true;
+                dragging = id;
+                row.classList.add('is-drag-source');
+                try { handle.setPointerCapture(e.pointerId); } catch { /* gone meanwhile */ }
+            }, 300);
+            const onMove = (m: PointerEvent): void => {
+                if (!held) {
+                    if (Math.hypot(m.clientX - x0, m.clientY - y0) > 8) stop();
+                    return;
+                }
+                m.preventDefault();
+                showDropLine(list, dropIndexAt(list, m.clientY));
+            };
+            const onUp = (u: PointerEvent): void => {
+                const at = held ? dropIndexAt(list, u.clientY) : -1;
+                stop();
+                if (at >= 0) this.moveDirection(id, { drop: at }, true);
+            };
+            const stop = (): void => {
+                clearTimeout(timer);
+                handle.removeEventListener('pointermove', onMove);
+                handle.removeEventListener('pointerup', onUp);
+                handle.removeEventListener('pointercancel', stop);
+                row.classList.remove('is-drag-source');
+                if (held) this.endDirectionDrag(false);
+            };
+            handle.addEventListener('pointermove', onMove);
+            handle.addEventListener('pointerup', onUp);
+            handle.addEventListener('pointercancel', stop);
+        };
+    },
+
+    /** A drag ended: the drop line goes; a redraw held back is done (`redraw`: unless a move redraws anyway). */
+    endDirectionDrag(redraw = true): void {
+        dragging = null;
+        document.querySelectorAll<HTMLElement>('#research-overview .research-directions__list').forEach(hideDropLine);
+        if (redrawAfterDrag) {
+            redrawAfterDrag = false;
+            if (redraw) this.renderResearchOverview();
+        }
+    },
+
+    /** Redraw the overview keeping the focused control of a direction and sliding the rows that moved. */
+    redrawDirections(): void {
+        if (dragging) {
+            redrawAfterDrag = true;
+            return;
+        }
+        const a = document.activeElement as HTMLElement | null;
+        const row = a?.closest?.<HTMLElement>('#research-overview .research-direction[data-direction]');
+        const keep = row && a ? { id: row.dataset.direction!, sel: focusSelector(a) } : null;
+        const tops = directionRowTops();
+        this.renderResearchOverview();
+        playDirectionMoves(tops);
+        if (keep && (!document.activeElement || document.activeElement === document.body || !document.activeElement.isConnected)) {
+            focusDirectionControl(keep.id, keep.sel);
+        }
     },
 
     /** One direction: kind, name (and the arc while worked on), person and counts, ⋯; its detail when open. */
@@ -397,11 +1815,7 @@ export const researchDirectionsMethods = uiModule({
         head.type = 'button';
         const name = el('span', 'research-direction__name', d.name);
         head.appendChild(name);
-        if (d.working && d.state === 'active') {
-            const arc = el('span', 'agent-mark agent-mark--spin');
-            arc.setAttribute('aria-hidden', 'true');
-            head.appendChild(arc);
-        }
+        if (d.working && d.state === 'active') head.appendChild(workingArc(s, d));
         if (d.state !== 'active') head.appendChild(el('span', 'research-direction__chip', d.state === 'paused' ? L.dirPaused : L.dirDone));
         if (phone) {
             // Phone: a tap shows the direction's people in the tree.
@@ -429,10 +1843,10 @@ export const researchDirectionsMethods = uiModule({
                 meta.appendChild(link);
             }
             if (isEmpty(d)) {
-                meta.appendChild(el('span', 'research-direction__empty', phone ? L.dirEmptyPhone : L.dirEmpty));
+                meta.appendChild(el('span', 'research-direction__empty', phone && !inDeviceMode() ? L.dirEmptyPhone : L.dirEmpty));
             } else {
                 if (d.tasks) meta.appendChild(el('span', undefined, L.dirTasks(d.tasks)));
-                if (d.waiting) meta.appendChild(el('span', 'research-direction__waiting', L.dirWaiting(d.waiting)));
+                if (d.waiting) meta.appendChild(this.directionWaitingEl(s, d));
             }
         }
         if (meta.childElementCount > 0) main.appendChild(meta);
@@ -500,8 +1914,8 @@ export const researchDirectionsMethods = uiModule({
         return row;
     },
 
-    /** The open detail: generations (ancestors), the last session, Work on it, Show in tree. */
-    directionDetail(d: LiveDirection, mode: Mode): HTMLElement {
+    /** The open detail: generations (ancestors), the last session, Work on it, Show in tree (`actions: false`: without them). */
+    directionDetail(d: LiveDirection, mode: Mode, opts: { actions?: boolean } = {}): HTMLElement {
         const L = strings.live;
         const detail = el('div', 'research-direction__detail');
         if (d.direction === 'ancestors' && d.generations && d.generations.length > 0) {
@@ -521,9 +1935,10 @@ export const researchDirectionsMethods = uiModule({
             detail.appendChild(grid);
         }
         if (d.last) detail.appendChild(el('div', 'research-direction__last', L.dirLast(shortDate(d.last.at), d.last.text)));
+        if (opts.actions === false) return detail;
         const actions = el('div', 'research-direction__actions');
-        // Nothing that leads to an agent in an archive or while the research waits for one.
-        const work = this.activeResearchNoAgent() ? null : this.activeResearchLink('chat', { research: d.id });
+        // Nothing that leads to an agent in an archive or while the research waits for one; only an active line is worked on.
+        const work = d.state !== 'active' || this.activeResearchNoAgent() ? null : this.activeResearchLink('chat', { research: d.id });
         if (work) {
             const btn = setResearchActionLabel(el('button', 'link-button'), L.dirWork, researchLinkMark('chat'));
             btn.type = 'button';
@@ -536,10 +1951,24 @@ export const researchDirectionsMethods = uiModule({
             btn.type = 'button';
             btn.dataset.do = 'show';
             btn.onclick = () => this.showDirectionInTree(d, mode);
+            lightsGroup(btn, 'direction', d.name);
             actions.appendChild(btn);
         }
         if (actions.childElementCount > 0) detail.appendChild(actions);
         return detail;
+    },
+
+    /**
+     * The people of what a direction found lit up in the tree, named by the
+     * direction (false: none of them is in the tree).
+     */
+    showDirectionFoundInTree(d: LiveDirection, mode: Mode): boolean {
+        const people = (d.found?.people ?? []).map(personByRefn).filter((p): p is Person => !!p).map(p => p.id);
+        if (people.length === 0) return false;
+        if (mode === 'sheet') this.closeResearchOverview();
+        selectionLit = false;
+        this.startPersonHighlight('direction-found', d.name, people, null);
+        return true;
     },
 
     /** The direction's people lit up in the tree, named by the direction. */
@@ -558,8 +1987,19 @@ export const researchDirectionsMethods = uiModule({
         if (url) this.launchResearchLink(url);
     },
 
-    /** The ⋯ menu of a direction: each action with one line of what it does. */
+    /** The ⋯ menu of a direction (an older research): each action in its terminal, with one line of what it does. */
     openDirectionMenu(anchor: HTMLElement, d: LiveDirection): void {
+        const L = strings.live;
+        const items: [ResearchDirectionDo, string, string][] = d.state === 'active'
+            ? [['pause', L.dirPause, L.dirPauseHint], ['done', L.dirEnd, L.dirEndHint]]
+            : [['resume', L.dirResume, L.dirResumeHint]];
+        this.showDirectionMenu(anchor, d, items.map(([what, label, hint]) => ({
+            do: what, label, hint, mark: researchLinkMark('direction'), run: () => this.runDirection(d.id, what),
+        })));
+    },
+
+    /** A direction's ⋯ menu of `items` (null: a separator); again on the same direction closes it. */
+    showDirectionMenu(anchor: HTMLElement, d: LiveDirection, items: readonly (DirectionMenuItem | null)[]): void {
         const wasOpen = document.getElementById('live-direction-menu')?.dataset.direction === d.id;
         this.closeDirectionMenu();
         if (wasOpen) return;
@@ -569,18 +2009,41 @@ export const researchDirectionsMethods = uiModule({
         menu.dataset.direction = d.id;
         menu.setAttribute('role', 'menu');
         menu.setAttribute('aria-label', L.dirMenu);
-        const items: [ResearchDirectionDo, string, string][] = d.state === 'active'
-            ? [['pause', L.dirPause, L.dirPauseHint], ['done', L.dirEnd, L.dirEndHint]]
-            : [['resume', L.dirResume, L.dirResumeHint]];
-        for (const [what, label, hint] of items) {
+        for (const it of items) {
+            if (!it) {
+                const sep = el('div', 'context-menu-divider');
+                sep.setAttribute('role', 'separator');
+                menu.appendChild(sep);
+                continue;
+            }
             const item = el('div', 'context-menu-item research-direction-menu__item');
             item.setAttribute('role', 'menuitem');
             item.tabIndex = -1;
-            item.dataset.do = what;
-            item.append(setResearchActionLabel(el('span', 'research-direction-menu__label'), label, researchLinkMark('direction')), el('span', 'research-direction-menu__hint', hint));
-            item.onclick = () => this.runDirection(d.id, what);
+            item.dataset.do = it.do;
+            const label = el('span', 'research-direction-menu__label');
+            if (it.mark) setResearchActionLabel(label, it.label, it.mark);
+            else label.textContent = it.label;
+            item.appendChild(label);
+            if (it.hint) item.appendChild(el('span', 'research-direction-menu__hint', it.hint));
+            if (it.disabled) {
+                // Shown, focusable, does nothing: its hint says why.
+                item.setAttribute('aria-disabled', 'true');
+                item.classList.add('is-disabled');
+                item.onclick = (e) => e.stopPropagation();
+                menu.appendChild(item);
+                continue;
+            }
+            const run = it.run;
+            item.onclick = () => {
+                this.closeDirectionMenu();
+                run();
+            };
             item.onkeydown = (e) => {
-                if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); this.runDirection(d.id, what); }
+                if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    this.closeDirectionMenu();
+                    run();
+                }
             };
             menu.appendChild(item);
         }
@@ -630,8 +2093,10 @@ export const researchDirectionsMethods = uiModule({
     /** Open the overview on a direction: Directions unfolded, its detail open. */
     openResearchDirection(id: string): void {
         expanded = id;
-        const s = liveSession();
-        if (s?.researches.find(d => d.id === id)?.state !== 'active') inactiveOpen = true;
+        const s = researchSession();
+        const state = s?.researches.find(d => d.id === id)?.state;
+        if (state !== 'active') inactiveOpen = true;
+        if (state === 'done') endedOpen = true;
         this.unfoldOverviewSection('directions');
         if (this.isResearchOverviewOpen()) this.renderResearchOverview();
         else this.openResearchOverview();
@@ -647,7 +2112,7 @@ export const researchDirectionsMethods = uiModule({
      */
     personDirection(personId: PersonId, action: string): LiveDirection | null {
         const kind = MENU_KIND[action];
-        const s = liveSession();
+        const s = researchSession();
         const refn = DataManager.getPerson(personId)?.refn;
         if (!kind || !s || s.ended || s.treeId !== DataManager.getCurrentTreeId() || !refn) return null;
         const mine = s.researches.filter(d => d.direction === kind && d.focus === refn);

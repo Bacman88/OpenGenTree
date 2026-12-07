@@ -4,7 +4,8 @@
  * Computes geometric primitives for the debug overlay visualization.
  */
 
-import { LayoutConfig, personCardHeight } from '../../types.js';
+import { LayoutConfig } from '../../types.js';
+import { personCardHeight } from '../../layout-config.js';
 import { computeGenerationBands } from './bands.js';
 import {
     DebugSnapshot,
@@ -64,7 +65,7 @@ export function computeDebugGeometry(
     }
 
     // Band top and height of each generation (cards top-aligned in it)
-    const bands = computeGenerationBands(genModel, personX, config);
+    const bands = computeGenerationBands(genModel, personX, config, snapshot.routed?.gapExtra);
     const genY = bands.top;
     const bandHeight = (gen: number) => bands.height.get(gen) ?? config.cardHeight;
 

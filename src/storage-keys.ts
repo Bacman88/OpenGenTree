@@ -42,4 +42,32 @@ export const FAN_STORAGE_KEYS = {
     color: 'strom-fan-color',
     /** Legend card open: '1' / '0'. */
     legendOpen: 'strom-fan-legend-open',
+    /** "Other" (the smaller family lines) of the legend expanded: '1' / '0' (spec 114 §4). */
+    legendOtherOpen: 'strom-fan-legend-other',
+    /** The default look (spec 118 §7, §10; Settings and "Save as default" write them): 'color' / 'pastel' / 'antique' / 'mono'. */
+    style: 'strom-fan-style',
+    /** 'all' / 'main' (the 10 largest family lines coloured). */
+    rodScope: 'strom-fan-rod-scope',
+    /** 'years' / 'places' / 'names'. */
+    content: 'strom-fan-content',
+    /** Portraits wherever a sector is large enough at the zoom (spec 118 K2.8): '1' / '0'. */
+    portraits: 'strom-fan-portraits',
 } as const;
+
+/** sessionStorage: the fan's current look while it differs from the default (JSON FanLook, spec 118 §10). */
+export const FAN_LOOK_SESSION_KEY = 'strom-fan-look-session';
+
+/** The tree view's folding of the minimap and the legend (localStorage, one choice for all trees on this device). */
+export const TREE_UI_STORAGE_KEYS = {
+    /** Minimap open: '1' / '0' (a phone held sideways without it: folded). */
+    minimapOpen: 'strom-minimap-open',
+    /** Tree legend open: '1' / '0' (a computer and a tablet; a phone never reads or writes it). */
+    legendOpen: 'strom-tree-legend-open',
+    /** JSON list of the legend's marks it has already shown open (the folded chip's dot names the others). */
+    legendSeen: 'strom-tree-legend-seen',
+} as const;
+
+/** localStorage: the fingerprint the kept copy of the research's version stands for (written at once; the copy keeps its own). */
+export const RESEARCH_COPY_FP_KEY = 'strom-research-base-fp:';
+/** localStorage: the fingerprint of the kept copy before the last written send. */
+export const RESEARCH_PREV_COPY_FP_KEY = 'strom-research-base-prev-fp:';

@@ -4,14 +4,18 @@
  * builder's structural output.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { StorageManager } from '../storage.js';
+import { expandImageText } from '../image-expand.js';
 import {
     buildFanModel, buildFanSvg, buildFanPosterSvg, fanPosterGeometry, FanModel, FOCUS_R, RING_W, ancestorRingRadii,
+    fanPortraitPeople, fanPrintPortraitMinPx, FAN_PORTRAIT_MIN_PX, FAN_PORTRAIT_MIN_MM, FAN_SVG_TEXT_FLOOR_PX,
 } from '../fan-chart.js';
-import { FAN_PALETTES, fanLineColor } from '../fan-colors.js';
-import { estimateFanMeasure as estimate, fanScreenSizes } from '../fan-labels.js';
+import { FAN_PALETTES, fanLineColor, fanPalette } from '../fan-colors.js';
+import { estimateFanMeasure as estimate, fanPrintSizes, fanScreenSizes } from '../fan-labels.js';
 import { StromData, Person, PersonId, Gender, Partnership, PartnershipId } from '../types.js';
-import { calibrationWorkload, machineFactor, normalizedMs } from './helpers/perf-budget.js';
+import { calibrationWorkload, machineFactor, normalizedMs, measureAgainstBudget, budgetReport } from './helpers/perf-budget.js';
+import type { FanPortrait } from '../fan-chart.js';
 
 function person(id: string, gender: Gender = 'male', parentIds: string[] = [], o: Partial<Person> = {}): Person {
     return {
@@ -155,6 +159,37 @@ describe('buildFanSvg', () => {
         expect(svg).toContain('Maximilián Bartoloměj Kratochvílovský');
     });
 
+    it('"Hide others" (098 §11b): the sectors of the others empty dashed outlines in their places, the focus as always', () => {
+        const d = data([
+            person('me', 'male', ['f', 'm']),
+            person('f', 'male', ['ff', 'fm'], { birthDate: '1900', deathDate: '1970' }),
+            person('m', 'female', ['mf'], { birthDate: '1905', deathDate: '1980' }),
+            person('ff', 'male'), person('fm', 'female'), person('mf', 'male'),
+        ]);
+        const model = buildFanModel(d, 'me' as PersonId, 3)!;
+        const all = buildFanSvg(model, { ...svgOpts, ppu: 3, measure: estimate });
+        const kept = buildFanSvg(model, { ...svgOpts, ppu: 3, measure: estimate, keepOnly: new Set(['m', 'mf'] as PersonId[]) });
+        // The mother's side as before (same shape), the father's side empty outlines without people.
+        const pathOf = (svg: string, key: string) => new RegExp(`data-fan-key="${key}"[^>]*>(?:<[^>]+>)*?<path class="fan-fill[^"]*" d="([^"]+)"`).exec(svg)?.[1];
+        expect(pathOf(kept, 'a3')).toBe(pathOf(all, 'a3'));
+        expect(pathOf(kept, 'a6')).toBe(pathOf(all, 'a6'));
+        expect(kept).toContain('data-fan-person="me"');
+        expect(kept).toContain('data-fan-person="m"');
+        expect(kept).not.toContain('data-fan-person="f"');
+        expect(kept).not.toContain('data-fan-person="ff"');
+        expect(kept).not.toContain('1900–1970');
+        const off = [...kept.matchAll(/<g class="fan-sector fan-sector--off" data-fan-off="(a\d+)" aria-hidden="true" pointer-events="none"><path class="fan-empty-edge" d="([^"]+)"/g)];
+        expect(off.map(m => m[1]).sort()).toEqual(['a2', 'a4', 'a5', 'a8', 'a9', 'a10', 'a11'].sort());
+        // The outline stands where the father's sector stood.
+        expect(off.find(m => m[1] === 'a2')![2]).toBe(pathOf(all, 'a2'));
+        // No "+" over a hidden person; the kept mother's missing parent keeps it.
+        expect(kept).not.toContain('data-fan-add="f"');
+        expect(kept).not.toContain('data-fan-add="ff"');
+        expect(kept).toContain('data-fan-add="m"');
+        // Not editable: the outlines still get their colour.
+        expect(buildFanSvg(model, { ...svgOpts, editable: false, keepOnly: new Set(['m'] as PersonId[]) })).toContain('.fan-empty-edge{stroke:');
+    });
+
     it('escapes person names', () => {
         const d = data([person('me', 'male', [], { firstName: '<Evil & "Q"' })]);
         const model = buildFanModel(d, 'me' as PersonId, 4)!;
@@ -216,20 +251,64 @@ describe('buildFanPosterSvg', () => {
     });
 });
 
+describe('fan poster under "Hide others" (098 §11b, 1128)', () => {
+    // The father's side hidden: its names must not reach the poster (sectors, titles, legend, counts).
+    const fam = () => data([
+        person('me', 'male', ['f', 'm'], { firstName: 'Teodor', lastName: 'Pětikvět' }),
+        person('f', 'male', ['ff', 'fm'], { firstName: 'Kvirin', lastName: 'Pastvinář', birthDate: '1901', deathDate: '1971' }),
+        person('m', 'female', ['mf', 'mm'], { firstName: 'Rozálie', lastName: 'Pětikvětová', birthDate: '1906', deathDate: '1982' }),
+        person('ff', 'male', [], { firstName: 'Bonifác', lastName: 'Pastvinář' }),
+        person('fm', 'female', [], { firstName: 'Ludmila', lastName: 'Bodláčková' }),
+        person('mf', 'male', [], { firstName: 'Vendelín', lastName: 'Pětikvět' }),
+        person('mm', 'female', [], { firstName: 'Apolena', lastName: 'Šuplátková' }),
+    ]);
+    const hidden = ['Kvirin', 'Bonifác', 'Ludmila', 'Pastvinář', 'Bodláčková', '1901'];
+    const keepOnly = new Set(['m', 'mf', 'mm'] as PersonId[]);
+
+    for (const colorMode of ['gender', 'line', 'rod'] as const) {
+        it(`${colorMode}: no name of a hidden person anywhere, their sectors outlines; without it every name`, () => {
+            const model = buildFanModel(fam(), 'me' as PersonId, 3)!;
+            const opts = { ...svgOpts, editable: false, measure: estimate, colorMode, mmPerPx: 0.1 };
+            const all = buildFanPosterSvg(model, opts, { viewLabel: 'Fan' });
+            const kept = buildFanPosterSvg(model, { ...opts, keepOnly }, { viewLabel: 'Fan' });
+            for (const name of ['Kvirin', 'Bonifác', 'Ludmila', 'Rozálie', 'Vendelín', 'Apolena']) expect(all).toContain(name);
+            for (const name of hidden) expect(kept).not.toContain(name);
+            for (const name of ['Rozálie', 'Vendelín', 'Apolena', 'Teodor']) expect(kept).toContain(name);
+            const off = [...kept.matchAll(/data-fan-off="(a\d+)"/g)].map(m => m[1]).sort();
+            expect(off).toEqual(['a2', 'a4', 'a5'].sort());
+            expect(all).not.toContain('data-fan-off');
+            // The poster's size follows the text it carries.
+            const g = fanPosterGeometry(model, { viewLabel: 'Fan' }, { colorMode, measure: estimate, keepOnly });
+            expect(kept).toContain(`width="${g.width.toFixed(2)}" height="${g.height.toFixed(2)}"`);
+        });
+    }
+
+    it('rod: the counts of the legend count the drawn people only', () => {
+        const model = buildFanModel(fam(), 'me' as PersonId, 3)!;
+        const opts = { ...svgOpts, editable: false, measure: estimate, colorMode: 'rod' as const };
+        const legend = (svg: string) => /<g class="fan-poster-legend"[\s\S]*?<\/g>/.exec(svg)?.[0] ?? '';
+        const kept = legend(buildFanPosterSvg(model, { ...opts, keepOnly }, {}));
+        expect(kept).not.toMatch(/Pastvin/);
+        const counts = [...kept.matchAll(/· (\d+)×/g)].reduce((n, m) => n + Number(m[1]), 0);
+        // The focus and the three kept people.
+        expect(counts).toBe(4);
+    });
+});
+
 describe('fanPosterGeometry (tile skipping)', () => {
     const model = () => buildFanModel(data([
         person('me', 'male', ['f']), person('f', 'male'),
     ]), 'me' as PersonId, 5)!;
 
     it('reports a poster larger than the bare fan (padding + footer)', () => {
-        const noFooter = fanPosterGeometry(model(), false);
-        const withFooter = fanPosterGeometry(model(), true);
+        const noFooter = fanPosterGeometry(model(), {});
+        const withFooter = fanPosterGeometry(model(), { treeName: 'T' });
         expect(withFooter.height).toBeGreaterThan(noFooter.height);
         expect(withFooter.width).toBe(noFooter.width);
     });
 
     it('keeps the fan and skips a far bottom-right corner tile', () => {
-        const g = fanPosterGeometry(model(), true);
+        const g = fanPosterGeometry(model(), { treeName: 'T' });
         // A tile at the top of the arc, under the title, has content.
         expect(g.hasContent(g.width / 2 - 20, 120, 40, 40)).toBe(true);
         // The extreme bottom-right corner is outside the semicircle → empty.
@@ -355,6 +434,58 @@ describe('labels of wide short sectors on a phone (1101)', () => {
         expect(disc).not.toContain('…');
     });
 
+    it('a long given name in the focus disc stays inside the disc on a phone, whole in the title (P1b, 3.30.0)', () => {
+        const d = withUnions([
+            person('me', 'male', [], { firstName: 'Wendelin Bonifatius', lastName: 'Haselbrunner-Quellenstein' }), person('w', 'female'),
+            person('c1', 'female'),
+        ], [union('u1', 'me', 'w', ['c1'])]);
+        for (const [shape, ppu] of [['half', 0.45], ['two', 0.45], ['half', 0.35]] as const) {
+            const m = buildFanModel(d, 'me' as PersonId, { generations: 3, shape, descGenerations: 2 })!;
+            const svg = buildFanSvg(m, { ...svgOpts, editable: false, ppu, measure: estimate, sizes: fanScreenSizes(true) });
+            const disc = svg.match(/<g class="fan-focus[^]*?<\/g>/)![0];
+            const rows = [...disc.matchAll(/<text[^>]*font-size="([\d.]+)"[^>]*>([^<]*)<\/text>/g)].map(x => ({ fs: Number(x[1]) * ppu, text: x[2] }));
+            expect(rows.length, `${shape} @${ppu}`).toBeGreaterThan(0);
+            // The disc's text box: 1.7 radii less 6 px, as the ladder measures it.
+            for (const r of rows) expect(estimate(r.text, r.fs, true), `${shape} @${ppu}: "${r.text}"`).toBeLessThanOrEqual(56 * 1.7 * ppu - 6);
+            expect(rows[0].text).toMatch(/^Wen/);
+            // A cut word ends the text (no second cut row).
+            expect(rows.filter(r => r.text.endsWith('…')).length).toBeLessThanOrEqual(1);
+            if (rows.length > 1) expect(rows[0].text.endsWith('…')).toBe(false);
+            expect(disc).toMatch(/<title>[^<]*Wendelin Bonifatius Haselbrunner-Quellenstein/);
+        }
+    });
+
+    it('the outer descendants on a phone carry a name beside the horizontal too, as the ancestors\' outer ring (157 P1)', () => {
+        // One line down to six great-grandchildren: 30° each in the third descendant ring (56 units, the ancestors' fourth is 68).
+        const kids = ['g1', 'g2', 'g3', 'g4', 'g5', 'g6'];
+        const d = withUnions([
+            person('me', 'male', [], { lastName: 'Berg' }), person('w', 'female'),
+            person('c', 'male', [], { firstName: 'Thomas', lastName: 'Berg' }), person('cw', 'female'),
+            person('gc', 'male', [], { firstName: 'Thomas', lastName: 'Berg' }), person('gw', 'female'),
+            ...kids.map((id, i) => person(id, i % 2 ? 'female' : 'male', [], { firstName: 'Thomas', lastName: 'Berg', birthDate: String(1950 + i) })),
+        ], [union('u1', 'me', 'w', ['c']), union('u2', 'c', 'cw', ['gc']), union('u3', 'gc', 'gw', kids)]);
+        const m = buildFanModel(d, 'me' as PersonId, { generations: 4, shape: 'two', descGenerations: 3 })!;
+        const outer = m.desc.filter(s => s.kind === 'desc' && s.depth === 3);
+        expect(outer.length).toBe(6);
+        // The phone at 390 px: the two-way fan's whole width on the screen.
+        const ppu = 0.48;
+        const svg = buildFanSvg(m, { ...svgOpts, editable: false, ppu, measure: estimate, sizes: fanScreenSizes(true) });
+        for (const s of outer) {
+            const g = svg.match(new RegExp(`<g class="fan-sector [^"]*fan-desc"[^>]*data-fan-key="${s.key}"[^]*?</g>`))![0];
+            expect(g, s.key).toContain('class="fan-name"');
+        }
+        // Beside the horizontal (180–210°, 330–360°) the text runs along the radius, within the ring's whole width.
+        for (const s of [outer[0], outer[5]]) {
+            const g = svg.match(new RegExp(`data-fan-key="${s.key}"[^]*?</g>`))![0];
+            const rows = [...g.matchAll(/<text[^>]*class="fan-name"[^>]*font-size="([\d.]+)"[^>]*>([^<]*)<\/text>/g)];
+            expect(rows.length, s.key).toBeGreaterThan(0);
+            for (const r of rows) expect(estimate(r[2], Number(r[1]) * ppu, true)).toBeLessThanOrEqual((s.r2 - s.r1) * ppu - 2 + 0.01);
+        }
+        // The ancestors' rings keep their own boxes (4 px off each end): unchanged.
+        const anc = buildFanSvg(buildFanModel(d, 'g1' as PersonId, { generations: 4, shape: 'half' })!, { ...svgOpts, editable: false, ppu, measure: estimate, sizes: fanScreenSizes(true) });
+        expect(anc).toContain('data-fan-person="me"');
+    });
+
     it('a sector whose own box holds the name keeps that direction', () => {
         const m = buildFanModel(fam(), 'me' as PersonId, { generations: 3, shape: 'two', descGenerations: 2 })!;
         const before = buildFanSvg(m, { ...svgOpts, editable: false, ppu: 3, measure: estimate });
@@ -401,6 +532,54 @@ describe('ten rings', () => {
         console.log(`[fan perf] 10 rings full: ${best.toFixed(1)} ms normalized (${measured.toFixed(1)} ms, machine ×${machineFactor(cal, REFERENCE_MS).toFixed(2)})`);
         expect(best).toBeLessThan(BUDGET_MS);
     }, 30_000);
+});
+
+describe('the poster as an SVG file names every ancestor (1129)', () => {
+    /** The label part of each ancestor sector (before its title), by Kekulé number. */
+    function sectorTexts(svg: string): Map<number, string> {
+        const out = new Map<number, string>();
+        for (const g of svg.split('<g class="fan-sector').slice(1)) {
+            const a = Number(/data-fan-ahnentafel="(\d+)"/.exec(g)?.[1]);
+            if (a) out.set(a, g.split('<title>')[0]);
+        }
+        return out;
+    }
+    const opts = { esc, editable: false, addParentLabel: '', measure: estimate, mmPerPx: 0.26 };
+
+    it('ten rings of a half fan: the file names rings 9 and 10 too, print leaves them to the title; the rest as in print', () => {
+        const m = buildFanModel(pedigree(10), 'a1' as PersonId, { generations: 10, shape: 'half' })!;
+        const print = sectorTexts(buildFanPosterSvg(m, opts, {}));
+        const fileSvg = buildFanPosterSvg(m, { ...opts, textFloor: FAN_SVG_TEXT_FLOOR_PX }, {});
+        const file = sectorTexts(fileSvg);
+        expect(file.size).toBe(2046);
+        for (const [a, body] of file) {
+            expect(body, `a${a}`).toContain('<text');
+            const g = Math.floor(Math.log2(a));
+            if (g <= 8) expect(print.get(a), `a${a}`).toBe(body);
+            else expect(print.get(a), `a${a}`).not.toContain('<text');
+        }
+        // The outer ring's names: whole names, at least a pixel of the poster (font sizes in fan units = px / 3).
+        const outer = [...file].filter(([a]) => a >= 1024).map(([, b]) => b);
+        for (const b of outer) {
+            for (const [, fs] of b.matchAll(/font-size="([\d.]+)"/g)) expect(Number(fs) * 3).toBeGreaterThanOrEqual(FAN_SVG_TEXT_FLOOR_PX - 0.02);
+        }
+        expect(outer.filter(b => /Bohumil|Anna/.test(b)).length).toBe(1024);
+    });
+
+    it('the arc names of rings 1–3 on their rails by href and xlink:href (viewers of SVG 1.1)', () => {
+        const m = buildFanModel(pedigree(3), 'a1' as PersonId, { generations: 3, shape: 'half' })!;
+        const svg = buildFanPosterSvg(m, { ...opts, textFloor: FAN_SVG_TEXT_FLOOR_PX }, {});
+        expect(svg).toContain('xmlns:xlink="http://www.w3.org/1999/xlink"');
+        const paths = [...svg.matchAll(/<textPath ([^>]*)>([^<]*)</g)];
+        expect(paths.length).toBeGreaterThan(0);
+        for (const [, attrs, text] of paths) {
+            const href = /\bhref="(#[^"]+)"/.exec(attrs)![1];
+            expect(attrs).toContain(`xlink:href="${href}"`);
+            expect(svg).toContain(`<path id="${href.slice(1)}"`);
+            expect(text.trim()).not.toBe('');
+        }
+        for (const a of [2, 3, 4, 5, 6, 7]) expect(sectorTexts(svg).get(a), `a${a}`).toMatch(/<text/);
+    });
 });
 
 describe('pedigree collapse (spec 029 §7)', () => {
@@ -630,7 +809,7 @@ describe('fan poster (spec 029 §9)', () => {
         const opts = { measure: estimate };
         const at = (shape: 'half' | 'full' | 'two') => {
             const m = buildFanModel(fam(), 'me' as PersonId, { generations: 5, shape, descGenerations: 2 })!;
-            const g = fanPosterGeometry(m, true, opts);
+            const g = fanPosterGeometry(m, { treeName: 'T' }, opts);
             // The fan centre in poster px: under the header, at the model's origin.
             const svg = buildFanPosterSvg(m, { ...svgOpts, ...opts }, { treeName: 'T' });
             const [, fx, fy, fw] = svg.match(/<svg class="fan-svg" x="([\d.]+)" y="([\d.]+)" width="([\d.]+)"/)!.map(Number);
@@ -655,5 +834,468 @@ describe('fan poster (spec 029 §9)', () => {
             expect(g.hasContent(cx - 5, cy + m.Rd * s + 25, 10, 10)).toBe(false); // below them
             expect(g.hasContent(cx + m.R * s - 30, cy + m.Rd * s + 5, 20, 20)).toBe(false);
         }
+    });
+});
+
+describe('styles of the drawing (spec 118 §4)', () => {
+    const d = data([
+        person('me', 'male', ['f', 'm']),
+        person('f', 'male', ['ff', 'fm']), person('m', 'female', ['mf', 'mm']),
+        person('ff'), person('fm', 'female'), person('mf'), person('mm', 'female'),
+    ]);
+    const model = buildFanModel(d, 'me' as PersonId, 4)!;
+    const draw = (o: Record<string, unknown> = {}) => buildFanSvg(model, { ...svgOpts, uid: 'st', measure: estimate, ...o });
+
+    it('draws the default as the colour style: the screen palettes, the sans face, no patterns', () => {
+        for (const mode of ['gender', 'line', 'rod'] as const) {
+            const svg = draw({ colorMode: mode });
+            expect(draw({ colorMode: mode, style: 'color' })).toBe(svg);
+            expect(svg).toContain('data-fan-style="color"');
+            expect(svg).toContain(`font-family="'Instrument Sans'`);
+            expect(svg).not.toContain('<pattern id="stp-');
+            expect(svg).not.toContain('fan-pat');
+            expect(svg).toContain(`#st .fan-years,#st .fan-kekule{fill:${FAN_PALETTES.light.text}}`);
+        }
+    });
+
+    it('draws the antique style in Strom Serif with its own palettes', () => {
+        const svg = draw({ style: 'antique' });
+        expect(svg).toContain('data-fan-style="antique"');
+        expect(svg).toContain(`font-family="'Strom Serif', Georgia, serif"`);
+        expect(svg).toContain(`fill:${fanPalette('light', 'antique').male}`);
+        expect(svg).toContain(`fill:${fanPalette('dark', 'antique').female}`);
+    });
+
+    it('black and white: the patterns once each in <defs> (at most 8), a halo for the names, the outline in the text colour', () => {
+        const gender = draw({ style: 'mono' });
+        expect(gender.match(/<pattern id="stp-/g)).toEqual(['<pattern id="stp-']);
+        expect(gender).toContain('fill="url(#stp-dot)"');
+        expect(gender).toContain('paint-order:stroke');
+        expect(gender).toContain(`#st .fan-pat-ink{stroke:${fanPalette('light', 'mono').text}`);
+        const rod = draw({ style: 'mono', colorMode: 'rod' });
+        const pats = rod.match(/<pattern id="stp-[a-z0-9]+"/g) ?? [];
+        expect(pats.length).toBeGreaterThan(0);
+        expect(pats.length).toBeLessThanOrEqual(8);
+        expect(new Set(pats).size).toBe(pats.length);
+        const hl = buildFanSvg(model, {
+            ...svgOpts, uid: 'st', measure: estimate, style: 'mono', embedStyles: true, theme: 'light',
+            highlight: { rodId: 'r' as never, hit: new Set(['f' as PersonId]) },
+        });
+        expect(hl).toContain(`.fan-hl-edge{fill:none;stroke:${fanPalette('light', 'mono').text}`);
+    });
+
+    it('the poster takes the style: the print palette, pattern swatches in the legend, the antique face', () => {
+        const mono = buildFanPosterSvg(model, { ...svgOpts, measure: estimate, style: 'mono' }, {});
+        expect(mono).toContain('fanposter-lp-dot');
+        const antique = buildFanPosterSvg(model, { ...svgOpts, measure: estimate, style: 'antique' }, {});
+        expect(antique).toContain(`class="fan-poster-legend" font-family="'Strom Serif', Georgia, serif"`);
+    });
+});
+
+// ==================== spec 118 §5, §6: content of the sectors and portraits ====================
+
+describe('content of the sectors (spec 118 §5)', () => {
+    const placed = (gens: number) => {
+        const d = pedigree(gens);
+        for (const p of Object.values(d.persons)) {
+            p.birthDate = `${p.birthDate}-11-22`;
+            p.birthPlace = 'Kessenau, okres Dolní Lhota';
+            p.deathPlace = 'Tálov';
+        }
+        return d;
+    };
+
+    it("the default drawing is the 'years' drawing, unchanged", () => {
+        const m = buildFanModel(placed(4), 'a1' as PersonId, { generations: 4, shape: 'two', descGenerations: 2 })!;
+        const o = { ...svgOpts, uid: 'cy', measure: estimate, ppu: 2 };
+        expect(buildFanSvg(m, { ...o, content: 'years' })).toBe(buildFanSvg(m, o));
+        expect(buildFanSvg(m, o)).not.toContain('Kessenau');
+    });
+
+    it("'places' writes dates and places in the inner rings and the centre; 'names' no dates at all", () => {
+        const m = buildFanModel(placed(4), 'a1' as PersonId, { generations: 4, shape: 'half' })!;
+        const o = { ...svgOpts, uid: 'cp', measure: estimate, ppu: 3 };
+        const places = buildFanSvg(m, { ...o, content: 'places' });
+        const parent = places.match(/<g class="fan-sector[^"]*" data-fan-key="a2"[^]*?<\/g>/)![0];
+        expect(parent).toContain('Kessenau');
+        expect(parent).toContain('Tálov');
+        const focus = places.match(/<g class="fan-focus[^]*?<\/g>/)![0];
+        expect(focus).toContain('Kessenau');
+        const names = buildFanSvg(m, { ...o, content: 'names' });
+        expect(names).not.toContain('class="fan-years"');
+        // One pixel more for the names (13 → 14 px in the parents' ring at this scale).
+        const fs = (svg: string, key: string) => Number(svg.match(new RegExp(`data-fan-key="${key}"[^]*?class="fan-name" font-size="([0-9.]+)"`))![1]) * 3;
+        expect(fs(names, 'a2')).toBeCloseTo(fs(buildFanSvg(m, o), 'a2') + 1, 1);
+    });
+
+    it('the poster writes the places too', () => {
+        const m = buildFanModel(placed(3), 'a1' as PersonId, { generations: 3, shape: 'half' })!;
+        expect(buildFanPosterSvg(m, { ...svgOpts, measure: estimate, content: 'places' }, {})).toContain('Kessenau');
+        expect(buildFanPosterSvg(m, { ...svgOpts, measure: estimate }, {})).not.toContain('Kessenau');
+    });
+
+    it('ten rings of a full circle with dates and places within the time budget (scaled by the machine speed)', () => {
+        const d = placed(10);
+        const CALIBRATION_ROUNDS = 4;
+        const REFERENCE_MS = 22; // as the ten-ring test above
+        const BUDGET_MS = 250;
+        const run = () => buildFanSvg(buildFanModel(d, 'a1' as PersonId, { generations: 10, shape: 'full' })!, {
+            esc, editable: false, addParentLabel: '', ppu: 1.5, measure: estimate, content: 'places',
+        });
+        expect(run()).toContain('Kessenau');
+        const m = measureAgainstBudget(run, { budgetMs: BUDGET_MS, calibrationRounds: CALIBRATION_ROUNDS, referenceMs: REFERENCE_MS, maxPairs: 6 });
+        console.log(budgetReport('fan 10 rings full, places', m, BUDGET_MS));
+        if (m.judged) expect(m.ms).toBeLessThan(BUDGET_MS);
+    }, 30_000);
+});
+
+describe('a partner band beside the horizontal names the partner (1201)', () => {
+    // me ⚭ w: six children; the first-born c1 (a portrait) on the far left beside the horizontal,
+    // with a column below: c1 ⚭ Ilsabeth Quorenka (no portrait) → k1 ⚭ q1 → g1.
+    const PHOTO = 'data:image/png;base64,iVBORw0KGgo=';
+    const fam = () => withUnions([
+        person('me', 'male'), person('w', 'female'),
+        person('c1', 'male', [], { birthDate: '1951', firstName: 'Arno', lastName: 'Varnholt', photo: PHOTO }),
+        ...[2, 3, 4, 5, 6].map(i => person(`c${i}`, 'female', [], { birthDate: `${1951 + i}` })),
+        person('p1', 'female', [], { firstName: 'Ilsabeth', lastName: 'Quorenka' }),
+        person('k1', 'male', [], { birthDate: '1980' }), person('q1', 'female', [], { firstName: 'Mira', lastName: 'Quorenka' }),
+        person('g1', 'female', [], { birthDate: '2005' }),
+    ], [
+        union('u0', 'me', 'w', ['c1', 'c2', 'c3', 'c4', 'c5', 'c6']),
+        union('u1', 'c1', 'p1', ['k1']),
+        union('u2', 'k1', 'q1', ['g1']),
+    ]);
+    const sectorOf = (svg: string, key: string) => svg.match(new RegExp(`<g class="fan-sector[^"]*" data-fan-key="${key}"[^]*?</title></g>`))?.[0] ?? '';
+
+    it('along its arc (upright there), on the screen, in the poster and with portraits; the title stays', () => {
+        const m = buildFanModel(fam(), 'me' as PersonId, { generations: 3, shape: 'two', descGenerations: 3 })!;
+        const band = (id: string) => m.desc.find(s => s.person?.id === id && s.kind === 'partner')!;
+        // The band lies beside the horizontal (where a ring's sector writes along its radius).
+        const mid = (band('p1').lo + band('p1').hi) / 2;
+        expect(mid).toBeLessThan(180 + 22);
+        for (const ppu of [2, 3]) {
+            const svg = buildFanSvg(m, { ...svgOpts, uid: 'hb', measure: estimate, ppu, portrait: p => (p.photo ? { href: p.photo } : null) });
+            for (const id of ['p1', 'q1']) {
+                const g = sectorOf(svg, band(id).key);
+                expect(g, `${id} at ${ppu}`).toMatch(/<textPath[^>]*>[^<]*Quorenka|<textPath[^>]*>[^<]*(Ilsabeth|Mira)/);
+                expect(g).toContain('<title>');
+            }
+        }
+        // The poster draws through the same builder, with the print sizes at its scale.
+        const print = buildFanSvg(m, { ...svgOpts, uid: 'hp', measure: estimate, ppu: 3, theme: 'print', sizes: fanPrintSizes(0.26) });
+        expect(sectorOf(print, band('p1').key)).toMatch(/<textPath[^>]*>[^<]*(Quorenka|Ilsabeth)/);
+    });
+
+    it('a band too narrow for its arc names the partner along its radius once zoomed in, the ladder cutting it as elsewhere', () => {
+        // c1's column beside the horizontal among eighty grandchildren: Ilsabeth's band a couple of degrees wide.
+        const d = fam();
+        const many: Person[] = [];
+        const us: Partnership[] = [];
+        for (const c of ['c2', 'c3', 'c4', 'c5', 'c6']) {
+            const kids = Array.from({ length: 16 }, (_, i) => person(`${c}k${i}`, 'male', [], { birthDate: `${1980 + i}` }));
+            many.push(...kids, person(`${c}s`, 'male'));
+            us.push(union(`${c}u`, `${c}s`, c, kids.map(k => k.id)));
+        }
+        const fam2 = withUnions([...Object.values(d.persons).map(p => ({ ...p, partnerships: [], childIds: [] })), ...many],
+            [...Object.values(d.partnerships), ...us]);
+        const m = buildFanModel(fam2, 'me' as PersonId, { generations: 3, shape: 'two', descGenerations: 3 })!;
+        const p1 = m.desc.find(s => s.person?.id === 'p1' && s.kind === 'partner')!;
+        expect(p1.hi - p1.lo).toBeLessThan(2.5);
+        const text = (ppu: number) => sectorOf(buildFanSvg(m, { ...svgOpts, uid: 'hn', measure: estimate, ppu }), p1.key).match(/<text[^>]*>([^<]*)<\/text>/)?.[1] ?? '';
+        // The whole fan: too thin for anything (its title says it).
+        expect(text(1)).toBe('');
+        // Zoomed in: along the radius, the name as far as it fits.
+        expect(text(6)).toMatch(/Quorenka|Quor…|I\. Q\./);
+    });
+});
+
+describe('portraits (spec 118 §6)', () => {
+    const PHOTO = 'data:image/png;base64,iVBORw0KGgo=';
+    const withPhotos = (gens: number) => {
+        const d = pedigree(gens);
+        for (const p of Object.values(d.persons)) p.photo = PHOTO;
+        return d;
+    };
+    const photoOf = (p: Person): FanPortrait | null => (p.photo ? { href: p.photo } : null);
+    const sectorOf2 = (svg: string, key: string) => svg.match(new RegExp(`<g class="fan-(?:sector|focus)[^"]*" data-fan-key="${key}"[^]*?</g>(?=<g class="fan-|<a |</svg>|<g class="fan-hl)`))?.[0] ?? '';
+    const images = (svg: string) => (svg.match(/<image /g) ?? []).length;
+
+    it('any ring, as far as a portrait is large enough at the zoom (K2.8): zooming in shows more, zooming out hides them', () => {
+        const m = buildFanModel(withPhotos(5), 'a1' as PersonId, { generations: 5, shape: 'half' })!;
+        const at = (ppu: number) => buildFanSvg(m, { ...svgOpts, uid: 'pt', measure: estimate, ppu, portrait: photoOf });
+        const near = at(2);
+        // Every ring up to the fifth: 1 + 2 + 4 + 8 + 16 + 32.
+        expect(images(near)).toBe(63);
+        for (const key of ['f', 'a2', 'a3', 'a7', 'a8', 'a15', 'a16', 'a31', 'a32', 'a63']) expect(sectorOf2(near, key), key).toContain('<image ');
+        // Round: clipped by a circle, the photo's ring in the surface colour.
+        expect(near).toContain('clip-path="url(#ptc0)"');
+        expect(near).toContain('preserveAspectRatio="xMidYMid slice"');
+        expect(near).toMatch(/\.fan-photo-ring\{stroke:/);
+        // At the whole fan's scale the outer rings are too small: no portrait there, the inner rings keep theirs.
+        const far = at(1);
+        for (const key of ['a32', 'a47', 'a63']) expect(sectorOf2(far, key), key).not.toContain('<image ');
+        for (const key of ['f', 'a2', 'a3', 'a4']) expect(sectorOf2(far, key), key).toContain('<image ');
+        // More zoom never fewer portraits.
+        const counts = [0.4, 0.7, 1, 1.5, 2, 4].map(ppu => images(at(ppu)));
+        for (let i = 1; i < counts.length; i++) expect(counts[i]).toBeGreaterThanOrEqual(counts[i - 1]);
+        expect(counts[0]).toBeLessThan(counts[counts.length - 1]);
+    });
+
+    it('a portrait of at least FAN_PORTRAIT_MIN_PX (32 px) across; portraitMinPx changes it', () => {
+        expect(FAN_PORTRAIT_MIN_PX).toBe(32);
+        const m = buildFanModel(withPhotos(5), 'a1' as PersonId, { generations: 5, shape: 'half' })!;
+        const draw = (o: { ppu: number; portraitMinPx?: number }) => buildFanSvg(m, { ...svgOpts, uid: 'pm', measure: estimate, portrait: photoOf, ...o });
+        const diam = (svg: string) => [...svg.matchAll(/<circle class="fan-photo-ring" cx="[-0-9.]+" cy="[-0-9.]+" r="([0-9.]+)"/g)].map(x => 2 * Number(x[1]));
+        for (const ppu of [0.6, 1, 1.4, 2]) {
+            for (const d of diam(draw({ ppu }))) expect(d * ppu).toBeGreaterThanOrEqual(FAN_PORTRAIT_MIN_PX - 1e-6);
+        }
+        // The fifth ring's portraits are about 46 px at this scale: a 50 px threshold leaves them out, the fourth ring keeps its own.
+        const strict = draw({ ppu: 2, portraitMinPx: 50 });
+        for (const key of ['a32', 'a63']) expect(sectorOf2(strict, key), key).not.toContain('<image ');
+        for (const key of ['a16', 'a31']) expect(sectorOf2(strict, key), key).toContain('<image ');
+        for (const d of diam(strict)) expect(d * 2).toBeGreaterThanOrEqual(50 - 1e-6);
+    });
+
+    it('the photos asked for only of the sectors in view that would show one (spec 116: the loads stay small)', () => {
+        const m = buildFanModel(withPhotos(6), 'a1' as PersonId, { generations: 6, shape: 'half' })!;
+        const asked: string[] = [];
+        const drawn: string[] = [];
+        // Zoomed into the father's father's side (upper left, ring 3–4), 8× the whole fan's scale.
+        const [x, y] = [-260, -200];
+        const svg = buildFanSvg(m, {
+            ...svgOpts, uid: 'pv', measure: estimate, ppu: 8, viewport: { x, y, w: 120, h: 90 },
+            portrait: p => { asked.push(p.id); return photoOf(p); },
+            onPortrait: p => { drawn.push(p.id); },
+        });
+        expect(asked.length).toBeGreaterThan(0);
+        expect(asked.length).toBeLessThan(20);
+        // The mother's side (right) is out of view: never asked.
+        for (const id of asked.filter(x => x !== 'a1')) expect(m.sectors.find(s => s.person?.id === id)!.lo, id).toBeGreaterThanOrEqual(90);
+        // Every portrait drawn is told, once.
+        expect(drawn.length).toBe(images(svg));
+        expect(new Set(drawn).size).toBe(drawn.length);
+    });
+
+    it('the photo rules only where a portrait is drawn: without one the drawing (and the person page) stays as it was', () => {
+        const m = buildFanModel(withPhotos(5), 'a1' as PersonId, { generations: 5, shape: 'half' })!;
+        expect(buildFanSvg(m, { ...svgOpts, uid: 'pn', measure: estimate, ppu: 2 })).not.toContain('fan-photo');
+        expect(buildFanSvg(m, { ...svgOpts, uid: 'pn', measure: estimate, ppu: 2, portrait: () => null })).not.toContain('fan-photo');
+    });
+
+    it('a pooled image\'s reference: the placeholder with its id, filled on screen (spec 135)', () => {
+        const id = 'p:' + 'ab'.repeat(20);
+        const d = withPhotos(2);
+        for (const p of Object.values(d.persons)) p.photo = '\u0000sm:' + id;
+        const m = buildFanModel(d, 'a1' as PersonId, { generations: 2, shape: 'half' })!;
+        const svg = buildFanSvg(m, { ...svgOpts, uid: 'pr', measure: estimate, ppu: 2, portrait: photoOf });
+        expect(images(svg)).toBe(7);
+        expect((svg.match(new RegExp(`<image href="data:image/gif;base64,[^"]+" data-pool-ref="${id}" x="-?[0-9.]+" y="-?[0-9.]+"`, 'g')) ?? []).length).toBe(7);
+        expect(svg).not.toContain('\u0000');
+    });
+
+    it('the poster (file, print, preview) takes the pooled images whole: no placeholder, the pool\'s data URL (spec 135 D5a)', async () => {
+        const id = 'p:' + 'ab'.repeat(20);
+        const bytes = new Uint8Array(1200).map((_, i) => (i * 11) & 0xFF);
+        const url = 'data:image/jpeg;base64,' + Buffer.from(bytes).toString('base64');
+        const getMany = vi.spyOn(StorageManager, 'getMany').mockImplementation(async (_s: string, keys: string[]) =>
+            new Map(keys.map(k => [k, k === id ? { head: 'data:image/jpeg;base64,', bytes: bytes.slice().buffer } : null])) as never);
+        try {
+            const d = withPhotos(2);
+            for (const p of Object.values(d.persons)) p.photo = '\u0000sm:' + id;
+            const m = buildFanModel(d, 'a1' as PersonId, { generations: 2, shape: 'half' })!;
+            const svg = buildFanSvg(m, { ...svgOpts, uid: 'pp', measure: estimate, ppu: 2, portrait: (p: Person) => photoOf(p) });
+            const { data: out, missing } = await expandImageText(svg);
+            expect(missing).toBe(0);
+            expect(out).not.toContain('data-pool-ref');
+            expect(out).not.toContain('data:image/gif');
+            expect((out.match(new RegExp(`<image href="${url.replace(/[+/]/g, c => '\\' + c)}" x="-?[0-9.]+"`, 'g')) ?? []).length).toBe(7);
+            expect(getMany).toHaveBeenCalledTimes(1);
+        } finally {
+            getMany.mockRestore();
+        }
+    });
+
+    it('two-way (K2.7): the descendants and the partners in their band too, as far as they are large enough', () => {
+        const d = withPhotos(3);
+        d.persons['w1' as PersonId] = person('w1', 'female', [], { firstName: 'Ida', lastName: 'Quernova', photo: PHOTO, birthDate: '2001' });
+        d.persons['k1' as PersonId] = person('k1', 'male', [], { firstName: 'Kamil', lastName: 'Belmudr', photo: PHOTO, birthDate: '2025' });
+        d.persons['g1' as PersonId] = person('g1', 'female', [], { firstName: 'Lea', lastName: 'Belmudrova', photo: PHOTO, birthDate: '2050' });
+        d.persons['w2' as PersonId] = person('w2', 'female', [], { firstName: 'Eva', lastName: 'Tollgrist', photo: PHOTO, birthDate: '2026' });
+        const fam = withUnions(Object.values(d.persons), [union('u1', 'a1', 'w1', ['k1']), union('u2', 'k1', 'w2', ['g1'])]);
+        const m = buildFanModel(fam, 'a1' as PersonId, { generations: 3, shape: 'two', descGenerations: 2 })!;
+        const keyOf = (id: string, kind: string) => m.desc.find(s => s.person?.id === id && s.kind === kind)!.key;
+        const draw = (ppu: number) => buildFanSvg(m, { ...svgOpts, uid: 'pw', measure: estimate, ppu, portrait: photoOf });
+        const near = draw(8);
+        for (const [id, kind] of [['k1', 'desc'], ['g1', 'desc'], ['w1', 'partner'], ['w2', 'partner']]) {
+            expect(sectorOf2(near, keyOf(id, kind)), `${id} ${kind}`).toContain('<image ');
+        }
+        // The partner's band keeps its name beside the photo.
+        expect(sectorOf2(near, keyOf('w1', 'partner'))).toMatch(/<textPath[^>]*>[^<]*(Ida|Quernova)/);
+        // At the whole fan's scale the thin band has no room for a photo; the children's ring has.
+        const far = draw(2);
+        expect(sectorOf2(far, keyOf('w1', 'partner'))).not.toContain('<image ');
+        expect(sectorOf2(far, keyOf('k1', 'desc'))).toContain('<image ');
+        const plain = (svg: string) => sectorOf2(svg, keyOf('w1', 'partner')).replace(/pwr\d+/g, 'pwr');
+        expect(plain(far)).toBe(plain(buildFanSvg(m, { ...svgOpts, uid: 'pw', measure: estimate, ppu: 2 })));
+        // The fan's people with a possible portrait: the descendants and the partners among them.
+        const ids = fanPortraitPeople(m).map(p => p.id);
+        for (const id of ['a1', 'a2', 'a15', 'k1', 'g1', 'w1', 'w2']) expect(ids, id).toContain(id);
+        expect(fanPortraitPeople(m, p => p.id === 'k1').map(p => p.id)).not.toContain('k1');
+    });
+
+    it('none for a protected living person, none without a photo: the sector as without portraits', () => {
+        const d = withPhotos(3);
+        delete d.persons['a3' as PersonId].photo;
+        const m = buildFanModel(d, 'a1' as PersonId, { generations: 3, shape: 'half' })!;
+        const o = { ...svgOpts, uid: 'pp', measure: estimate, ppu: 2, protect: (p: Person) => p.id === 'a2' || p.id === 'a1' };
+        const asked: string[] = [];
+        const svg = buildFanSvg(m, { ...o, portrait: p => { asked.push(p.id); return photoOf(p); } });
+        const plain = buildFanSvg(m, o);
+        expect(asked).not.toContain('a2');
+        expect(asked).not.toContain('a1');
+        for (const key of ['f', 'a2', 'a3']) expect(sectorOf2(svg, key), key).toBe(sectorOf2(plain, key));
+        expect(sectorOf2(svg, 'a4')).toContain('<image ');
+        // Portraits on, nobody with a photo: the very drawing without them.
+        const none = buildFanSvg(m, { ...o, portrait: () => null });
+        expect(none).toBe(plain);
+    });
+
+    it('the text comes first: no portrait at a small scale', () => {
+        const m = buildFanModel(withPhotos(3), 'a1' as PersonId, { generations: 3, shape: 'half' })!;
+        const o = { ...svgOpts, uid: 'ps', measure: estimate, ppu: 0.4 };
+        expect(buildFanSvg(m, { ...o, portrait: photoOf })).toBe(buildFanSvg(m, o));
+    });
+
+    it('the text comes first in every ring (K2.8): a portrait never changes what a sector says, a long name keeps its sector without one', () => {
+        // Long names as in the finding of 1124 ("Kristina Johann Jarnwick 1879–1947" → "Jarnwick").
+        const d = withPhotos(7);
+        for (const p of Object.values(d.persons)) {
+            const n = Number(p.id.slice(1));
+            if (n >= 8 && n % 3 === 0) { p.firstName = p.gender === 'male' ? 'Bartolomej Johann' : 'Kristina Johann'; p.lastName = 'Jarnwick'; }
+        }
+        d.persons['w1' as PersonId] = person('w1', 'female', [], { firstName: 'Ida', lastName: 'Quernova', photo: PHOTO, birthDate: '2001' });
+        d.persons['k1' as PersonId] = person('k1', 'male', [], { firstName: 'Kristian Johann', lastName: 'Oberwaldenfeldt', photo: PHOTO, birthDate: '2024' });
+        const fam = withUnions(Object.values(d.persons), [union('u1', 'a1', 'w1', ['k1'])]);
+        const m = buildFanModel(fam, 'a1' as PersonId, { generations: 7, shape: 'two', descGenerations: 1 })!;
+        // The sectors (the focus disc has its own room for the photo above its text).
+        const keys = [...m.sectors.filter(s => s.person).map(s => s.key), ...m.desc.filter(s => s.person).map(s => s.key)];
+        const text = (g: string) => [...g.matchAll(/>([^<>]+)</g)].map(x => x[1]).filter(t => !/^\s*$/.test(t)).join(' ')
+            .replace(/#\d+ · .*$/, '').replace(/\s+/g, ' ').replace(/\s*–\s*/g, '–').replace(/-\s+/g, '-').trim();
+        let portraits = 0;
+        const changed: string[] = [];
+        for (const ppu of [1, 1.5, 2, 3, 4, 6, 8]) {
+            const o = { ...svgOpts, uid: 'pt', measure: estimate, ppu };
+            const on = buildFanSvg(m, { ...o, portrait: photoOf });
+            const off = buildFanSvg(m, o);
+            for (const key of keys) {
+                const a = sectorOf2(on, key);
+                if (a.includes('<image ')) portraits++;
+                if (text(a) !== text(sectorOf2(off, key))) changed.push(`${key} @${ppu}: ${text(sectorOf2(off, key))} → ${text(a)}`);
+            }
+        }
+        expect(changed).toEqual([]);
+        // Portraits are still drawn where the text keeps beside them.
+        expect(portraits).toBeGreaterThan(20);
+        // a9 (Kristina Johann Jarnwick) in the fourth ring next to the narrow fifth: no portrait where its text would be shortened.
+        const o = { ...svgOpts, uid: 'pt', measure: estimate, ppu: 2 };
+        expect(text(sectorOf2(buildFanSvg(m, { ...o, portrait: photoOf }), 'a9'))).toBe(text(sectorOf2(buildFanSvg(m, o), 'a9')));
+    });
+
+    it('a portrait moves the text outward, past itself', () => {
+        const m = buildFanModel(withPhotos(3), 'a1' as PersonId, { generations: 3, shape: 'half' })!;
+        const svg = buildFanSvg(m, { ...svgOpts, uid: 'po', measure: estimate, ppu: 2, portrait: photoOf });
+        // The father's sector (90°–180°, along the arc at 135°): the photo's centre nearer the focus than the text's rail.
+        const g = sectorOf2(svg, 'a2');
+        const [cx, cy, r] = g.match(/<circle class="fan-photo-ring" cx="([-0-9.]+)" cy="([-0-9.]+)" r="([0-9.]+)"/)!.slice(1).map(Number);
+        const rPhoto = Math.hypot(cx, cy);
+        const [r1, r2] = ancestorRingRadii(1);
+        expect(rPhoto - r).toBeGreaterThanOrEqual(r1);
+        expect(rPhoto).toBeLessThan((r1 + r2) / 2);
+        // Every row of its text runs on a rail outside the photo.
+        const ids = [...g.matchAll(/<textPath href="#(por\d+)"/g)].map(x => x[1]);
+        expect(ids.length).toBeGreaterThan(0);
+        for (const id of ids) {
+            const rail = Number(svg.match(new RegExp(`<path id="${id}" d="M[-0-9.]+ [-0-9.]+A([0-9.]+)`))![1]);
+            expect(rail).toBeGreaterThan(rPhoto + r);
+            expect(rail).toBeLessThan(r2);
+        }
+    });
+
+    it('the antique style sepia, black and white grey, colour as it is', () => {
+        const m = buildFanModel(withPhotos(2), 'a1' as PersonId, { generations: 2, shape: 'half' })!;
+        const draw = (style: 'color' | 'pastel' | 'antique' | 'mono') => buildFanSvg(m, { ...svgOpts, uid: 'pf', measure: estimate, ppu: 2, portrait: photoOf, style });
+        expect(draw('antique')).toContain('<filter id="pfsepia"');
+        expect(draw('antique')).toContain('filter="url(#pfsepia)"');
+        expect(draw('mono')).toContain('<filter id="pfgrey"');
+        expect(draw('mono')).toContain('type="saturate" values="0"');
+        expect(draw('color')).not.toContain('<filter');
+        expect(draw('pastel')).not.toContain('<filter');
+    });
+
+    it('a large tree zoomed in: hundreds of portraits within the time budget of a redraw (scaled by the machine speed)', () => {
+        // Nine rings of a full circle, everyone with a photo (1023 people), at 3× the whole fan's scale and over it all.
+        const m = buildFanModel(withPhotos(9), 'a1' as PersonId, { generations: 9, shape: 'full' })!;
+        const CALIBRATION_ROUNDS = 4;
+        const REFERENCE_MS = 22; // as the ten-ring tests
+        const BUDGET_MS = 250;
+        const run = () => buildFanSvg(m, { esc, editable: false, addParentLabel: '', ppu: 3, measure: estimate, portrait: photoOf });
+        expect(images(run())).toBeGreaterThan(200);
+        const r = measureAgainstBudget(run, { budgetMs: BUDGET_MS, calibrationRounds: CALIBRATION_ROUNDS, referenceMs: REFERENCE_MS, maxPairs: 6 });
+        console.log(budgetReport('fan 9 rings full, portraits', r, BUDGET_MS));
+        if (r.judged) expect(r.ms).toBeLessThan(BUDGET_MS);
+    }, 30_000);
+
+    it('the view\'s own print: 7 mm on the landscape sheet, never under the screen\'s 32 px', () => {
+        // A half fan of 5 rings is 868 units wide: 277 mm across, 0.319 mm a unit; 7 mm = 21.9 units.
+        const m = buildFanModel(withPhotos(5), 'a1' as PersonId, { generations: 5, shape: 'half' })!;
+        const mmPerUnit = Math.min(277 / m.bounds.w, 161.5 / m.bounds.h);
+        expect(fanPrintPortraitMinPx(m.bounds, 2)).toBeCloseTo(Math.max(32, 7 / mmPerUnit * 2), 5);
+        expect(fanPrintPortraitMinPx(m.bounds, 2)).toBeGreaterThan(32);
+        // A tiny scale: the screen's own threshold still holds.
+        expect(fanPrintPortraitMinPx(m.bounds, 0.5)).toBe(32);
+        // Each printed portrait at least 7 mm.
+        const svg = buildFanSvg(m, { ...svgOpts, uid: 'pq', measure: estimate, ppu: 2, portrait: photoOf, portraitMinPx: fanPrintPortraitMinPx(m.bounds, 2) });
+        const rs = [...svg.matchAll(/<circle class="fan-photo-ring" cx="[-0-9.]+" cy="[-0-9.]+" r="([0-9.]+)"/g)].map(x => Number(x[1]));
+        expect(rs.length).toBeGreaterThan(0);
+        for (const r of rs) expect(2 * r * mmPerUnit).toBeGreaterThanOrEqual(7 - 1e-6);
+    });
+
+    it('a photo on its way: initials on grey under the veil, an older photo under it', () => {
+        const m = buildFanModel(withPhotos(2), 'a1' as PersonId, { generations: 2, shape: 'half' })!;
+        const svg = buildFanSvg(m, {
+            ...svgOpts, uid: 'pl', measure: estimate, ppu: 2,
+            portrait: p => p.id === 'a2' ? { loading: true, initials: 'BL' } : p.id === 'a3' ? { loading: true, initials: 'AK', href: PHOTO } : null,
+        });
+        const a2 = sectorOf2(svg, 'a2');
+        expect(a2).toContain('data-img-state="loading"');
+        expect(a2).toContain('class="fan-photo-wait"');
+        expect(a2).toContain('>BL</text>');
+        expect(a2).toContain('class="fan-photo-veil"');
+        expect(a2).not.toContain('<image ');
+        const a3 = sectorOf2(svg, 'a3');
+        expect(a3).toContain('data-img-state="refresh"');
+        expect(a3).toContain('<image ');
+        expect(a3).toContain('class="fan-photo-veil"');
+    });
+
+    it('the poster takes the portraits (no veil: outputs wait for the photos), each at least 7 mm on paper', () => {
+        const m = buildFanModel(withPhotos(5), 'a1' as PersonId, { generations: 5, shape: 'half' })!;
+        const poster = buildFanPosterSvg(m, { ...svgOpts, measure: estimate, portrait: photoOf, style: 'antique' }, {});
+        // Beyond the rings 1–2 (K2.8): the third and fourth rings have room on paper too.
+        expect(images(poster)).toBeGreaterThan(7);
+        expect(poster).not.toContain('fan-photo-veil"');
+        expect(poster).toContain('filter="url(#fanpostersepia)"');
+        expect(buildFanPosterSvg(m, { ...svgOpts, measure: estimate }, {})).not.toContain('<image ');
+        // Every photo at least FAN_PORTRAIT_MIN_MM across: the fan's units × the poster's scale × mm per px.
+        const scale = Number(poster.match(/<svg class="fan-svg" x="[-0-9.]+" y="[-0-9.]+" width="([0-9.]+)"/)![1]) / m.bounds.w;
+        for (const mmPerPx of [0.26, 0.5]) {
+            const out = buildFanPosterSvg(m, { ...svgOpts, measure: estimate, portrait: photoOf, mmPerPx }, {});
+            const rs = [...out.matchAll(/<circle class="fan-photo-ring" cx="[-0-9.]+" cy="[-0-9.]+" r="([0-9.]+)"/g)].map(x => Number(x[1]));
+            expect(rs.length).toBeGreaterThan(0);
+            for (const r of rs) expect(2 * r * scale * mmPerPx).toBeGreaterThanOrEqual(FAN_PORTRAIT_MIN_MM - 1e-6);
+        }
+        // A larger print (0.5 mm per px): 7 mm are fewer px, so the outer rings get theirs too.
+        const coarse = buildFanPosterSvg(m, { ...svgOpts, measure: estimate, portrait: photoOf, mmPerPx: 0.5 }, {});
+        expect(images(coarse)).toBeGreaterThan(images(poster));
     });
 });

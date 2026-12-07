@@ -5,7 +5,7 @@
  * messages. Invented data only.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { changeKind, changeAdds, sanitizeLiveLog, textKind, textPersonRefs, textWithoutRefs,
     readResearchHeader, parseLoopbackUrl, parseLiveBridge, contentFingerprint, fingerprintLike,
     decideResearchOpen, stabilizeIds, keepTitles, carryOverMedia, sanitizeLiveStatus, sanitizeLiveChange, sanitizeLiveEnd,
@@ -20,10 +20,13 @@ import { parseGedcom, convertToStrom } from '../ged-parser.js';
 import {
     isResearchHead, parseSendBridge, pickSendDefault, researchHeaderLines, sanitizeResearchField,
     sanitizeSyncReply, isFaithfulExport, readResearchHeader as readHeader, sanitizeLiveStatus as liveStatus, unknownSexFromTie,
-    MAX_STATUS_FEATURES, RESEARCH_TOOL_ACTIONS, RESEARCH_TOOL_GROUPS,
+    MAX_STATUS_FEATURES, RESEARCH_TOOL_ACTIONS, RESEARCH_TOOL_GROUPS, sanitizeStatusFeatures,
 } from '../research-link.js';
+import { deviceGatewayCaps } from '../phone.js';
+import realStatus from './fixtures/research-status-features.json';
 import { getStringsForLang } from '../strings.js';
 import { exportToGedcom } from '../ged-exporter.js';
+import { addPersonMedia, personMedia, mediaSourceId } from '../media.js';
 import { StromData, PersonId } from '../types.js';
 
 const UUID = '3f2c9a10-7b1e-4c55-9d2a-0e8f6b4a1c77';
@@ -248,12 +251,51 @@ describe('create / update / ask', () => {
 
     it('a link synced by an older version is compared in its own format', () => {
         const data = importData(researchGed());
-        const legacyText = JSON.stringify([data.persons, data.partnerships, data.sources ?? null, data.places ?? null, data.surnameVariants ?? null]);
+        // An older version kept no family id of the research (Partnership.researchId).
+        const olderCouples = JSON.parse(JSON.stringify(data.partnerships, (k, v) => (k === 'researchId' ? undefined : v)));
+        const legacyText = JSON.stringify([data.persons, olderCouples, data.sources ?? null, data.places ?? null, data.surnameVariants ?? null]);
         const fnv = (t: string, seed: number) => { let h = seed >>> 0; for (let i = 0; i < t.length; i++) { h ^= t.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; } return h >>> 0; };
         const legacy = `${legacyText.length.toString(36)}-${fnv(legacyText, 0x811c9dc5).toString(36)}-${fnv(legacyText, 0x01000193).toString(36)}`;
         expect(decideResearchOpen({ fingerprint: legacy }, fingerprintLike(data, legacy))).toBe('update');
         expect(fingerprintLike(data, contentFingerprint(data))).toBe(contentFingerprint(data));
         expect(contentFingerprint(data).startsWith('v2-')).toBe(true);
+    });
+});
+
+describe('contentFingerprint on a phone without JIT: as little hashing as it can', () => {
+    const tree = (n: number): StromData => {
+        const persons: Record<string, unknown> = {};
+        for (let i = 0; i < n; i++) persons['p' + i] = { id: 'p' + i, firstName: 'Václav ' + i, lastName: 'Pýchavka', gender: i % 2 ? 'female' : 'male', partnerships: [], notes: 'Žluťoučký kůň '.repeat(i) };
+        return { version: 11, persons, partnerships: {}, sources: { s1: { id: 's1', title: 'Matrika' } } } as unknown as StromData;
+    };
+
+    it('gives what it gave before (stored fingerprints keep matching)', () => {
+        expect(contentFingerprint(tree(40))).toBe('v2-bvb-1wrct4v-15gwigx');
+        expect(fingerprintLike(tree(40), 'abc')).toBe('bvb-1wrct4v-15gwigx');
+    });
+
+    it('hashes a new tree in one pass, and the same tree again not at all', () => {
+        const data = tree(400);
+        const charCodeAt = vi.spyOn(String.prototype, 'charCodeAt');
+        try {
+            const first = contentFingerprint(data);
+            const once = charCodeAt.mock.calls.length;
+            const textLength = parseInt(first.split('-')[1], 36);
+            // One pass over the text (two passes before: one per offset basis).
+            expect(once).toBeLessThan(textLength * 1.1);
+            expect(once).toBeGreaterThanOrEqual(textLength);
+            charCodeAt.mockClear();
+            // Unchanged (the same object or an equal copy): the text compared, not hashed.
+            expect(contentFingerprint(data)).toBe(first);
+            expect(contentFingerprint(structuredClone(data))).toBe(first);
+            expect(fingerprintLike(data, first)).toBe(first);
+            expect(charCodeAt.mock.calls.length).toBeLessThan(100);
+            // A change is hashed anew.
+            (data.persons['p1' as PersonId] as { firstName: string }).firstName = 'Jan';
+            expect(contentFingerprint(data)).not.toBe(first);
+        } finally {
+            charCodeAt.mockRestore();
+        }
     });
 });
 
@@ -444,7 +486,7 @@ describe('carryOverMedia', () => {
         const josef = data.persons[idOf(data, 'P0001')];
         josef.photo = IMG('photo');
         josef.photoOriginalName = 'josef.jpg';
-        josef.attachments = [{ id: 'att1', name: 'page.jpg', mimeType: 'image/jpeg', dataUrl: IMG('page'), sizeBytes: 2000, sourceId: 'src1' }];
+        addPersonMedia(data, josef.id, { id: 'att1', name: 'page.jpg', mimeType: 'image/jpeg', dataUrl: IMG('page'), sizeBytes: 2000 }, 'src1');
         const ludmila = data.persons[idOf(data, 'P0004')];
         ludmila.photo = IMG('ludmila');
         data.sources = {
@@ -454,6 +496,12 @@ describe('carryOverMedia', () => {
             ] },
         };
         return data;
+    }
+    /** The tree's files with their places on the app's own ids (`app_<id>`), as a tree handed over from the app holds them. */
+    function appIdMedia(previous: StromData): StromData['media'] {
+        return Object.fromEntries(Object.entries(previous.media ?? {}).map(([k, a]) => [k, {
+            ...a, places: a.places.map(pl => ('personId' in pl ? { ...pl, personId: `app_${pl.personId}` as PersonId } : pl)),
+        }]));
     }
     /** The next research state: no images (the research never had them). */
     function update(previous: StromData, opts: { extraPerson?: boolean; source?: boolean } = {}): StromData {
@@ -472,7 +520,7 @@ describe('carryOverMedia', () => {
         const josef = data.persons[idOf(previous, 'P0001')];
         expect(josef.photo).toBe(IMG('photo'));
         expect(josef.photoOriginalName).toBe('josef.jpg');
-        expect(josef.attachments).toEqual(previous.persons[josef.id].attachments);
+        expect(personMedia(data, josef.id)).toEqual(personMedia(previous, josef.id));
         expect(data.persons[idOf(previous, 'P0004')].photo).toBe(IMG('ludmila'));
         // The app's crop comes back; the research's own (clip) is the research's business.
         expect(data.sources!.src1.excerpts!.map(e => e.id)).toEqual(['exc1']);
@@ -483,11 +531,11 @@ describe('carryOverMedia', () => {
         const next = update(previous);
         const josefId = idOf(previous, 'P0001');
         next.persons[josefId].photo = IMG('newer');
-        next.persons[josefId].attachments = [{ id: 'other', name: 'p.jpg', mimeType: 'image/jpeg', dataUrl: IMG('page'), sizeBytes: 2000 }];
+        addPersonMedia(next, josefId, { id: 'other', name: 'p.jpg', mimeType: 'image/jpeg', dataUrl: IMG('page'), sizeBytes: 2000 });
         next.sources!.src1.excerpts = [{ id: 'exc1', dataUrl: IMG('crop'), width: 10, height: 10, sizeBytes: 2000 }];
         const { data } = carryOverMedia(next, previous);
         expect(data.persons[josefId].photo).toBe(IMG('newer'));
-        expect(data.persons[josefId].attachments!.map(a => a.id)).toEqual(['other']);
+        expect(personMedia(data, josefId).map(a => a.id)).toEqual(['other']);
         expect(data.sources!.src1.excerpts!.map(e => e.id)).toEqual(['exc1']);
     });
 
@@ -507,9 +555,9 @@ describe('carryOverMedia', () => {
         const { data, lost } = carryOverMedia(next, previous);
         // Ludmila's photo and the source's own crop have nowhere to go.
         expect(lost).toBe(2);
-        const att = data.persons[idOf(previous, 'P0001')].attachments![0];
+        const att = personMedia(data, idOf(previous, 'P0001'))[0];
         expect(att.id).toBe('att1');
-        expect(att.sourceId).toBeUndefined();
+        expect(mediaSourceId(att)).toBeUndefined();
     });
 
     it('a tree handed over from the app (no REFN, other ids) keeps its photos', () => {
@@ -520,12 +568,13 @@ describe('carryOverMedia', () => {
             const id = `app_${p.id}` as PersonId;
             own.persons[id] = { ...p, id, refn: undefined };
         }
+        own.media = appIdMedia(previous);
         const next = stabilizeIds(importData(researchGed({ extraPerson: true })), own);
         const { data, lost } = carryOverMedia(next, own);
         expect(lost).toBe(1); // the source's crop: the research has no such source
         const josef = data.persons[idOf(next, 'P0001')];
         expect(josef.photo).toBe(IMG('photo'));
-        expect(josef.attachments![0].sourceId).toBeUndefined();
+        expect(mediaSourceId(personMedia(data, josef.id)[0])).toBeUndefined();
         expect(data.persons[idOf(next, 'P0004')].photo).toBe(IMG('ludmila'));
     });
 
@@ -536,6 +585,7 @@ describe('carryOverMedia', () => {
             const id = `app_${p.id}` as PersonId;
             own.persons[id] = { ...p, id, refn: undefined, firstName: 'Jan', lastName: 'Fíšek', gender: 'male' };
         }
+        own.media = appIdMedia(previous);
         const next = stabilizeIds(importData(researchGed({ extraPerson: true })), own);
         const { data, lost } = carryOverMedia(next, own);
         expect(lost).toBe(4);
@@ -571,6 +621,24 @@ describe('bridge messages are untrusted', () => {
         // Still bounded: a flood is cut at the limit.
         const flood = Array.from({ length: MAX_STATUS_FEATURES + 50 }, (_, i) => `x.f${i}`);
         expect(sanitizeLiveStatus({ tree: { id: UUID, name: 'T' }, features: flood })!.features).toHaveLength(MAX_STATUS_FEATURES);
+    });
+
+    it('keeps every feature of a real research\'s list over 200 (diary.houses and device.* last; 1201 strop priznaku)', () => {
+        const real = realStatus.features;
+        expect(real.length).toBeGreaterThan(200);
+        const s = sanitizeLiveStatus({ tree: { id: UUID, name: 'T' }, features: real })!;
+        expect(s.features).toEqual(real);
+        expect(s.features).toEqual(expect.arrayContaining(['diary.houses', 'device.gateway', 'device.rename', 'device.events', 'device.agent']));
+        expect(deviceGatewayCaps(s.features)).toMatchObject({ gateway: true, rename: true, events: true });
+        // The limit leaves room for years: four times today's list.
+        expect(MAX_STATUS_FEATURES).toBeGreaterThanOrEqual(4 * real.length);
+    });
+
+    it('leaves invalid features out before the limit counts (junk never pushes a real one past it)', () => {
+        const junk = [...Array.from({ length: MAX_STATUS_FEATURES }, () => 'Not A Feature'), 7, null, { f: 1 }, 'x'.repeat(42)];
+        expect(sanitizeStatusFeatures([...junk, 'device.gateway', 'diary.houses'])).toEqual(['device.gateway', 'diary.houses']);
+        expect(sanitizeStatusFeatures('device.gateway')).toBeNull();
+        expect(sanitizeStatusFeatures([])).toEqual([]);
     });
 
     it('a run waiting for its gate is paused (a bad time is dropped)', () => {
@@ -827,7 +895,7 @@ describe('send bridge', () => {
     });
 
     it('the reply and the JSON field are checked', () => {
-        const none = { head: '', applied: null, pending: false, conflicts: null, conflictPersons: [], conflictIds: [], conflictTakeIds: [], kept: null, reason: '', skipped: [], code: '', undoneSince: [], takenBack: null, notWritten: [], ids: null, readings: [], personConflicts: [] };
+        const none = { head: '', applied: null, pending: false, conflicts: null, conflictPersons: [], conflictIds: [], conflictTakeIds: [], kept: null, reason: '', skipped: [], code: '', undoneSince: [], takenBack: null, notWritten: [], ids: null, readings: [], personConflicts: [], media: [], mediaCount: 0, retracted: [], conflictSent: [] };
         expect(sanitizeSyncReply({ ok: true, input: 'I1', changes: 12 })).toEqual({ ok: true, changes: 12, error: '', inbox: null, intake: '', ...none });
         // Written at once: the commit it made and what of the changes was written.
         expect(sanitizeSyncReply({ ok: true, inbox: false, changes: 8, applied: 7, head: 'ABCDEF1234', input: 'I0042', intake: 'R1' }))
@@ -922,6 +990,11 @@ describe('strom-research:// links', () => {
         expect(researchNewUrl('short')).toBeNull();
         expect(researchNewUrl('x'.repeat(44))).toBeNull();
         expect(researchNewUrl('a'.repeat(21) + '&')).toBeNull();
+        // A copy's own research (spec 139 §11.4): the folder's name it suggests, one line, encoded, at most 120 characters.
+        expect(researchNewUrl(token, 'chrome', undefined, undefined, '  Rodina Kalinovských\n(kopie) & spol. '))
+            .toBe(`strom-research://new?app=${token}&browser=chrome&name=${encodeURIComponent('Rodina Kalinovských (kopie) & spol.')}`);
+        expect(researchNewUrl(token, undefined, undefined, undefined, '   ')).toBe(`strom-research://new?app=${token}`);
+        expect(researchNewUrl(token, undefined, undefined, undefined, 'x'.repeat(200))).toBe(`strom-research://new?app=${token}&name=${'x'.repeat(120)}`);
         expect(researchAdoptToken('a'.repeat(22))).toBe('a'.repeat(22));
         expect(researchSchemeUrl('new', { tree: UUID })).toBeNull();
 
@@ -1327,6 +1400,128 @@ describe('research directions (researches[])', () => {
         expect(researchSchemeUrl('finish', { tree: U, session: 'N0132' })).toBe(`strom-research://finish?tree=${U}&session=N0132`);
         expect(researchSchemeUrl('finish', { tree: U, session: 'T0132' })).toBeNull();
         expect(sanitizeResearchLinks(['direction', 'finish', 'nope'])).toEqual(['direction', 'finish']);
+    });
+
+    it('links of the directions\' runs (spec 126 U10): work with the direction and its agent, finish a run', () => {
+        const work = (p: Record<string, unknown>) => researchSchemeUrl('work', { tree: U, ...p });
+        expect(work({ workDo: 'loop', research: 'G0002' })).toBe(`strom-research://work?tree=${U}&do=loop&research=G0002`);
+        expect(work({ workDo: 'loop', research: 'G0002', agent: 'codex' })).toBe(`strom-research://work?tree=${U}&do=loop&research=G0002&agent=codex`);
+        expect(work({ workDo: 'tasks', n: 5, research: 'G0002', agent: 'codex' }))
+            .toBe(`strom-research://work?tree=${U}&do=tasks&n=5&research=G0002&agent=codex`);
+        // Only a direction's id, only an agent's id, the agent only with the direction, never with the tasks named.
+        expect(work({ workDo: 'loop', research: 'P0002' })).toBeNull();
+        expect(work({ workDo: 'loop', research: 'G00021234' })).toBeNull();
+        expect(work({ workDo: 'loop', research: 'G0002', agent: 'Codex' })).toBeNull();
+        expect(work({ workDo: 'loop', research: 'G0002', agent: 'codex&x=1' })).toBeNull();
+        expect(work({ workDo: 'loop', research: 'G0002', agent: 'a'.repeat(33) })).toBeNull();
+        expect(work({ workDo: 'loop', agent: 'codex' })).toBeNull();
+        expect(work({ workDo: 'tasks', workTasks: ['T0412'], research: 'G0002' })).toBeNull();
+        expect(work({ workDo: 'tasks', research: 'G0002' })).toBeNull();
+        // Finish a run by its id; a session as before; never both.
+        expect(researchSchemeUrl('finish', { tree: U, run: 'run-1a07' })).toBe(`strom-research://finish?tree=${U}&run=run-1a07`);
+        expect(researchSchemeUrl('finish', { tree: U, run: 'run-1a07', session: 'N0132' })).toBeNull();
+        expect(researchSchemeUrl('finish', { tree: U, run: 'run 1a07' })).toBeNull();
+        expect(researchSchemeUrl('finish', { tree: U, run: 'r'.repeat(41) })).toBeNull();
+        expect(researchSchemeUrl('finish', { tree: U, run: '' })).toBeNull();
+        // The research's shape: run-…, at most 36 characters after it.
+        expect(researchSchemeUrl('finish', { tree: U, run: '1a07' })).toBeNull();
+        expect(researchSchemeUrl('finish', { tree: U, run: 'run-' + 'a'.repeat(37) })).toBeNull();
+        expect(researchSchemeUrl('finish', { tree: U, run: 'run-48213-lq3x.9' })).toBe(`strom-research://finish?tree=${U}&run=run-48213-lq3x.9`);
+    });
+
+    it('/status.runs, limits and agents (spec 126 U10): only with run.lines / run.agents, bad data dropped', () => {
+        const base = { tree: { id: U, name: 'Kubíčkovi a Malí' }, head: 'abc1234' };
+        const raw = {
+            ...base,
+            features: ['run.lines', 'run.agents'],
+            runs: [
+                { id: 'run-8f2c', research: null, agent: 'claude', agentName: 'Claude', model: 'opus', since: '2026-11-21T10:02:00Z', state: 'working',
+                    session: 'N0141', task: 'T0388', lastStep: 'x'.repeat(260), sessions: 3 },
+                { id: 'run-1a07', research: 'G0001', agent: 'claude', since: 'yesterday', state: 'paused',
+                    paused: { until: '2026-11-21T14:00:00Z', reason: 'limit', since: '2026-11-21T11:00:00Z' } },
+                { id: '1a07', agent: 'claude', state: 'working' },
+                { id: 'run-1a07', research: 'G0002', agent: 'codex', state: 'working' },
+                { id: 'run bad', agent: 'claude', state: 'working' },
+                { id: 'run-x', research: 'P0001', agent: 'claude', state: 'working' },
+                { id: 'run-y', agent: 'Claude Code', state: 'working' },
+                { id: 'run-z', agent: 'codex', state: 'ended' },
+                { id: 'run-new', agent: 'codex', state: 'resting', session: 'T1' },
+                'run-q',
+            ],
+            limits: { maxRuns: 3, running: 2, cap: 10 },
+            runsEnded: [
+                { id: 'run-5b20', research: 'G0003', agent: 'codex', since: '2026-11-21T09:10:00Z', ended: '2026-11-21T11:51:30Z', why: 'stopped' },
+                { id: 'run-4a11', research: null, agent: 'claude', ended: '2026-11-21T11:40:00Z', why: 'tired' },
+                { id: 'run-4a11', research: null, agent: 'claude', ended: '2026-11-21T11:41:00Z', why: 'done' },
+                { id: 'run-6c01', agent: 'claude', ended: 'soon', why: 'done' },
+                { id: 'run-6c02', research: 'P0001', agent: 'claude', ended: '2026-11-21T11:41:00Z' },
+            ],
+            agents: [{ id: 'claude', name: 'Claude', default: true }, { id: 'codex', name: 'Codex', default: true }, { id: 'Gemini' }, { id: 'claude' }, { id: 'aider' }],
+            working: [{ who: 'claude', since: '2026-11-21T10:05:00Z', task: 'křest', run: 'run-8f2c' }, { who: 'codex', since: '', task: 'x', run: 'bad id' }],
+            researches: [{ id: 'G0001', name: 'Kubíčkovi z Dolní Lhoty', state: 'active', run: 'run-1a07', canStart: false, why: 'running', agent: 'codex' },
+                { id: 'G0002', name: 'Malí z Horní Vsi', state: 'active', canStart: true, why: 'limit', agent: 'Codex' }],
+            queue: [{ id: 'T0390', text: 'oddací záznam', state: 'next', research: 'G0001', run: 'run-1a07' },
+                { id: 'T0391', text: 'odložený', state: 'parked', run: 'run-1a07' }],
+            queueCounts: { research: { G0001: 3 }, branch: {}, next: 9, parked: 1, rev: 'abcdef0123456789', general: 6 },
+        };
+        const s = sanitizeLiveStatus(raw)!;
+        expect(s.runs!.map(r => r.id)).toEqual(['run-8f2c', 'run-1a07', 'run-new']);
+        expect(s.runs![0]).toEqual({ id: 'run-8f2c', research: null, agent: 'claude', agentName: 'Claude', model: 'opus', since: '2026-11-21T10:02:00Z',
+            state: 'working', session: 'N0141', task: 'T0388', lastStep: 'x'.repeat(199) + '…', sessions: 3 });
+        expect(s.runs![1]).toEqual({ id: 'run-1a07', research: 'G0001', agent: 'claude', agentName: 'claude', since: '', state: 'paused',
+            paused: { until: '2026-11-21T14:00:00Z', reason: 'limit', since: '2026-11-21T11:00:00Z' } });
+        // A state not known here: a run that still runs.
+        expect(s.runs![2]).toEqual({ id: 'run-new', research: null, agent: 'codex', agentName: 'codex', since: '', state: 'working' });
+        expect(s.limits).toEqual({ maxRuns: 3, running: 2, cap: 10 });
+        expect(s.runsEnded).toEqual([
+            { id: 'run-5b20', research: 'G0003', agent: 'codex', since: '2026-11-21T09:10:00Z', ended: '2026-11-21T11:51:30Z', why: 'stopped' },
+            { id: 'run-4a11', research: null, agent: 'claude', since: '', ended: '2026-11-21T11:40:00Z', why: null },
+        ]);
+        expect(s.agents).toEqual([{ id: 'claude', name: 'Claude', default: true }, { id: 'codex', name: 'Codex' }, { id: 'aider', name: 'aider' }]);
+        expect(s.working.map(w => w.run)).toEqual(['run-8f2c', undefined]);
+        expect(s.researches[0]).toMatchObject({ run: 'run-1a07', canStart: false, why: 'running', agent: 'codex' });
+        // `why` only beside canStart: false; an agent's id only when valid.
+        expect(s.researches[1]).toEqual({ id: 'G0002', name: 'Malí z Horní Vsi', state: 'active', canStart: true });
+        expect(s.queue.map(q => q.run)).toEqual(['run-1a07', undefined]);
+        expect(s.queueCounts).toBeUndefined();
+        expect(sanitizeLiveStatus({ ...raw, features: ['run.lines', 'queue.page'] })!.queueCounts?.general).toBe(6);
+        // limits: maxRuns 1–99 a whole number; cap only at or above it.
+        const limits = (l: unknown) => sanitizeLiveStatus({ ...raw, limits: l })!.limits;
+        expect(limits({ maxRuns: 0, running: 0 })).toBeUndefined();
+        expect(limits({ maxRuns: 2.5 })).toBeUndefined();
+        expect(limits({ maxRuns: '3' })).toBeUndefined();
+        expect(limits({ maxRuns: 4 })).toEqual({ maxRuns: 4, running: 0 });
+        expect(limits({ maxRuns: 4, running: 1, cap: 2 })).toEqual({ maxRuns: 4, running: 1 });
+        // Not lists: nothing.
+        const odd = sanitizeLiveStatus({ ...raw, runs: { id: 'run-8f2c' }, agents: 'claude' })!;
+        expect(odd.runs).toBeUndefined();
+        expect(odd.agents).toBeUndefined();
+        // At most 20 runs.
+        const many = Array.from({ length: 30 }, (_, i) => ({ id: `run-${i}`, agent: 'claude', state: 'working' }));
+        expect(sanitizeLiveStatus({ ...raw, runs: many })!.runs).toHaveLength(20);
+        // An older research (no feature): as today.
+        const old = sanitizeLiveStatus({ ...raw, features: ['queue.page'] })!;
+        expect(old.runs).toBeUndefined();
+        expect(old.limits).toBeUndefined();
+        expect(old.runsEnded).toBeUndefined();
+        expect(old.agents).toBeUndefined();
+        expect(old.researches[0]).toEqual({ id: 'G0001', name: 'Kubíčkovi z Dolní Lhoty', state: 'active' });
+        // Agents need their own feature.
+        expect(sanitizeLiveStatus({ ...raw, features: ['run.lines'] })!.agents).toBeUndefined();
+    });
+
+    it('a history entry\'s run, and whether the terminal asks before a run (spec 126 U10)', () => {
+        const log = sanitizeLiveLog({ entries: [
+            { head: 'h1', at: '2026-11-21T10:30:00Z', what: ['x'], research: 'G0001', run: 'run-1a07' },
+            { head: 'h2', at: '2026-11-21T10:31:00Z', what: ['y'], run: 'run 1a07' },
+            { head: 'h3', at: '2026-11-21T10:32:00Z', what: ['z'] },
+        ] })!;
+        expect(log.map(e => e.run)).toEqual(['run-1a07', undefined, undefined]);
+        const work = (w: unknown) => sanitizeLiveStatus({ tree: { id: U, name: 'Kubíčkovi a Malí' }, head: 'abc1234', features: ['work.link'], work: w })!.work;
+        expect(work({ gate: null, minutes: 0, confirm: 'ask' })).toEqual({ gate: null, minutes: 0, confirm: 'ask' });
+        expect(work({ gate: null, minutes: 0, confirm: 'no' })).toEqual({ gate: null, minutes: 0, confirm: 'no' });
+        expect(work({ gate: null, minutes: 0, confirm: 'yes' })).toEqual({ gate: null, minutes: 0 });
+        expect(work({ gate: null, minutes: 0 })).toEqual({ gate: null, minutes: 0 });
     });
 });
 

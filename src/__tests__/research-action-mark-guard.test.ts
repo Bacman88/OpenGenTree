@@ -279,7 +279,8 @@ describe('the marks of research actions come from the one map', () => {
     it('leaves the low-level drawers to the generic renderers', () => {
         // Each draws the flags its callers derived with researchMarkFlags / researchLinkFlags / researchLinkMark.
         const RENDERERS: Record<string, number> = {
-            'ui/misc.ts': 1, // a toast's action ({ research, ai })
+            'ui/toast.ts': 1, // a toast's action ({ research, ai })
+            'ui/busy.ts': 1, // an end's further action under its element ({ research, ai })
             'ui/dialogs.ts': 2, // a choice's button and the dialog's link ({ research })
             'ui/bottom-sheet.ts': 2, // a sheet row ({ ext, ai }) and the sheet's state action ({ research, ai })
             'ui/material-viewer-ui.ts': 2, // the viewer's card buttons and its actions ({ research })
@@ -295,6 +296,7 @@ describe('the marks of research actions come from the one map', () => {
         const others = FILES.filter(f => f.rel !== 'history-symbols.ts' && f.rel !== 'ui/research-open-mark.ts');
         expect(hits(others, /\bresearchOpenSvg\(/)).toEqual({
             'ui/research-actions-ui.ts': 1, // the Research menu's footer: the legend of the mark, not an action
+            'ui/device-agent-ui.ts': 1, // the agent sheet's row saying where the terminal opens (only for a link whose mark has the terminal), not an action
             'book.ts': 1, // the book's story links (keep, final, approve), drawn when researchLinkMark('story') has a mark
             'person-page.ts': 1, // the person page's research links, each with the mark of its link
         });
@@ -336,7 +338,7 @@ describe('the marks of research actions come from the one map', () => {
         const MARKED = /\b(?:research|ext|external|ai|mark): |\bresearch(?:Mark|Link)Flags\(/;
         const ALLOWED: Record<string, number> = {
             // "Send again" / "Retry" after the bridge refused or lost a send: the bridge sends again (no terminal).
-            'ui/research-sync-ui.ts': 6,
+            'ui/research-sync-ui.ts': 5,
         };
         const unmarked: Record<string, number> = {};
         for (const f of UI) {
@@ -354,8 +356,14 @@ describe('the marks of research actions come from the one map', () => {
         const ALLOWED: Record<string, number> = {
             'ui/research-promo-ui.ts': 1, // externalButton: the research's website in a new window
             'ui/research-install-ui.ts': 1, // the browser notice's Chrome download page (web)
+            'ui/browse-mode-ui.ts': 1, // view mode's bubble in a file: "Go to stromapp.info" clicks #view-mode-go-online (target _blank, the web)
             'ui/context-menu.ts': 1, // a jump to the person in another tree (the menu's meta, not the research)
             'ui/history-card-ui.ts': 1, // a history event's source on the web (its <a target="_blank"> a line above)
+            'ui/help-ui.ts': 1, // How Strom works: outLink, https only, target _blank (the web, the licence, the source)
+            'ui/fan-follow-ui.ts': 1, // the eight direction arrows of the fan's edge hint (toward a sector outside the view), no link
+            'ui/table-view/table-grid.ts': 1, // the Table view's web address of a source (§14.2 Online): <a target="_blank"> a line above
+            'ui/bottom-sheet.ts': 1, // the same "Go to stromapp.info" in the phone's view mode sheet (spec 153 §9)
+            'ui/research-diary-ui.ts': 1, // a house item's web address in the diary (spec 145 T11): <a target _blank>, http/https only
         };
         const found: Record<string, number> = {};
         for (const f of UI) {

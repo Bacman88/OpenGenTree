@@ -1,6 +1,6 @@
 import { test, expect, Page, TestInfo } from '@playwright/test';
 import { pathToFileURL } from 'url';
-import { openApp, createFirstPerson, card, addRelation } from './helpers.js';
+import { openApp, createFirstPerson, card, addRelation, chooseExportPrivacy } from './helpers.js';
 
 /**
  * Start the standalone-HTML app export from the export dialog. Optionally set an
@@ -12,7 +12,7 @@ async function openAppExportDialog(page: Page, password?: string): Promise<void>
     await page.evaluate(() => window.Strom.UI.exportTargetTreeApp());
     const pwd = page.locator('#export-password-modal');
     await expect(pwd).toBeVisible();
-    await pwd.locator('#export-privacy-mode').selectOption('full');
+    await chooseExportPrivacy(pwd, 'full');
     if (password) {
         await pwd.locator('#export-encrypt-toggle').check();
         await pwd.locator('#export-password-input').fill(password);
@@ -146,10 +146,16 @@ test.describe('view mode: Actions and More carry what an exported page can do', 
         // The same "For the family ›" as in editing; About is reached through Settings (menu 1020 D1, D18).
         const rows = (await dropdown.locator(':scope > .tree-switcher-action:visible, :scope > .actions-submenu-wrap:visible > .actions-submenu-row')
             .allInnerTexts()).map(t => t.replace(/\s+/g, ' ').trim());
-        expect(rows.map(r => r.replace(/\s*\d+$/, ''))).toEqual(['Anniversaries', 'For the family ›', 'Tree overview', 'Settings']);
+        expect(rows.map(r => r.replace(/\s*\d+$/, ''))).toEqual(['Anniversaries', 'Lists of people…', 'For the family ›', 'Tree overview', 'How Strom works', 'Settings']);
         await expect(page.locator('#actions-view-about-row')).toHaveCount(0);
+        // Lists of people read only (spec 084 §2): the badge, no way to change a list.
+        await page.locator('#actions-lists-row').click();
+        const lists = page.locator('#person-lists-modal');
+        await expect(lists.locator('.pl-ro')).toHaveText('Read only');
+        await expect(lists.locator('.pl-new, .pl-dots, .pl-more, .pl-pencil')).toHaveCount(0);
+        await page.keyboard.press('Escape');
+        await expect(lists).toHaveCount(0);
 
-        await page.evaluate(() => window.Strom.UI.closeActionsMenu());
         const viaFamily = async (row: string) => {
             await open();
             await page.locator('#actions-family-row').click();
@@ -174,7 +180,7 @@ test.describe('view mode: Actions and More carry what an exported page can do', 
         await page.evaluate(() => window.Strom.UI.stopSlideshow());
     });
 
-    test('a phone: More has no Undo / Redo, For the family ›, Tree overview, View, Settings | About', async ({ page }, testInfo) => {
+    test('a phone: More has no Undo / Redo, For the family ›, Tree overview, View, Settings | How Strom works | About', async ({ page }, testInfo) => {
         await page.setViewportSize({ width: 390, height: 844 });
         await exportedTree(page, testInfo);
         // The view-mode banner sits above the bottom bar, More is not under it.
@@ -186,9 +192,10 @@ test.describe('view mode: Actions and More carry what an exported page can do', 
         await expect(sheet).toBeVisible();
         await expect(page.locator('#sheet-undo')).toHaveCount(0);
         const rows = (await sheet.locator('.bottom-sheet-items > .bottom-sheet-item').allInnerTexts()).map(t => t.replace(/\s+/g, ' ').trim());
-        // "For the family ›" as in editing (menu 1020 D18).
-        expect(rows.map(r => r.replace(/\s*\d+$/, ''))).toEqual(['Anniversaries', 'For the family ›', 'Tree overview']);
-        await expect(sheet.locator('.bottom-sheet-pair').last().locator('.bottom-sheet-item')).toHaveText(['Settings', 'About Strom']);
+        // "For the family ›" as in editing (menu 1020 D18); Full screen where the browser offers it (spec 082 K1.3).
+        // The window's selection (spec 098 §10, §12: it works in an exported page too).
+        expect(rows.map(r => r.replace(/\s*\d+$/, ''))).toEqual(['Anniversaries', 'Lists of people', 'For the family ›', 'Tree overview', 'Selection No selection ›', 'Full screen']);
+        await expect(sheet.locator('.bottom-sheet-pair').last().locator('.bottom-sheet-item')).toHaveText(['Settings', 'How Strom works', 'About Strom']);
         await page.locator('#sheet-family').click();
         await page.locator('#sheet-book').click();
         await expect(page.locator('#book-modal')).toBeVisible();
@@ -201,4 +208,81 @@ test.describe('view mode: Actions and More carry what an exported page can do', 
         await page.evaluate(() => window.Strom.UI.toggleActionsMenu());
         await expect(page.locator('#actions-menu-dropdown')).not.toHaveClass(/active/);
     });
+});
+
+test('lists of people in the exported HTML: shown, opened in the Table and as its scope, never changed (spec 084 §16)', async ({ page }, testInfo) => {
+    await openApp(page);
+    await createFirstPerson(page, 'Jan', 'Novak');
+    await addRelation(page, 'Jan', 'partner', 'Marie', 'Novak', 'female');
+    await page.evaluate(() => {
+        const dm = window.Strom.DataManager;
+        const ids = Object.values(dm.getData().persons).map(p => p.id);
+        const work = dm.createPersonList({ name: 'Letters to write', dynamic: false, personIds: ids })!;
+        dm.setPersonListChecklist(work.id, true);
+        dm.togglePersonListDone(work.id, ids[0], true);
+    });
+
+    await openAppExportDialog(page);
+    await saveAndOpen(page, testInfo, (async () => {
+        const [d] = await Promise.all([
+            page.waitForEvent('download'),
+            page.locator('#export-password-modal').locator('#export-submit-btn').click(),
+        ]);
+        return d;
+    })());
+    await expect(page.locator('body')).toHaveClass(/view-mode/);
+
+    await page.evaluate(() => window.Strom.UI.showPersonLists());
+    const d = page.locator('#person-lists-modal');
+    await expect(d.locator('.pl-ro')).toHaveText('Read only');
+    await d.locator('.pl-row', { hasText: 'Letters to write' }).click();
+    await expect(d.locator('.pl-person .pl-pname')).toHaveCount(2);
+    await expect(d.locator('.pl-person.is-done')).toHaveCount(1);
+    // No way to change a list: no New list, ⋯, ×, boxes, handles or Add person.
+    await expect(d.locator('.pl-new, .pl-dots, .pl-more, .pl-pencil, .pl-x, .pl-check, .pl-handle, [data-act="add-person"]')).toHaveCount(0);
+    await d.locator('[data-act="open-table"]').first().click();
+    await expect(d).toHaveCount(0);
+    // The list as the window's selection with the scope Selection (spec 098 §11c).
+    await expect(page.locator('#table-container .tv-scope-btn')).toHaveAttribute('aria-label', 'Scope: List: Letters to write');
+    await expect(page.locator('#table-container .tv-status-count')).toHaveText('2 of 2 people');
+});
+
+test('the file shows names as its author\'s app did; a later choice of the reader wins (spec 166 C23)', async ({ page }, testInfo) => {
+    await openApp(page);
+    await createFirstPerson(page, 'Jan', 'Pelynek');
+    await addRelation(page, 'Jan', 'partner', 'Marie', 'Rozmarynova', 'female');
+    await page.evaluate(() => {
+        const dm = window.Strom.DataManager;
+        const by = (n: string) => dm.getAllPersons().find(p => p.firstName === n)!.id;
+        dm.updatePerson(by('Jan'), { titleBefore: 'Ing.' });
+        dm.updatePerson(by('Marie'), { marriedSurname: 'Jitrocelova' });
+    });
+    // The author: the married surname alone, no titles.
+    await page.evaluate(async () => {
+        await window.Strom.UI.setSurnameDisplay('married');
+        await window.Strom.UI.toggleShowTitles(false);
+    });
+    await expect(card(page, 'Marie')).not.toContainText('Rozmarynova');
+
+    await openAppExportDialog(page);
+    await saveAndOpen(page, testInfo, (async () => {
+        const [d] = await Promise.all([
+            page.waitForEvent('download'),
+            page.locator('#export-password-modal').locator('#export-submit-btn').click(),
+        ]);
+        return d;
+    })());
+    await expect(page.locator('#view-mode-banner')).toBeVisible();
+
+    // The reader's Settings are the defaults (both surnames, titles on); the file's tree shows the author's.
+    await expect(card(page, 'Marie')).toContainText('Jitrocelova');
+    await expect(card(page, 'Marie')).not.toContainText('Rozmarynova');
+    await expect(card(page, 'Jan')).not.toContainText('Ing.');
+
+    // A later choice in the reader's Settings applies.
+    await page.evaluate(() => window.Strom.UI.setSurnameDisplay('birth'));
+    await expect(card(page, 'Marie')).toContainText('Rozmarynova');
+    await expect(card(page, 'Jan')).not.toContainText('Ing.');
+    await page.evaluate(() => window.Strom.UI.toggleShowTitles(true));
+    await expect(card(page, 'Jan')).toContainText('Ing.');
 });

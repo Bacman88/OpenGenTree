@@ -1,12 +1,12 @@
 import { test, expect, Page, TestInfo } from '@playwright/test';
 import { readFileSync, writeFileSync } from 'fs';
-import { openApp, createFirstPerson, addRelation, card, waitForPersist } from './helpers.js';
+import { openApp, createFirstPerson, addRelation, card, waitForPersist, mergeCompare, mergeCount, mergeCurrentStep, mergeDecide, mergePair, mergeRow, mergeSetMode, mergeWrite, chooseExportPrivacy } from './helpers.js';
 
 /**
  * Import paths beyond the plain JSON file: an exported HTML app (plain and
  * password-protected) through the tree manager's "From HTML file", a
  * password-protected "Export all" backup through "From JSON", and the GEDCOM
- * result dialog's "Save as JSON" and "Merge with existing" choices.
+ * import guide's "Save as JSON" and "Add to a tree" choices.
  */
 
 const FILE_PASSWORD = 'birch-file-77';
@@ -29,7 +29,7 @@ async function importFromManager(page: Page, option: 'From HTML file' | 'From JS
     await page.evaluate(() => window.Strom.UI.showTreeManagerDialog());
     const manager = page.locator('#tree-manager-modal');
     await expect(manager).toBeVisible();
-    await manager.locator('button.primary.edit-only').click();
+    await manager.locator('.tree-manager-new-btn').click();
     const menu = page.locator('#new-tree-menu-modal');
     await expect(menu).toBeVisible();
     const [chooser] = await Promise.all([
@@ -45,7 +45,7 @@ async function exportAppFile(page: Page, testInfo: TestInfo, name: string, passw
     await page.evaluate(() => window.Strom.UI.exportTargetTreeApp());
     const pwd = page.locator('#export-password-modal');
     await expect(pwd).toBeVisible();
-    await pwd.locator('#export-privacy-mode').selectOption('full');
+    await chooseExportPrivacy(pwd, 'full');
     if (password) {
         await pwd.locator('#export-encrypt-toggle').check();
         await pwd.locator('#export-password-input').fill(password);
@@ -151,7 +151,7 @@ test('a password-protected "Export all" JSON restores every tree after the passw
     await page.locator('#export-all-modal .menu-option', { hasText: 'Export as JSON' }).click();
     const pwd = page.locator('#export-password-modal');
     await expect(pwd).toBeVisible();
-    await pwd.locator('#export-privacy-mode').selectOption('full');
+    await chooseExportPrivacy(pwd, 'full');
     await pwd.locator('#export-encrypt-toggle').check();
     await pwd.locator('#export-password-input').fill(FILE_PASSWORD);
     await pwd.locator('#export-password-confirm').fill(FILE_PASSWORD);
@@ -199,20 +199,21 @@ function writeFamilyGedcom(testInfo: TestInfo): string {
     return p;
 }
 
-test('GEDCOM result: "Save as JSON" downloads the converted tree and adds no tree', async ({ page }, testInfo) => {
+test('GEDCOM import guide: "Save as JSON" downloads the converted tree and adds no tree', async ({ page }, testInfo) => {
     await openApp(page);
     await createFirstPerson(page, 'Seed', 'Person');
     await waitForPersist(page, 'Seed');
 
     await page.locator('#gedcom-input').setInputFiles(writeFamilyGedcom(testInfo));
-    const result = page.locator('#gedcom-result-modal');
+    const result = page.locator('#merge-modal');
     await expect(result).toBeVisible();
     await expect(result.locator('#gedcom-stat-persons')).toHaveText('3');
     await expect(result.locator('#gedcom-stat-partnerships')).toHaveText('1');
 
+    await mergeSetMode(result, 'json');
     const [download] = await Promise.all([
         page.waitForEvent('download'),
-        result.locator('#gedcom-save-json-btn').click(),
+        result.locator('#merge-next').click(),
     ]);
     expect(download.suggestedFilename()).toBe('family-tree.json');
     await expect(result).toBeHidden();
@@ -230,37 +231,40 @@ test('GEDCOM result: "Save as JSON" downloads the converted tree and adds no tre
     expect(trees[0].names).toEqual(['Seed']);
 });
 
-test('GEDCOM result: "Merge with existing" matches the shared person and adds the rest', async ({ page }, testInfo) => {
+test('GEDCOM import guide: "Add to a tree" matches the shared person and adds the rest', async ({ page }, testInfo) => {
     await openApp(page);
     await createFirstPerson(page, 'Jan', 'Novak', { birthDate: '1950' });
     await waitForPersist(page, 'Jan');
     const originalId: string = await page.evaluate(() => window.Strom.TreeManager.getActiveTreeId());
 
     await page.locator('#gedcom-input').setInputFiles(writeFamilyGedcom(testInfo));
-    const result = page.locator('#gedcom-result-modal');
-    await expect(result).toBeVisible();
-    await result.locator('#gedcom-merge-btn').click();
-    await expect(result).toBeHidden();
-
-    // The merge wizard pairs the file's Jan with mine and offers Eva + Karel as new.
+    // The import guide's comparison pairs the file's Jan with mine and offers Eva + Karel as new.
     const wizard = page.locator('#merge-modal');
     await expect(wizard).toBeVisible();
-    await expect(wizard.locator('#merge-stat-matches')).toHaveText('1');
-    await expect(wizard.locator('#merge-stat-new')).toHaveText('2');
-    await expect(wizard.locator('#merge-match-list')).toContainText('Jan');
+    await expect(wizard.locator('.merge-s1-modes [data-mode="add"]')).toHaveAttribute('aria-checked', 'true');
+    await mergeCompare(wizard);
+    await expect(mergeCount(wizard, 'added')).toHaveText('2');
+    await mergePair(wizard, 'Jan', 'maybe');
 
-    await wizard.getByRole('button', { name: 'Execute merge' }).click();
-    // Same name + birth year is a confident match (no "undecided" gate); the
-    // result goes to a new tree named in the prompt.
-    const confirm = page.locator('#confirmation-modal');
-    await expect(confirm).toBeVisible();
-    await expect(confirm.locator('#prompt-input')).toHaveValue(/merged|\+/i);
-    await confirm.locator('#prompt-input').fill('Merged with GEDCOM');
-    await confirm.locator('#confirm-ok-btn').click();
+    // Name + birth year alone (score below 80) is only offered for review:
+    // left to decide, the write waits for it (no "undecided" question at the end).
+    const janRow = mergeRow(wizard, 'Jan');
+    await expect(janRow).toHaveAttribute('data-fate', 'pending');
+    await expect(mergeCount(wizard, 'pending')).toHaveText('1');
+    await expect(wizard.locator('#merge-next')).toBeDisabled();
+    await mergeDecide(wizard, 'Jan', 'same', 'maybe');
+    await expect(janRow).toHaveAttribute('data-fate', 'joined');
+    await expect(mergeCount(wizard, 'joined')).toHaveText('1');
+    await expect(mergeCount(wizard, 'pending')).toHaveText('0');
+    await expect(mergeCount(wizard, 'added')).toHaveText('2');
+    // The result goes to a new tree "{my tree} + {file}", no name asked.
+    await mergeWrite(wizard);
+    await expect(page.locator('#confirmation-modal.active.dialog-prompt')).toHaveCount(0);
 
     await expect.poll(async () => (await treeSummaries(page)).length).toBe(2);
     const trees = await treeSummaries(page);
-    const merged = trees.find(t => t.name === 'Merged with GEDCOM')!;
+    const merged = trees.find(t => t.id !== originalId)!;
+    expect(merged.name).toMatch(/ \+ /);
     // Jan appears once (matched), Eva and Karel were added.
     expect(merged.names).toEqual(['Eva', 'Jan', 'Karel']);
     // My original tree is unchanged.
@@ -281,27 +285,142 @@ test('GEDCOM result: people of unknown sex are said to be imported, on a line of
     const p = testInfo.outputPath('unknown-sex.ged');
     writeFileSync(p, ged);
     await page.locator('#gedcom-input').setInputFiles(p);
-    const result = page.locator('#gedcom-result-modal');
+    const result = page.locator('#merge-modal');
     await expect(result).toBeVisible();
     const lines = result.locator('#gedcom-stat-detail .gedcom-stat-line');
-    await expect(lines).toHaveText(['Skipped records: _TODO ×1', '2 people of unknown sex imported']);
+    await expect(lines).toHaveText([/^“Unsupported” counts the parts of the file/, 'Skipped records: _TODO ×1', '2 people of unknown sex imported']);
     // Two lines, one under the other.
-    const [a, b] = [await lines.nth(0).boundingBox(), await lines.nth(1).boundingBox()];
+    const [a, b] = [await lines.nth(1).boundingBox(), await lines.nth(2).boundingBox()];
     expect(b!.y).toBeGreaterThanOrEqual(a!.y + a!.height - 1);
 
     // Polish: the count agrees with its word, and nothing says "skipped" on that line.
-    await page.evaluate(() => window.Strom.UI.closeGedcomResultDialog());
+    await result.locator('.modal-header .close-btn').click();
     await page.evaluate(() => window.Strom.UI.setLanguage('pl'));
     await page.locator('#gedcom-input').setInputFiles([]);
     await page.locator('#gedcom-input').setInputFiles(p);
     await expect(result).toBeVisible();
-    await expect(lines.nth(1)).toHaveText('Wczytano 2 osoby o nieznanej płci');
+    await expect(lines.nth(2)).toHaveText('Wczytano 2 osoby o nieznanej płci');
     await page.evaluate(() => window.Strom.UI.setLanguage('cs'));
-    await page.evaluate(() => window.Strom.UI.closeGedcomResultDialog());
+    await result.locator('.modal-header .close-btn').click();
     await page.locator('#gedcom-input').setInputFiles([]);
     await page.locator('#gedcom-input').setInputFiles(p);
     await expect(result).toBeVisible();
-    await expect(lines.nth(1)).toHaveText('2 osoby načteny s neznámým pohlavím');
+    await expect(lines.nth(2)).toHaveText('2 osoby načteny s neznámým pohlavím');
+});
+
+test('GEDCOM result: a GEDCOM 7 file\'s ids and stamps are not unsupported, and a sentence says what the unsupported count means', async ({ page }, testInfo) => {
+    await openApp(page);
+    const ged = [
+        '0 HEAD', '1 GEDC', '2 VERS 7.0',
+        '0 @I1@ INDI', '1 UID 0b5c6f5e-8a52-4f8e-9d1c-6a0f9c1e2b3a', '1 EXID KWZX-123', '2 TYPE https://example.org/person/',
+        '1 NAME Tomasz /Wierzbowski/', '1 SEX M', '1 CREA', '2 DATE 27 MAR 2022', '1 FAMS @F1@',
+        '0 @I2@ INDI', '1 UID 9a3d1b77-0c11-4c55-8a3e-3f2b6c1d4e5f', '1 NAME Halina /Kłosek/', '1 SEX F', '1 FAMS @F1@',
+        '0 @F1@ FAM', '1 HUSB @I1@', '1 WIFE @I2@', '1 MARR', '2 DATE 1925', '1 _RELATIONSHIP_STATUS Separated',
+        '0 @F2@ FAM', '1 HUSB @I1@', '1 _RELATIONSHIP_STATUS Engaged', '1 MARR',
+        '0 TRLR', '',
+    ].join('\n');
+    const p = testInfo.outputPath('gedcom7.ged');
+    writeFileSync(p, ged);
+    await page.locator('#gedcom-input').setInputFiles(p);
+    const result = page.locator('#merge-modal');
+    await expect(result).toBeVisible();
+    // Only the status the app does not know is unsupported; UID, CREA and EXID are bookkeeping.
+    await expect(result.locator('#gedcom-stat-unsupported')).toHaveText('1');
+    const lines = result.locator('#gedcom-stat-detail .gedcom-stat-line');
+    await expect(lines).toHaveText([
+        '“Unsupported” counts the parts of the file that Strom does not know and did not carry over; '
+            + 'the list below names them by their GEDCOM tag. The people and partnerships counted above are not among them.',
+        'Skipped records: _RELATIONSHIP_STATUS ×1',
+    ]);
+
+    // Polish, the language of the question that asked for it.
+    await result.locator('.modal-header .close-btn').click();
+    await page.evaluate(() => window.Strom.UI.setLanguage('pl'));
+    await page.locator('#gedcom-input').setInputFiles([]);
+    await page.locator('#gedcom-input').setInputFiles(p);
+    await expect(result).toBeVisible();
+    await expect(lines.first()).toHaveText(/^„Nieobsługiwane” to części pliku, których Strom nie zna i nie przeniósł/);
+});
+
+test('GEDCOM result: another program\'s own tags are kept for the way back, deeper ones are skipped, a media record is offered to connect', async ({ page }, testInfo) => {
+    await openApp(page);
+    const ged = [
+        '0 HEAD', '1 SOUR MYHERITAGE', '2 NAME MyHeritage Family Tree Builder', '1 GEDC', '2 VERS 5.5.1', '1 CHAR UTF-8',
+        '0 @I1@ INDI', '1 NAME Hromoslav /Ozubec/', '1 SEX M', '1 _MHNOTE Žluťoučký kůň 🦉 鳥居', '2 _MHSUB Kořenov',
+        '1 BIRT', '2 DATE 1880', '2 _MHPLACEID 4711', '1 OBJE @O1@', '1 SOUR @S1@', '1 FAMS @F1@',
+        '0 @I2@ INDI', '1 NAME Libuna /Mechová/', '1 SEX F', '1 FAMS @F1@',
+        '0 @F1@ FAM', '1 HUSB @I1@', '1 WIFE @I2@', '1 _MHSTATUS spolu',
+        '0 @O1@ OBJE', '1 FILE photos/hromoslav.jpg', '2 FORM jpg', '1 _DATE 24 JUL 2007',
+        '0 @S1@ SOUR', '1 TITL Birth register', '1 _TYPE Discovery', '1 _MEDI 45329791-1',
+        '0 TRLR', '',
+    ].join('\n');
+    const p = testInfo.outputPath('myheritage-tags.ged');
+    writeFileSync(p, ged);
+    await page.locator('#gedcom-input').setInputFiles(p);
+    const result = page.locator('#merge-modal');
+    await expect(result).toBeVisible();
+    await expect(result.locator('#gedcom-stat-unsupported')).toHaveText('1');
+    const lines = result.locator('#gedcom-stat-detail .gedcom-stat-line');
+    await expect(lines).toHaveText([
+        /^“Unsupported” counts the parts of the file/,
+        'Skipped records: _MHPLACEID ×1',
+        /^Kept for the export “Back to MyHeritage Family Tree Builder”: 4 tags \((_[A-Z]+, ){3}_[A-Z]+\)$/,
+    ]);
+    for (const tag of ['_MHNOTE', '_MHSTATUS', '_TYPE', '_MEDI']) await expect(lines.nth(2)).toContainText(tag);
+    // The picture's _DATE is read with it, never "unsupported".
+    await expect(result.locator('#gedcom-stat-detail')).not.toContainText('_DATE');
+    // No picture inside the file: no choice about importing pictures (it would say ≈ 0.0 MB).
+    await expect(result.locator('#gedcom-images-row')).toBeHidden();
+    await expect(result.locator('#gedcom-media-row')).toBeVisible();
+    await expect(result.locator('#gedcom-media-text')).toHaveText(/references 1 external media file\b/);
+
+    // Czech: the count agrees with its word.
+    await result.locator('.modal-header .close-btn').click();
+    await page.evaluate(() => window.Strom.UI.setLanguage('cs'));
+    await page.locator('#gedcom-input').setInputFiles([]);
+    await page.locator('#gedcom-input').setInputFiles(p);
+    await expect(result).toBeVisible();
+    await expect(lines.nth(2)).toHaveText(/^Uchováno pro export „Zpět do MyHeritage Family Tree Builder“: 4 značky \(/);
+});
+
+test('GEDCOM result: a family\'s picture outside the file is counted among the couples, connected it says so', async ({ page }, testInfo) => {
+    await openApp(page);
+    const ged = [
+        '0 HEAD', '1 SOUR MYHERITAGE', '2 NAME MyHeritage Family Tree Builder', '1 GEDC', '2 VERS 5.5.1', '1 CHAR UTF-8',
+        '0 @I1@ INDI', '1 NAME Hromoslav /Ozubec/', '1 SEX M', '1 OBJE', '2 FORM jpg', '2 FILE photos/hromoslav.jpg', '1 FAMS @F1@',
+        '0 @I2@ INDI', '1 NAME Libuna /Mechová/', '1 SEX F', '1 FAMS @F1@',
+        '0 @F1@ FAM', '1 HUSB @I1@', '1 WIFE @I2@', '1 OBJE', '2 FORM jpg', '2 FILE photos/svatba.jpg', '2 TITL Svatba',
+        '0 TRLR', '',
+    ].join('\n');
+    const p = testInfo.outputPath('family-photo.ged');
+    writeFileSync(p, ged);
+    await page.locator('#gedcom-input').setInputFiles(p);
+    const result = page.locator('#merge-modal');
+    await expect(result).toBeVisible();
+    await expect(result.locator('#gedcom-media-text')).toHaveText(/^The file references 2 external media files: 1 on people, 1 on couples \(/);
+    // The couple's photo comes from the picked file (a small JPEG drawn in the page).
+    await page.evaluate(async () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 40; canvas.height = 30;
+        canvas.getContext('2d')!.fillRect(0, 0, 40, 30);
+        const blob = await new Promise<Blob>(r => canvas.toBlob(b => r(b!), 'image/jpeg'));
+        const dt = new DataTransfer();
+        dt.items.add(new File([blob], 'svatba.jpg', { type: 'image/jpeg' }));
+        await window.Strom.UI.attachGedcomMedia(dt.files);
+    });
+    await expect(page.locator('.toast').last()).toContainText('Attached 1 of 2 referenced files: 0 portraits, 0 attachments, 1 couple photo.');
+    await expect(result.locator('#gedcom-media-text')).toHaveText(/^The file references 1 external media file \(/);
+});
+
+test('GEDCOM result: a file with nothing unsupported has no sentence about it', async ({ page }, testInfo) => {
+    await openApp(page);
+    const p = testInfo.outputPath('clean.ged');
+    writeFileSync(p, ['0 HEAD', '1 GEDC', '2 VERS 7.0', '0 @I1@ INDI', '1 UID 1', '1 NAME Jan /Olcha/', '1 SEX M', '0 TRLR', ''].join('\n'));
+    await page.locator('#gedcom-input').setInputFiles(p);
+    const result = page.locator('#merge-modal');
+    await expect(result).toBeVisible();
+    await expect(result.locator('#gedcom-stat-unsupported')).toHaveText('0');
+    await expect(result.locator('#gedcom-stat-detail .gedcom-stat-line')).toHaveText(['Everything in the file was imported.']);
 });
 
 for (const viewport of [{ width: 390, height: 844 }, { width: 1280, height: 800 }]) {
@@ -312,7 +431,7 @@ for (const viewport of [{ width: 390, height: 844 }, { width: 1280, height: 800 
         for (const lang of ['cs', 'en', 'de']) {
             await page.evaluate((l) => window.Strom.UI.setLanguage(l), lang);
             await page.locator('#gedcom-input').setInputFiles(ged);
-            const result = page.locator('#gedcom-result-modal');
+            const result = page.locator('#merge-modal');
             await expect(result).toBeVisible();
             // Show the tiles a plain file leaves out too: all of them must fit at once.
             const clipped = await result.evaluate((modal) => {
@@ -328,9 +447,27 @@ for (const viewport of [{ width: 390, height: 844 }, { width: 1280, height: 800 
                 });
             });
             expect(clipped, `${lang}: clipped tile labels`).toEqual([]);
-            await page.evaluate(() => window.Strom.UI.closeGedcomResultDialog());
+            await result.locator('.modal-header .close-btn').click();
             await expect(result).toBeHidden();
             await page.locator('#gedcom-input').setInputFiles([]);
         }
     });
 }
+
+test('GEDCOM › Compare: a large file is compared from step 1\'s Compare, its progress in step 2 (C57, spec 134 K3.5)', async ({ page }, testInfo) => {
+    test.setTimeout(90_000);
+    await openApp(page);
+    await createFirstPerson(page, 'Jan', 'Novak', { birthDate: '1950' });
+    await waitForPersist(page, 'Jan');
+    const lines = ['0 HEAD', '1 GEDC', '2 VERS 5.5.1', '1 CHAR UTF-8'];
+    for (let i = 1; i <= 1100; i++) lines.push(`0 @I${i}@ INDI`, `1 NAME Osk${i} /Brenvald/`, `1 SEX ${i % 2 ? 'M' : 'F'}`, '1 BIRT', `2 DATE ${1800 + (i % 200)}`);
+    lines.push('0 TRLR', '');
+    const file = testInfo.outputPath('large.ged');
+    writeFileSync(file, lines.join('\n'));
+    await page.locator('#gedcom-input').setInputFiles(file);
+    const result = page.locator('#merge-modal');
+    await expect(result).toBeVisible();
+    // The button no longer waits itself: step 2 shows the comparison's progress (its own tests).
+    await result.locator('#merge-next').click();
+    await expect(mergeCurrentStep(result)).toHaveAttribute('data-step', '2', { timeout: 60_000 });
+});

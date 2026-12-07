@@ -11,11 +11,13 @@ import { DataManager } from '../data.js';
 import { isPurePlaceholder } from '../single-parent.js';
 import { TreeRenderer } from '../renderer.js';
 import { strings } from '../strings.js';
-import { PersonId, Gender, FamilyWizardMember, FamilyWizardSpec, isGender, oppositeGender } from '../types.js';
+import { PersonId, Gender, FamilyWizardMember, FamilyWizardSpec } from '../types.js';
+import { isGender, oppositeGender } from '../model-values.js';
 import { findSimilarPersons } from '../merge/matching.js';
 import { normalizeDateInput } from '../dates.js';
 import { uiModule } from './module.js';
 import { shownNameOrEmpty } from '../person-name.js';
+import { guardEdit } from './browse-mode-ui.js';
 
 type RowKind = 'father' | 'mother' | 'partner' | 'sibling' | 'child';
 
@@ -36,6 +38,8 @@ export const familyWizardMethods = uiModule({
 
     /** Open the wizard for the given anchor person. */
     showFamilyWizard(anchorId: PersonId): void {
+        // View mode (spec 153 §0): the tree does not change.
+        if (!guardEdit('edit')) return;
         const anchor = DataManager.getPerson(anchorId);
         if (!anchor || DataManager.isReadOnly()) return;
         this.clearDialogStack?.();

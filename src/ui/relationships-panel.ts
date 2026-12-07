@@ -20,10 +20,10 @@ import {
     RelationContext,
     StromData,
     TreeId,
-    LAST_FOCUSED,
     LastFocusedMarker,
     Partnership,
 } from '../types.js';
+import { LAST_FOCUSED } from '../model-values.js';
 import { strings } from '../strings.js';
 import { parseGedcom, convertToStrom, GedcomConversionResult } from '../ged-parser.js';
 import {
@@ -50,12 +50,36 @@ import { onAllDialogsClosed } from './dialog-focus.js';
 
 import { iconSvg, chainLinkSvg } from '../icons.js';
 import { extraParticipantRole } from '../godparents.js';
-import { sourceChipOpenHtml } from './sources.js';
+import { chipCitations, sourceChipOpenHtml } from './sources.js';
 import { offeredDetails, refreshDetailGroup, resetDetailGroup, renderAgeCheck, ageBirthDate } from './event-details-ui.js';
-import { factStatusHtml } from './fact-status.js';
 import { shownName, shownNameOrEmpty, nameHtml } from '../person-name.js';
+import { canEditUnionPhoto, photoKb, unionPhotoKey } from './union-photo-ui.js';
+import { IMAGES_ARRIVED_EVENT, IMAGES_STATE_EVENT, imageLoads, type ImagesArrivedDetail } from '../image-loads.js';
+import { imgStateOf, imgGlyphHtml, imgPhaseStyle, setImgState, type ImgState } from './image-slot.js';
+import { busySpinHtml } from './busy.js';
+import { imgSrcAttr } from '../image-src.js';
+import { unionPhotoCaption } from '../union-photo.js';
+import { dialogScopeSource } from './search-scope-ui.js';
+import { inBirthOrder, marriageOrder, type MarriageDateOverrides } from '../marriage-order.js';
+import {
+    moveInOrder, marriageOrderMoveHtml, marriageOrderStateHtml, marriageOrderNoteHtml, marriageOrderDotHtml, marriageOrderLiveHtml,
+    marriageOrderShown, marriageOrderChange, saveMarriageOrder, clashingUnions, wireMarriageOrder, arrangeMarriageRows,
+    afterMarriageOrderMove, afterMarriageOrderByDates, type MarriageOrderDir, type MarriageOrderState,
+} from './marriage-order-ui.js';
+import { guardEdit } from './browse-mode-ui.js';
+
+/**
+ * The dialog's children and siblings (`siblingIds`) by birth (inBirthOrder: "about 1840" before 1845, the data
+ * order on a tie), as everywhere (spec 166 C17); the dialog has no order of children of its own.
+ */
+export function relKinInOrder(data: StromData, personId: PersonId, siblingIds: readonly PersonId[]): { children: PersonId[]; siblings: PersonId[] } {
+    return { children: inBirthOrder(data, data.persons[personId]?.childIds ?? []), siblings: inBirthOrder(data, siblingIds) };
+}
+
 export const relationshipsPanelMethods = uiModule({
     showRelationshipsPanel(personId: PersonId, returnToEdit: boolean = false, preservePending: boolean = false): void {
+        // View mode (spec 153 §0): the tree does not change.
+        if (!guardEdit('edit')) return;
         // Setup dialog stack for standalone mode (when opened directly from card, not from edit dialog)
         if (!returnToEdit && !preservePending) {
             this.clearDialogStack();
@@ -75,7 +99,10 @@ export const relationshipsPanelMethods = uiModule({
         // A fresh open starts the staged session: immediate operations
         // (relation type, witnesses, citations, add/remove, reassign) apply
         // live, but only Save keeps them — as one undo step (review S9).
-        if (!preservePending) this.beginRelationshipsSession();
+        if (!preservePending) {
+            this.beginRelationshipsSession();
+            this.relSessionUnions = new Set(person.partnerships);
+        }
 
         this.relationshipsPanelPersonId = personId;
 
@@ -99,12 +126,21 @@ export const relationshipsPanelMethods = uiModule({
             .map(id => DataManager.getPerson(id))
             .filter((p): p is import('../types.js').Person => p !== null);
 
-        const partners = DataManager.getPartners(personId);
-        const children = person.childIds
+        // The partners in the order of the marriages (spec 152 §1): the session's order, the "?" stand-in families last.
+        const partners = this.relPartnerUnions(personId)
+            .map(uid => {
+                const union = DataManager.getPartnership(uid);
+                return union ? DataManager.getPerson(union.person1Id === personId ? union.person2Id : union.person1Id) : null;
+            })
+            .filter((p): p is import('../types.js').Person => p !== null);
+        const kin = relKinInOrder(DataManager.getData(), personId, DataManager.getSiblings(personId).map(p => p.id));
+        const children = kin.children
             .map(id => DataManager.getPerson(id))
             .filter((p): p is import('../types.js').Person => p !== null);
 
-        const siblings = DataManager.getSiblings(personId);
+        const siblings = kin.siblings
+            .map(id => DataManager.getPerson(id))
+            .filter((p): p is import('../types.js').Person => p !== null);
 
         const isLocked = DataManager.isPersonLocked(personId);
 
@@ -114,6 +150,12 @@ export const relationshipsPanelMethods = uiModule({
             ${this.buildRelSection('children', strings.relationships.children, children, personId, true, isLocked)}
             ${this.buildRelSection('siblings', strings.relationships.siblings, siblings, personId, true, isLocked)}
         `;
+
+        // The arrows of the order of marriages and "By dates" (spec 152 §1, §3): the panel's session only.
+        wireMarriageOrder(content, {
+            move: (uid, dir) => this.moveRelMarriage(uid, dir),
+            byDates: () => this.relMarriageByDates(),
+        });
 
         // Attach event listeners for remove buttons
         content.querySelectorAll('.rel-remove-btn').forEach(btn => {
@@ -193,7 +235,7 @@ export const relationshipsPanelMethods = uiModule({
                 const el = e.currentTarget as HTMLElement;
                 const partnershipId = el.dataset.partnershipId as PartnershipId;
                 const sourceId = el.dataset.sourceId!;
-                DataManager.uncitePartnership(partnershipId, sourceId);
+                this.unciteAt({ partnershipId }, sourceId);
                 this.refreshRelationshipsPanel();
             });
         });
@@ -215,6 +257,10 @@ export const relationshipsPanelMethods = uiModule({
                 this.refreshRelationshipsPanel();
             });
         });
+
+        // The couple's photo (spec 107 §6): changes join the panel's session, the panel is drawn anew.
+        this.bindUnionPhotoRows(content);
+        this.wireRelationshipsImages();
 
         // Attach event listeners for partnership notes (pending change)
         content.querySelectorAll('.partnership-note').forEach(textarea => {
@@ -238,6 +284,7 @@ export const relationshipsPanelMethods = uiModule({
                 // Keep the locale's input form (15.5.1880), not raw ISO.
                 target.value = formatDateForInput(normalized);
                 this.setPartnershipUpdates(partnershipId, { startDate: normalized });
+                this.syncRelMarriageOrder(true);
             });
         });
 
@@ -260,6 +307,7 @@ export const relationshipsPanelMethods = uiModule({
                 if (normalized === null) return;
                 target.value = formatDateForInput(normalized);
                 this.setPartnershipUpdates(partnershipId, { endDate: normalized });
+                this.syncRelMarriageOrder(true);
             });
         });
 
@@ -352,6 +400,19 @@ export const relationshipsPanelMethods = uiModule({
         modal.classList.add('active');
     },
 
+    /** The wedding's citation chips: in the order shown (spec 095 K1.1), the main citation with its ★. */
+    partnershipCitationChipsHtml(partnership: Partnership): string {
+        const data = DataManager.getData();
+        const { ids, main } = chipCitations(data, partnership.sourceIds, { partnershipId: partnership.id });
+        const esc = (t: string) => this.escapeHtml(t);
+        return ids.map(sid => {
+            const src = data.sources?.[sid];
+            if (!src) return '';
+            const isMain = sid === main;
+            return `<span class="source-chip ${src.excerpts?.length ? 'has-thumb' : 'has-icon'}${isMain ? ' is-main' : ''}">${sourceChipOpenHtml(src, isMain)}<button type="button" class="source-chip-remove partnership-uncite" title="${esc(strings.sources.remove)}" aria-label="${esc(strings.sources.remove)}" data-partnership-id="${esc(partnership.id)}" data-source-id="${esc(sid)}">&times;</button></span>`;
+        }).join('');
+    },
+
     /**
      * The couple's dates as a labelled grid: the wedding (date, place), the
      * divorce (date, place — shown with a divorced or separated status, or a
@@ -375,7 +436,7 @@ export const relationshipsPanelMethods = uiModule({
         return `
             <div class="partnership-grid detail-group" data-partnership-id="${id}" data-current-person="${this.escapeHtml(currentPersonId)}">
                 <div class="pg-row">
-                    <span class="pg-label pg-label-start"><span class="pg-label-text">${this.escapeHtml(f.marriageRow)}</span>${factStatusHtml(partnership.startStatus)}</span>
+                    <span class="pg-label pg-label-start"><span class="pg-label-text">${this.escapeHtml(f.marriageRow)}</span>${this.partnershipFactMarkHtml(partnership, 'marriage')}</span>
                     <input type="text" class="partnership-start-date flex-date" autocomplete="off"
                         placeholder="${strings.placeholders.flexDate}"
                         data-partnership-id="${id}"
@@ -387,7 +448,7 @@ export const relationshipsPanelMethods = uiModule({
                         placeholder="${strings.labels.startPlace}" aria-label="${strings.labels.startPlace}">
                 </div>
                 <div class="pg-row pg-end">
-                    <span class="pg-label pg-label-end"><span class="pg-label-text">${this.escapeHtml(f.divorceRow)}</span>${factStatusHtml(partnership.endStatus)}</span>
+                    <span class="pg-label pg-label-end"><span class="pg-label-text">${this.escapeHtml(f.divorceRow)}</span>${this.partnershipFactMarkHtml(partnership, 'divorce')}</span>
                     <input type="text" class="partnership-end-date flex-date" autocomplete="off"
                         placeholder="${strings.placeholders.flexDate}"
                         data-partnership-id="${id}"
@@ -415,7 +476,134 @@ export const relationshipsPanelMethods = uiModule({
                     <button type="button" class="detail-more" hidden></button>
                     ${this.coupleEventAddLinkHtml(partnership, this.coupleEventsReadOnly(currentPersonId))}
                 </div>
+                ${this.partnershipPhotoRowHtml(partnership, this.coupleEventsReadOnly(currentPersonId) || !canEditUnionPhoto(partnership.id))}
             </div>`;
+    },
+
+    /**
+     * The couple's photo (spec 107 §6, 6a, 6b): a row of the union's grid.
+     * Without a photo "Choose photo" and a hint; with one its thumbnail (a
+     * click zooms it), Choose photo (another), Make portraits…, Remove and
+     * its size. A locked person or tree shows the thumbnail and size only.
+     * A photo still coming from the research (spec 116 §4.2): the thumbnail
+     * waits in its shape with Choose photo and a sentence (Make portraits…
+     * and Remove once it is here); one that did not come says so with Try
+     * again.
+     */
+    partnershipPhotoRowHtml(partnership: Partnership, locked: boolean): string {
+        const id = this.escapeHtml(partnership.id);
+        const r = strings.relationships;
+        const p = strings.photos;
+        const photo = partnership.photo;
+        const state = this.unionPhotoRowState(partnership);
+        const waiting = state === 'loading' || state === 'refresh';
+        const failed = state === 'failed';
+        if (!photo && locked && !waiting && !failed) return '';
+        const btn = (cls: string, label: string) => `<button type="button" class="secondary ${cls}" data-partnership-id="${id}">${this.escapeHtml(label)}</button>`;
+        const caption = this.escapeHtml(unionPhotoCaption(DataManager.getData(), partnership));
+        // The waiting thumbnail keeps the coming photo's shape (its width from the evidence's width / height).
+        const ref = imageLoads.entryOf(unionPhotoKey(partnership.id))?.ref;
+        const ratio = ref?.width && ref?.height ? Math.min(Math.max(ref.width / ref.height, 0.5), 96 / 56) : 4 / 3;
+        const shape = `--pg-ratio:${ratio.toFixed(3)}`;
+        let thumb = '';
+        if (state === 'refresh' && photo) {
+            thumb = `<span class="pg-photo-thumb" data-img-state="refresh" style="${shape};${imgPhaseStyle()}"><img ${imgSrcAttr(photo)} alt=""></span>`;
+        } else if (photo) {
+            thumb = `<button type="button" class="pg-photo-thumb" data-partnership-id="${id}" aria-label="${caption}"><img ${imgSrcAttr(photo)} alt=""></button>`;
+        } else if (waiting) {
+            thumb = `<span class="pg-photo-thumb pg-photo-wait" data-img-state="loading" role="img" aria-label="${this.escapeHtml(p.ariaLoading)}" style="${shape};${imgPhaseStyle()}">${imgGlyphHtml('image', undefined, 18)}</span>`;
+        } else if (failed) {
+            thumb = `<span class="pg-photo-thumb pg-photo-wait" data-img-state="failed" role="img" aria-label="${this.escapeHtml(p.ariaFailed)}" style="${shape}">${imgGlyphHtml('image-off', undefined, 18)}</span>`;
+        }
+        const size = photo && !waiting ? `<span class="pg-photo-size">${this.escapeHtml(photoKb(photo))}</span>` : '';
+        const sentence = waiting
+            ? `<span class="busy-st pg-photo-state" role="status">${busySpinHtml(12)}${this.escapeHtml(photo ? p.loadingNew : p.loading)}</span>`
+            : failed
+                ? `<div class="busy-msg pg-photo-state" role="status"><span>${this.escapeHtml(photo ? p.failedNew : p.failed)}</span><button type="button" class="link pg-photo-retry" data-partnership-id="${id}">${this.escapeHtml(strings.busy.retry)}</button></div>`
+                : '';
+        const actions = locked ? size + sentence
+            : waiting || (failed && !photo)
+                ? btn('pg-photo-choose', strings.labels.photoChoose) + sentence
+                : photo
+                    ? btn('pg-photo-choose', strings.labels.photoChoose) + btn('pg-photo-make', r.makePortraits) + btn('pg-photo-remove', strings.labels.photoRemove) + size + sentence
+                    : btn('pg-photo-choose', strings.labels.photoChoose) + `<span class="pg-photo-hint">${this.escapeHtml(r.unionPhotoHint)}</span>`;
+        return `
+                <div class="pg-row pg-photo${photo ? ' has-photo' : ''}" data-partnership-id="${id}" data-look="${state}${locked ? '-locked' : ''}">
+                    <span class="pg-label">${this.escapeHtml(r.unionPhoto)}</span>
+                    <div class="pg-span pg-photo-body">${thumb}<div class="pg-photo-actions">${actions}</div></div>
+                </div>`;
+    },
+
+    /**
+     * The couple's photo row's state: as the evidence says, unless the photo
+     * was set or removed in this panel (it waits no more, once saved).
+     */
+    unionPhotoRowState(partnership: Partnership): ImgState {
+        const key = unionPhotoKey(partnership.id);
+        if (this.relPhotoDrops.has(key)) return 'none';
+        const state = imgStateOf(key, !!partnership.photo);
+        return state === 'loaded' ? 'none' : state;
+    },
+
+    /** The couple's photo rows' buttons (the whole panel, or one row drawn again). */
+    bindUnionPhotoRows(scope: ParentNode): void {
+        const redraw = () => this.refreshRelationshipsPanel();
+        scope.querySelectorAll<HTMLElement>('button.pg-photo-thumb').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const pid = btn.dataset.partnershipId as PartnershipId;
+                this.openUnionPhotoViewer(pid, { readOnly: !btn.closest('.pg-photo')?.querySelector('.pg-photo-make'), done: redraw });
+            });
+        });
+        scope.querySelectorAll<HTMLElement>('.pg-photo-choose').forEach(btn => {
+            btn.addEventListener('click', () => this.chooseUnionPhoto(btn.dataset.partnershipId as PartnershipId, redraw));
+        });
+        scope.querySelectorAll<HTMLElement>('.pg-photo-make').forEach(btn => {
+            btn.addEventListener('click', () => { void this.makeUnionPortraits(btn.dataset.partnershipId as PartnershipId, redraw); });
+        });
+        scope.querySelectorAll<HTMLElement>('.pg-photo-remove').forEach(btn => {
+            btn.addEventListener('click', () => { void this.removeUnionPhoto(btn.dataset.partnershipId as PartnershipId, redraw); });
+        });
+        scope.querySelectorAll<HTMLElement>('.pg-photo-retry').forEach(btn => {
+            btn.addEventListener('click', () => imageLoads.retry([unionPhotoKey(btn.dataset.partnershipId!)]));
+        });
+    },
+
+    /**
+     * Photos coming while the panel is open (spec 116 §4.2): a couple's photo
+     * row is drawn again in place (the rest of the panel, with what is typed
+     * there, stays); a photo that came fades in.
+     */
+    wireRelationshipsImages(): void {
+        if (this.relImagesWired) return;
+        this.relImagesWired = true;
+        const update = (arrived: readonly string[]) => {
+            const content = document.getElementById('relationships-content');
+            if (!this.relationshipsPanelPersonId || !content) return;
+            content.querySelectorAll<HTMLElement>('.pg-row.pg-photo[data-partnership-id]').forEach(row => {
+                const pid = row.dataset.partnershipId as PartnershipId;
+                const partnership = DataManager.getPartnership(pid);
+                if (!partnership) return;
+                const key = unionPhotoKey(pid);
+                const locked = this.coupleEventsReadOnly(this.relationshipsPanelPersonId!) || !canEditUnionPhoto(pid);
+                const html = this.partnershipPhotoRowHtml(partnership, locked).trim();
+                const came = arrived.includes(key) && !!partnership.photo && !this.relPhotoDrops.has(key);
+                const look = /data-look="([^"]*)"/.exec(html)?.[1] ?? '';
+                if (!came && look === row.dataset.look) return;
+                const box = document.createElement('div');
+                box.innerHTML = html;
+                const fresh = box.firstElementChild as HTMLElement | null;
+                if (!fresh) { row.remove(); return; }
+                row.replaceWith(fresh);
+                this.bindUnionPhotoRows(fresh);
+                const thumb = fresh.querySelector<HTMLElement>('.pg-photo-thumb');
+                if (came && thumb && partnership.photo) {
+                    thumb.replaceChildren();
+                    setImgState(thumb, 'loaded', partnership.photo);
+                }
+            });
+        };
+        window.addEventListener(IMAGES_ARRIVED_EVENT, (e) => update((e as CustomEvent<ImagesArrivedDetail>).detail?.keys ?? []));
+        window.addEventListener(IMAGES_STATE_EVENT, () => update([]));
     },
 
     /** A couple's events are edited unless the person or the tree is locked. */
@@ -494,8 +682,17 @@ export const relationshipsPanelMethods = uiModule({
             siblings: 'sibling'
         };
 
+        // The order of marriages (spec 152 §1): with two marriages or more a number on each, arrows to move it.
+        const mo = type === 'partners' ? this.relMarriageOrderView(currentPersonId, isLocked) : null;
+        const numbered = !!mo && mo.state.order.length >= 2;
+
         const items = persons.map(p => {
             let statusHtml = '';
+            let unionId: PartnershipId | null = null;
+            // The link's reliability: a parent or a partner link that came from a loaded family tree.
+            let linkMarkHtml = '';
+            if (type === 'parents') linkMarkHtml = this.relationLinkMarkHtml(DataManager.getPerson(currentPersonId)?.importedParents?.[p.id]);
+            else if (type === 'partners') linkMarkHtml = this.relationLinkMarkHtml(DataManager.getPartnershipBetween(currentPersonId, p.id)?.importId);
             let partnershipDetailsHtml = '';
             // Parent→child relationship type select (parents/children sections).
             let relTypeHtml = '';
@@ -513,10 +710,17 @@ export const relationshipsPanelMethods = uiModule({
                         ${opt('foster', strings.parentRelType.foster)}
                     </select>
                 `;
+            } else if (type === 'parents' || type === 'children') {
+                // A locked person reads the link's kind as text (spec 166 C27); a biological link needs no word.
+                const childId = type === 'parents' ? currentPersonId : p.id;
+                const parentId = type === 'parents' ? p.id : currentPersonId;
+                const kind = DataManager.getPerson(childId)?.parentRelTypes?.[parentId];
+                if (kind && kind !== 'biological') relTypeHtml = `<span class="parent-rel-type-text">${this.escapeHtml(strings.parentRelType[kind])}</span>`;
             }
             if (type === 'partners') {
                 const partnership = DataManager.getPartnershipBetween(currentPersonId, p.id);
                 if (partnership) {
+                    unionId = partnership.id;
                     const status = partnership.status || 'married';
                     statusHtml = `
                         <select class="rel-status-select" data-partnership-id="${this.escapeHtml(partnership.id)}">
@@ -546,17 +750,14 @@ export const relationshipsPanelMethods = uiModule({
                         ${this.coupleEventsBlockHtml(partnership, this.coupleEventsReadOnly(currentPersonId))}
                         ${primaryCheckboxHtml}
                         <textarea class="partnership-note" data-partnership-id="${this.escapeHtml(partnership.id)}"
-                            placeholder="${strings.labels.note}...">${this.escapeHtml(partnership.note || '')}</textarea>
+                            placeholder="${strings.labels.note}…">${this.escapeHtml(partnership.note || '')}</textarea>
                         <div class="partnership-citations sources-chips"${
                             // Citing a marriage record is research: same rule as on a
                             // person — hidden unless asked for, but never hidden once
                             // something is actually cited.
                             SettingsManager.isAdvancedFields() || partnership.sourceIds?.length
                                 ? '' : ' style="display:none"'}>
-                            ${(partnership.sourceIds ?? []).map(sid => {
-                                const src = DataManager.getData().sources?.[sid];
-                                return src ? `<span class="source-chip ${src.excerpts?.length ? 'has-thumb' : 'has-icon'}">${sourceChipOpenHtml(src)}<button type="button" class="source-chip-remove partnership-uncite" title="${this.escapeHtml(strings.sources.remove)}" aria-label="${this.escapeHtml(strings.sources.remove)}" data-partnership-id="${this.escapeHtml(partnership.id)}" data-source-id="${this.escapeHtml(sid)}">&times;</button></span>` : '';
-                            }).join('')}
+                            ${this.partnershipCitationChipsHtml(partnership)}
                             <button type="button" class="partnership-cite-btn" data-partnership-id="${this.escapeHtml(partnership.id)}">${iconSvg('book', { size: 13 })} ${strings.sources.citePartnership}</button>
                         </div>
                         <div class="partnership-witnesses sources-chips">
@@ -576,11 +777,34 @@ export const relationshipsPanelMethods = uiModule({
                     `;
                 }
             }
+            if (numbered && mo && unionId) {
+                // Number, icon, name (serif, its whole in the tooltip), the link's mark, the dot of a clash, ↑ ↓,
+                // the status, Remove. A "?" stand-in family stands last with no number and no arrows.
+                const at = mo.state.order.indexOf(unionId);
+                const name = shownNameOrEmpty(p) || '?';
+                const standIn = at < 0;
+                return `
+                <div class="rel-item mo-item" data-mo-id="${this.escapeHtml(unionId)}">
+                    <span class="rel-item-name">
+                        <span class="mo-n">${standIn ? '' : this.escapeHtml(strings.focus.unionOrdinal(at + 1))}</span>
+                        <span class="rel-item-icon">${iconSvg('user', { size: 16 })}</span>
+                        <span class="mo-name${standIn ? ' mo-name--none' : ''}" title="${this.escapeHtml(name)}">${this.escapeHtml(name)}</span>${linkMarkHtml}<span class="mo-dot-at">${mo.clash.has(unionId) ? marriageOrderDotHtml() : ''}</span>
+                    </span>
+                    ${!standIn && mo.canEdit ? marriageOrderMoveHtml(name, at, mo.state.order.length) : ''}
+                    ${statusHtml}
+                    ${!isLocked ? `<button class="rel-remove-btn" data-rel-type="${relType[type]}" data-rel-id="${this.escapeHtml(p.id)}">
+                        ${strings.relationships.remove}
+                    </button>` : ''}
+                </div>
+                ${mo.state.manual && mo.added.has(unionId) ? `<p class="mo-added" role="status">${this.escapeHtml(strings.marriageOrder.added)}</p>` : ''}
+                ${partnershipDetailsHtml}
+            `;
+            }
             return `
                 <div class="rel-item">
                     <span class="rel-item-name">
                         <span class="rel-item-icon">${iconSvg('user', { size: 16 })}</span>
-                        ${this.escapeHtml(shownNameOrEmpty(p))}
+                        ${this.escapeHtml(shownNameOrEmpty(p))}${linkMarkHtml}
                     </span>
                     ${statusHtml}
                     ${relTypeHtml}
@@ -595,6 +819,17 @@ export const relationshipsPanelMethods = uiModule({
             `;
         }).join('');
 
+        if (numbered && mo) {
+            return `
+            <div class="rel-section mo-sec">
+                <div class="mo-head">${this.relMarriageHeadHtml(title, mo)}</div>
+                ${marriageOrderNoteHtml(mo.clash.size > 0)}
+                ${items}
+                ${canAdd && !isLocked ? `<button class="rel-add-btn" data-rel-type="${relType[type]}">${addBtnText[type]}</button>` : ''}
+                ${marriageOrderLiveHtml()}
+            </div>
+        `;
+        }
         return `
             <div class="rel-section">
                 <div class="rel-section-title">${title}</div>
@@ -602,6 +837,105 @@ export const relationshipsPanelMethods = uiModule({
                 ${canAdd && !isLocked ? `<button class="rel-add-btn" data-rel-type="${relType[type]}">${addBtnText[type]}</button>` : ''}
             </div>
         `;
+    },
+
+    /** The dates of the panel's unions as typed and not saved yet (the clash and "By dates" count them). */
+    relMarriageOverrides(): MarriageDateOverrides {
+        const overrides: Record<string, { startDate?: string; endDate?: string }> = {};
+        for (const [uid, changes] of this.pendingPartnershipChanges) {
+            if (changes.startDate === undefined && changes.endDate === undefined) continue;
+            overrides[uid] = {
+                ...(changes.startDate !== undefined ? { startDate: changes.startDate } : {}),
+                ...(changes.endDate !== undefined ? { endDate: changes.endDate } : {}),
+            };
+        }
+        return overrides as MarriageDateOverrides;
+    },
+
+    /** The order of marriages the panel shows (spec 152 §1): the session's, else as stored. */
+    relMarriageState(personId: PersonId): MarriageOrderState {
+        return marriageOrderShown(DataManager.getData(), personId, this.pendingMarriageOrder, this.pendingMarriageManual,
+            this.relMarriageOverrides());
+    },
+
+    /** The person's unions as the Partners section lists them: the marriages in the shown order, the stand-in families last. */
+    relPartnerUnions(personId: PersonId): PartnershipId[] {
+        const order = this.relMarriageState(personId).order;
+        const inOrder = new Set(order);
+        return [...order, ...marriageOrder(DataManager.getData(), personId, { standIns: 'last' }).filter(id => !inOrder.has(id))];
+    },
+
+    /** What the Partners section draws of the order: its state, the unions of a clash, editable, the unions added in the session. */
+    relMarriageOrderView(personId: PersonId, isLocked: boolean): {
+        state: MarriageOrderState; clash: Set<PartnershipId>; canEdit: boolean; added: Set<PartnershipId>;
+    } {
+        const state = this.relMarriageState(personId);
+        const start = this.relSessionUnions;
+        return {
+            state,
+            clash: clashingUnions(DataManager.getData(), personId, state, this.relMarriageOverrides()),
+            canEdit: !isLocked && !DataManager.isReadOnly(),
+            added: new Set(start ? state.order.filter(id => !start.has(id)) : []),
+        };
+    },
+
+    /** The head of the Partners section with two marriages or more: the title, the state and, set by hand, "By dates". */
+    relMarriageHeadHtml(title: string, mo: { state: MarriageOrderState; canEdit: boolean }): string {
+        return `<div class="rel-section-title">${title}</div>${marriageOrderStateHtml(mo.state.manual, mo.canEdit)}`;
+    },
+
+    /**
+     * Draw the Partners section's order anew without drawing the section
+     * (spec 152 §1): the rows moved into the order (what is typed in them
+     * stays), the numbers, the end arrows, the dots, the state and the note.
+     * `marksOnly` (a date typed): by dates nothing moves under the cursor.
+     */
+    syncRelMarriageOrder(marksOnly = false): void {
+        const personId = this.relationshipsPanelPersonId;
+        const section = document.querySelector<HTMLElement>('#relationships-content .rel-section.mo-sec');
+        if (!personId || !section) return;
+        const mo = this.relMarriageOrderView(personId, DataManager.isPersonLocked(personId));
+        if (marksOnly && !mo.state.manual) return;
+        arrangeMarriageRows(section, mo.state.order, mo.clash);
+        const head = section.querySelector<HTMLElement>('.mo-head');
+        const title = head?.querySelector('.rel-section-title')?.innerHTML ?? strings.relationships.partners;
+        if (head) head.innerHTML = this.relMarriageHeadHtml(title, mo);
+        section.querySelector('.mo-note')?.remove();
+        head?.insertAdjacentHTML('afterend', marriageOrderNoteHtml(mo.clash.size > 0));
+        if (!mo.state.manual) section.querySelectorAll('.mo-added').forEach(el => el.remove());
+    },
+
+    /** ↑ / ↓ on a union of the Partners section: the order set by hand in the session, the focus kept (spec 152 §1). */
+    moveRelMarriage(unionId: PartnershipId, dir: MarriageOrderDir): void {
+        const personId = this.relationshipsPanelPersonId;
+        const content = document.getElementById('relationships-content');
+        if (!personId || !content || DataManager.isPersonLocked(personId) || DataManager.isReadOnly()) return;
+        const next = moveInOrder(this.relMarriageState(personId).order, unionId, dir);
+        this.pendingMarriageOrder = next;
+        this.pendingMarriageManual = true;
+        this.syncRelMarriageOrder();
+        const union = DataManager.getPartnership(unionId);
+        const partner = union ? DataManager.getPerson(union.person1Id === personId ? union.person2Id : union.person1Id) : null;
+        const section = content.querySelector<HTMLElement>('.rel-section.mo-sec') ?? content;
+        afterMarriageOrderMove(section, unionId, dir, (partner && shownNameOrEmpty(partner)) || '?', next.indexOf(unionId) + 1, next.length);
+    },
+
+    /** "By dates" (spec 152 §3): the session back to the order by dates, the focus on the state. */
+    relMarriageByDates(): void {
+        const personId = this.relationshipsPanelPersonId;
+        if (!personId) return;
+        this.pendingMarriageManual = false;
+        this.pendingMarriageOrder = null;
+        this.syncRelMarriageOrder();
+        const section = document.querySelector<HTMLElement>('#relationships-content .rel-section.mo-sec');
+        if (section) afterMarriageOrderByDates(section);
+    },
+
+    /** The session's order of marriages forgotten (open, close, Save). */
+    resetRelMarriageOrder(): void {
+        this.pendingMarriageOrder = null;
+        this.pendingMarriageManual = null;
+        this.relSessionUnions = null;
     },
 
     /**
@@ -652,6 +986,7 @@ export const relationshipsPanelMethods = uiModule({
         new PersonPicker({
             containerId: 'reassign-picker',
             persons: DataManager.getAllPersons().filter(p => !excluded.has(p.id as PersonId)),
+            scope: dialogScopeSource(() => childId),
             onSelect: (newParentId) => {
                 close();
                 const newParent = DataManager.getPerson(newParentId);
@@ -686,9 +1021,25 @@ export const relationshipsPanelMethods = uiModule({
             case 'parent':
                 DataManager.removeParentChild(relatedId, personId);
                 break;
-            case 'partner':
+            case 'partner': {
+                // A couple with a photo asks first: the photo goes with the
+                // union, the portraits cut from it stay (spec 107, 10d). One
+                // without a photo goes at once, as before (undo brings it back).
+                const union = DataManager.getPartnershipBetween(personId, relatedId);
+                if (union?.photo) {
+                    const d = strings.danger;
+                    const name = (id: PersonId): string => {
+                        const p = DataManager.getPerson(id);
+                        return (p && shownNameOrEmpty(p)) || strings.addChild.unknownPerson;
+                    };
+                    const confirmed = await this.showConfirm(d.undoHint, d.deleteUnionTitle(name(personId), name(relatedId)), {
+                        confirmLabel: d.deleteUnion, variant: 'danger', note: { text: d.deleteUnionPhotoNote },
+                    });
+                    if (!confirmed) return;
+                }
                 DataManager.removePartnership(personId, relatedId);
                 break;
+            }
             case 'child':
                 DataManager.removeParentChild(personId, relatedId);
                 break;
@@ -777,11 +1128,15 @@ export const relationshipsPanelMethods = uiModule({
         }
 
         // Apply all pending partnership changes — one Save, one undo step.
+        // The order of marriages goes last: moved on its own, the step is named after it (spec 152 §3).
+        const orderPersonId = this.relationshipsPanelPersonId;
         DataManager.runBatch(null, () => {
             for (const [partnershipId, changes] of this.pendingPartnershipChanges) {
                 DataManager.updatePartnership(partnershipId, changes);
             }
+            if (orderPersonId) saveMarriageOrder(orderPersonId, this.pendingMarriageOrder, this.pendingMarriageManual);
         });
+        this.resetRelMarriageOrder();
 
         if (this.pendingPartnershipChanges.size > 1) {
             const treeId = DataManager.getCurrentTreeId();
@@ -797,6 +1152,9 @@ export const relationshipsPanelMethods = uiModule({
             this.relSessionOwned = false;
             DataManager.commitEditSession(null);
         }
+        // A couple's photo set or removed here: one on its way no longer comes over it (spec 116 I2).
+        for (const key of this.relPhotoDrops) imageLoads.drop(key);
+        this.relPhotoDrops.clear();
 
         // Re-render tree
         TreeRenderer.render();
@@ -808,6 +1166,8 @@ export const relationshipsPanelMethods = uiModule({
     /** Open the panel's DataManager edit session (see beginEditSession). */
     beginRelationshipsSession(): void {
         if (this.relSessionOwned) DataManager.rollbackEditSession();
+        this.relPhotoDrops.clear();
+        this.resetRelMarriageOrder();
         this.relSessionOwned = DataManager.beginEditSession();
         if (this.relSessionListener) return;
         this.relSessionListener = true;
@@ -817,6 +1177,7 @@ export const relationshipsPanelMethods = uiModule({
             if (this.relSessionOwned && !DataManager.isEditSessionActive()) {
                 this.relSessionOwned = false;
                 this.pendingPartnershipChanges.clear();
+                this.resetRelMarriageOrder();
                 this.closeRelationshipsPanel();
             }
         });
@@ -826,6 +1187,7 @@ export const relationshipsPanelMethods = uiModule({
         onAllDialogsClosed(() => {
             if (!this.relSessionOwned) return;
             this.pendingPartnershipChanges.clear();
+            this.resetRelMarriageOrder();
             this.relationshipsPanelPersonId = null;
             this.returnToEditPersonId = null;
             const idx = this.dialogStack.indexOf('relationships-modal');
@@ -836,6 +1198,8 @@ export const relationshipsPanelMethods = uiModule({
 
     /** Discard the session's changes (no-op when nothing was changed). */
     endRelationshipsSession(): void {
+        // Leaving without Save: a photo on its way still comes (spec 116 I2).
+        this.relPhotoDrops.clear();
         if (!this.relSessionOwned) return;
         this.relSessionOwned = false;
         if (DataManager.rollbackEditSession()) {
@@ -846,8 +1210,10 @@ export const relationshipsPanelMethods = uiModule({
 
     /** Unsaved = a pending form change OR an immediate operation since open. */
     hasRelationshipsChanges(): boolean {
+        const personId = this.relationshipsPanelPersonId;
         return this.pendingPartnershipChanges.size > 0
-            || (this.relSessionOwned && DataManager.editSessionHasChanges());
+            || (this.relSessionOwned && DataManager.editSessionHasChanges())
+            || (!!personId && marriageOrderChange(DataManager.getData(), personId, this.pendingMarriageOrder, this.pendingMarriageManual) !== null);
     },
 
     /**
@@ -935,6 +1301,7 @@ export const relationshipsPanelMethods = uiModule({
 
     closeRelationshipsPanel(): void {
         document.getElementById('relationships-modal')?.classList.remove('active');
+        this.resetRelMarriageOrder();
         // Closing without Save discards the staged session (after Save it is
         // already committed and this is a no-op).
         this.endRelationshipsSession();

@@ -315,9 +315,10 @@ test.describe('Kinds of history: the manager', () => {
         await expect(box.locator('.hm-kinds-note')).toContainText('The same options as in Settings');
         await expect(box.locator('.hm-kind-row')).toHaveCount(9);
         await expect(box.locator('[data-search-kind][data-state="off"]')).toHaveCount(2);
-        // Three columns on a desktop.
-        const cols = await box.locator('.hm-kinds-grid').evaluate(el => getComputedStyle(el).gridTemplateColumns.split(' ').length);
-        expect(cols).toBe(3);
+        // Three columns on a desktop. Read until the grid is laid out: a read while the manager draws the box
+        // again (its answer from the research) catches an element without a style yet ("" = one column).
+        await expect.poll(() => box.locator('.hm-kinds-grid').evaluate(el => getComputedStyle(el).gridTemplateColumns.split(' ').length))
+            .toBe(3);
         // The same switch as in Settings: a kind switched off is written after its confirmation (1102).
         await box.locator('[data-search-kind="state"]').click();
         await expect(page.locator('#confirmation-modal.active #confirm-message')).toContainText('would hide 1 found event of this kind');
@@ -375,6 +376,25 @@ test.describe('Kinds of history: the manager', () => {
         expect(history.align!.undos).toEqual([{ undo: EARLIER }]);
         await expect(group.locator('.hm-align-empty')).toHaveText('Nothing hidden by aligning.');
         await expect(hand.locator('.hm-row.hm-hidden')).toHaveCount(1);
+    });
+
+    test('Hidden: Show again says Saving… on its button until the research answers; a second click sends nothing', async ({ page }) => {
+        const { history } = await setup(page);
+        let release!: () => void;
+        const held = new Promise<void>(r => { release = r; });
+        await page.route(url => url.pathname.endsWith('/history/align/undo'), async route => {
+            if (route.request().method() === 'POST') await held;
+            await route.fallback();
+        });
+        await openManager(page, { tab: 'hidden' });
+        const act = manager(page).locator('.hm-align-kind[data-kind="war"] [data-hm="showAgainKind"]');
+        await act.click();
+        await expect(act).toHaveAttribute('data-busy', 'busy');
+        await expect(act).toContainText('Saving…');
+        await act.click({ force: true });
+        release();
+        await expect(toast(page, 'Events of the kind war are visible again in this tree.')).toBeVisible();
+        expect(history.align!.undos).toEqual([{ undo: EARLIER }]);
     });
 
     test('Hidden: Show again without one alignment shows each event; Undo hides them again', async ({ page }) => {

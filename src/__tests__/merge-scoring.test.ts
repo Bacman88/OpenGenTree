@@ -36,7 +36,9 @@ describe('findMatches scoring (behaviour lock)', () => {
         const incoming = data(person('i1', 'JAN', 'Novak', { birthDate: '1880' }));
         const matches = findMatches(existing, incoming);
         expect(matches).toHaveLength(1);
-        expect(matches[0].score).toBeGreaterThanOrEqual(AUTO_CONFIRM_SCORE);
+        // A name and a birth year alone are offered, not pre-confirmed.
+        expect(matches[0].score).toBeGreaterThanOrEqual(50);
+        expect(matches[0].score).toBeLessThan(AUTO_CONFIRM_SCORE);
     });
 
     it('a gender mismatch is a hard gate (no match at any name similarity)', () => {
@@ -77,6 +79,18 @@ describe('undecided matches at execution', () => {
         expect(isEffectivelyConfirmed(state, state.matches[0])).toBe(true);
         const mapping = buildIdMapping(state);
         expect(mapping.persons.get('i1' as PersonId)).toBe('e1');
+    });
+
+    it('the auto-confirm bar is 80: a match of 50 to 79 is only offered', () => {
+        expect(AUTO_CONFIRM_SCORE).toBe(80);
+        for (const score of [50, 65, 79]) {
+            const state = mkState(score);
+            expect(isEffectivelyConfirmed(state, state.matches[0])).toBe(false);
+            expect(buildIdMapping(state).persons.get('i1' as PersonId)).not.toBe('e1');
+        }
+        const confirmed = mkState(65);
+        confirmed.decisions.set('i1' as PersonId, { type: 'confirm' });
+        expect(buildIdMapping(confirmed).persons.get('i1' as PersonId)).toBe('e1');
     });
 
     it('a weak undecided match is NOT merged — the person stays separate', () => {
@@ -122,7 +136,7 @@ describe('smart matching (flex dates + transitive propagation)', () => {
         const incoming = data(person('i1', 'Jan', 'Novák', { birthDate: '~1880' }));
         const matches = findMatches(existing, incoming);
         expect(matches).toHaveLength(1);
-        expect(matches[0].score).toBeGreaterThanOrEqual(AUTO_CONFIRM_SCORE);
+        expect(matches[0].score).toBeGreaterThanOrEqual(50);
     });
 
     it('propagation chains through generations (grandparent resolves via parent)', () => {
@@ -188,11 +202,16 @@ describe('conflict suggestions (suggestResolution + detectConflicts)', () => {
         expect(g!.suggestedReason).toBeUndefined();
     });
 
-    it('a suggested resolution is what the merge applies by default', () => {
+    it('a suggestion is only a hint: the merge keeps the existing value until a person chooses', () => {
         const existing = person('e1', 'Jan', 'Novák', { birthDate: '1880' });
         const incoming = person('i1', 'Jan', 'Novák', { birthDate: '1880-05-15' });
         const conflicts = detectConflicts(existing, incoming);
-        expect(conflicts[0].resolution).toBe('use_incoming');
+        expect(conflicts[0].resolution).toBe('keep_existing');
+        expect(conflicts[0].suggested).toBe('use_incoming');
+        expect(conflicts[0].suggestedReason).toBe('more_precise_date');
+        mergePersonData(existing, incoming, conflicts);
+        expect(existing.birthDate).toBe('1880');
+        conflicts[0].resolution = 'use_incoming';
         mergePersonData(existing, incoming, conflicts);
         expect(existing.birthDate).toBe('1880-05-15');
     });
@@ -283,5 +302,34 @@ describe('name conflict keeps the losing spelling as a variant (Fix 2)', () => {
         const conflicts = detectConflicts(existing, incoming);
         mergePersonData(existing, incoming, conflicts);
         expect(existing.nameVariants ?? []).not.toContain('Novak');
+    });
+});
+
+describe('the reasons of a pair name only what both records give (134 N3)', () => {
+    const reasonsOf = (e: Partial<Person>, i: Partial<Person>, first = 'Radomil', last = 'Hrbolec'): string[] => {
+        const m = findMatches(data(person('e1', 'Radomil', 'Hrbolec', e)), data(person('i1', first, last, i)));
+        expect(m).toHaveLength(1);
+        return m[0].reasons;
+    };
+
+    it('no birth date on one side or on both: "exact name", never "exact name and birth date"', () => {
+        for (const [e, i] of [[{ birthDate: '1902-04-11' }, {}], [{}, { birthDate: '1902-04-11' }], [{}, {}]] as Array<[Partial<Person>, Partial<Person>]>) {
+            const reasons = reasonsOf(e, i);
+            expect(reasons).toContain('exact_name');
+            expect(reasons).not.toContain('exact_name_gender_birthdate');
+            expect(reasons).not.toContain('name_gender_birthyear');
+        }
+    });
+
+    it('the same birth date on both: "exact name and birth date"; the same year alone: "name and birth year"', () => {
+        expect(reasonsOf({ birthDate: '1902-04-11' }, { birthDate: '1902-04-11' })).toEqual(['exact_name_gender_birthdate']);
+        expect(reasonsOf({ birthDate: '1902' }, { birthDate: '1902' })).toEqual(['name_gender_birthyear']);
+        expect(reasonsOf({ birthDate: '1902-04-11' }, { birthDate: '1902' })).toEqual(['name_gender_birthyear']);
+    });
+
+    it('a name alike but not exact with the same birth date is no "exact name"', () => {
+        const reasons = reasonsOf({ birthDate: '1902-04-11' }, { birthDate: '1902-04-11' }, 'Radomyl', 'Hrbolec');
+        expect(reasons).not.toContain('exact_name_gender_birthdate');
+        expect(reasons).not.toContain('exact_name');
     });
 });

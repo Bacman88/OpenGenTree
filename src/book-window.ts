@@ -17,6 +17,36 @@ function esc(text: string): string {
     return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
+/**
+ * The book's window while the book is prepared (waiting buttons §8, 8c, 3f): written at once in the click,
+ * centred: the 16 px spinner, "Preparing the book…", a bar and "chapter 4 of 12" (`.bp-k`, set by the app
+ * between the chapters). Always light, as the book; no motion when motion is reduced.
+ */
+export function bookPreparingHtml(lang: BookLang): string {
+    const S = getStringsForLang(lang);
+    return `<!DOCTYPE html>
+<html lang="${lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${esc(S.busy.preparingBook)}</title>
+<style>
+html, body { margin: 0; height: 100%; background: #fbfaf7; color: #2b2622; font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+.bp { box-sizing: border-box; min-height: 100%; display: flex; align-items: center; justify-content: center; padding: 16px; }
+.bp-box { display: flex; flex-direction: column; align-items: center; gap: 10px; width: min(320px, 100%); text-align: center; }
+.bp-st { display: inline-flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+.bp-spin { flex: none; width: 16px; height: 16px; box-sizing: border-box; border-radius: 50%; border: 2px solid rgba(43, 38, 34, .2); border-top-color: currentColor; animation: bp-spin .9s linear infinite; }
+@keyframes bp-spin { to { transform: rotate(360deg); } }
+.bp-bar { position: relative; overflow: hidden; width: 100%; height: 4px; border-radius: 2px; background: rgba(43, 38, 34, .14); }
+.bp-bar > i { position: absolute; inset: 0 auto 0 0; width: 0; background: #2b2622; border-radius: 2px; transition: width .3s ease; }
+.bp-k { font-size: 12.5px; opacity: .75; font-variant-numeric: tabular-nums; min-height: 1.4em; }
+@media (prefers-reduced-motion: reduce) { .bp-spin { animation: none; border-color: currentColor; opacity: .55; } .bp-bar > i { transition: none; } }
+</style></head><body>
+<div class="bp"><div class="bp-box" role="status" aria-busy="true">
+<span class="bp-st"><span class="bp-spin" aria-hidden="true"></span><span>${esc(S.busy.preparingBook)}</span></span>
+<span class="bp-bar" aria-hidden="true"><i></i></span>
+<span class="bp-k"></span>
+</div></div>
+</body></html>`;
+}
+
 /** The saved book's file name: "{title}.html", characters no file system takes replaced. */
 export function bookFileName(title: string): string {
     // eslint-disable-next-line no-control-regex
@@ -85,6 +115,18 @@ export const BOOK_WINDOW_SCRIPT = `(function () {
   var tocBtn = d.querySelector('[data-book-ui="toc"]');
   var moreBtn = d.querySelector('[data-book-ui="more"]');
   function near(t, sel) { return t && t.closest ? t.closest(sel) : null; }
+  // Print only with every image drawn: a lazily loaded one is loaded now (at most 5 s), else its frame is empty.
+  function printReady() {
+    var imgs = d.images, waits = [], done = false, i;
+    function go() { if (!done) { done = true; window.print(); } }
+    for (i = 0; i < imgs.length; i++) {
+      if (imgs[i].loading === 'lazy') imgs[i].loading = 'eager';
+      if (imgs[i].decode) waits.push(imgs[i].decode()['catch'](function () {}));
+    }
+    if (!waits.length || typeof Promise === 'undefined') { go(); return; }
+    Promise.all(waits).then(go, go);
+    setTimeout(go, 5000);
+  }
   function setToc(open) {
     b.classList.toggle('book-toc-open', open);
     if (tocBtn) tocBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
@@ -100,7 +142,7 @@ export const BOOK_WINDOW_SCRIPT = `(function () {
     if (ui === 'toc') { setMore(false); setToc(!b.classList.contains('book-toc-open')); return; }
     if (ui === 'toc-close') { setToc(false); return; }
     if (ui === 'more') { setToc(false); setMore(!!(more && more.hidden)); return; }
-    if (ui === 'print') { setMore(false); window.print(); return; }
+    if (ui === 'print') { setMore(false); printReady(); return; }
     if (ui === 'close') { window.close(); setTimeout(function () { if (!window.closed) history.back(); }, 200); return; }
     if (more && !more.hidden && (!near(t, '.book-more') || near(t, '[data-book-act]'))) setMore(false);
     if (near(t, '.book-side a')) { setToc(false); return; }
@@ -167,7 +209,7 @@ html { scroll-padding-top: 64px; }
 .book-bar-btn:focus-visible, .book-bar-icon:focus-visible, .book-more button:focus-visible, .book-side a:focus-visible { outline: 2px solid #3f6b4f; outline-offset: 1px; }
 .book-bar-toc, .book-bar-more { display: none !important; }
 .book-more { position: absolute; top: 48px; right: 10px; z-index: 30; min-width: 230px; display: flex; flex-direction: column; padding: 6px;
-    background: #fffefb; border: 1px solid #e3dccd; border-radius: 12px; box-shadow: 0 10px 30px rgba(20,16,8,.2); }
+    background: #fffefb; border: 1px solid #e3dccd; border-radius: 8px; box-shadow: 0 4px 14px rgba(20,16,8,.14); }
 .book-more[hidden] { display: none; }
 .book-more button { min-height: 44px; padding: 0 14px; border: 0; border-radius: 8px; background: none; color: #2b2822; font: 15px ${SANS}; text-align: left; cursor: pointer; }
 .book-more button[hidden] { display: none; }
@@ -192,7 +234,7 @@ html { scroll-padding-top: 64px; }
     .book-layout { display: block; }
     .book { margin: 0 auto; }
     .book-side { display: none; position: fixed; top: 52px; left: 0; bottom: 0; width: min(340px, 86vw); max-height: none; z-index: 30;
-        padding: 10px 8px 24px; background: #fffdf8; border-right: 1px solid #e3dccd; box-shadow: 6px 0 24px rgba(20,16,8,.16); }
+        padding: 10px 8px 24px; background: #fffdf8; border-right: 1px solid #e3dccd; box-shadow: 0 4px 14px rgba(20,16,8,.14); }
     body.book-toc-open .book-side { display: block; }
     .book-side-x { display: inline-flex; }
 }
@@ -210,8 +252,8 @@ html { scroll-padding-top: 64px; }
     .book { box-shadow: none; }
     .book-sheet { padding: 24px 18px; }
     .book-title-page { min-height: 70vh; }
-    .book-side { top: auto; right: 0; width: auto; max-height: 72vh; border-right: 0; border-radius: 16px 16px 0 0;
-        box-shadow: 0 -8px 30px rgba(20,16,8,.2); padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
+    .book-side { top: auto; right: 0; width: auto; max-height: 72vh; border-right: 0; border-top: 1px solid #e3dccd; border-radius: 8px 8px 0 0;
+        box-shadow: 0 4px 14px rgba(20,16,8,.14); padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
     .book-side a { display: flex; align-items: center; min-height: 44px; padding-top: 0; padding-bottom: 0; }
 }
 @media (max-width: 1024px) and (max-height: 500px) and (orientation: landscape) { .book-title-page { min-height: auto; } }

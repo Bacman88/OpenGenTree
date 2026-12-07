@@ -1,5 +1,5 @@
 import { test, expect, Page } from '@playwright/test';
-import { openApp, card, seedSetting, cardBoxesMatchLayout } from './helpers.js';
+import { openApp, card, seedSetting, cardBoxesMatchLayout, mergeCreateNewTree } from './helpers.js';
 
 /**
  * The "Custom" card is as wide as the view's longest text (T04, T12): one
@@ -34,6 +34,11 @@ function ged(childPlace: string, childName = 'Anna /Vlková/', janCause = ''): s
 const MEDIUM_PLACE = 'Horní Lhota u Bystřice pod Hostýnem';
 /** Wider than any card: shortened with an ellipsis. */
 const LONG_PLACE = 'Nové Město na Moravě, okres Žďár nad Sázavou, Kraj Vysočina, Česká republika';
+/**
+ * Longer still: more than three rows in the place column beside the view's
+ * short dates (an estimate is "~1880", spec 166 C18, so the date column is narrow).
+ */
+const LONGER_PLACE = `${LONG_PLACE}, Evropská unie, střední Evropa`;
 
 async function dropFile(page: Page, content: string): Promise<void> {
     const dataTransfer = await page.evaluateHandle((content) => {
@@ -66,8 +71,7 @@ async function setupGed(page: Page, content: string, shown: string, width = 1440
     await seedSetting(page, 'cardFields', { on: PRE_AGE_ON, ...fields });
     await openApp(page);
     await dropFile(page, content);
-    await page.locator('.modal-overlay.active').getByText('Import as a new tree', { exact: true }).first().click();
-    await page.locator('.modal-overlay.active button.primary', { hasText: 'Import' }).click();
+    await mergeCreateNewTree(page, page.locator('#merge-modal'));
     await expect(card(page, shown)).toBeVisible();
     await expect.poll(() => page.evaluate(() => document.body.dataset.cardDensity)).toBe('custom');
     // Measured in the card fonts: once they are in, the boxes match the layout.
@@ -204,10 +208,10 @@ test.describe('the custom card width', () => {
         expect(anna[0]).toMatchObject({ date: '1890', place: LONG_PLACE, placeCut: true, dateCut: false });
         // The shortened place is said in full in a native tooltip (U02); whole places carry none.
         expect(anna[0].placeTitle).toBe(LONG_PLACE);
-        // "after 1919" sets the date column; "1862" and "1890" leave it alone.
+        // ">1919" (an estimate short, spec 166 C18) sets the date column; "1862" and "1890" leave it alone.
         const marie = await lineCells(page, 'Marie');
         const jan = await lineCells(page, 'Jan');
-        expect(marie[1]).toMatchObject({ date: 'after 1919', dateCut: false, place: 'Brno', placeCut: false, placeTitle: null });
+        expect(marie[1]).toMatchObject({ date: '>1919', dateCut: false, place: 'Brno', placeCut: false, placeTitle: null });
         expect([...jan, ...marie, ...anna.slice(1)].every(c => !c.placeClipped && c.placeTitle === null)).toBe(true);
         const xs = [...jan, ...marie, ...anna].map(c => c.placeX);
         expect(new Set(xs).size).toBe(1);
@@ -502,14 +506,14 @@ test.describe('details that wrap (U02)', () => {
     });
 
     test('two rows: no third row is drawn, the second ends in "…" and the title says the whole place', async ({ page }) => {
-        await setup(page, LONG_PLACE, 1440, undefined, { lines: 2, height: 'view' });
+        await setup(page, LONGER_PLACE, 1440, undefined, { lines: 2, height: 'view' });
         const anna = await lineRows(page, 'Anna');
         const rows = anna[0].rows;
         expect(rows).toHaveLength(2);
         expect(rows[0].text.endsWith('…')).toBe(false);
         expect(rows[1].text.endsWith('…')).toBe(true);
-        expect(LONG_PLACE.startsWith(`${rows[0].text} ${rows[1].text.slice(0, -1)}`.trimEnd())).toBe(true);
-        expect(anna[0].title).toBe(LONG_PLACE);
+        expect(LONGER_PLACE.startsWith(`${rows[0].text} ${rows[1].text.slice(0, -1)}`.trimEnd())).toBe(true);
+        expect(anna[0].title).toBe(LONGER_PLACE);
         for (const r of rows) expect(r.clipped).toBe(false);
         // Lines that fit carry no title; the view is as tall as Anna's card.
         const jan = await lineRows(page, 'Jan');
@@ -552,7 +556,7 @@ test.describe('details that wrap (U02)', () => {
     });
 
     test('the image export draws the same rows and the same height as the screen, the partner line at the header', async ({ page }) => {
-        await setup(page, LONG_PLACE, 1440, undefined, { cause: true }, CAUSE);
+        await setup(page, LONGER_PLACE, 1440, undefined, { cause: true }, CAUSE);
         const dom = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>('#tree-canvas .person-card')].map(c => ({
             name: c.querySelector('.name-text')!.textContent ?? '',
             height: c.offsetHeight,
@@ -770,13 +774,15 @@ test.describe('the date column cap and the digits (N15)', () => {
     for (const fullDate of [true, false]) {
         test(`${fullDate ? 'whole dates' : 'years'}: an ordinary date with wide digits stays on one row with its place in cs, en and de; a range of whole dates stays long`, async ({ page }) => {
             await setupGed(page, gedWideDigits(), 'Jan', 1440, { fullDate, height: 'content' });
-            for (const [lang, about] of [['cs', 'kolem'], ['en', 'c.'], ['de', 'um']] as const) {
+            for (const [lang, word] of [['cs', 'kolem'], ['en', 'about'], ['de', 'um']] as const) {
+                // An estimate of a year: in words with whole dates, short "~1755" with years (spec 166 C18).
+                const about = fullDate ? `${word} ` : '~';
                 await page.evaluate(l => window.Strom.UI.setLanguage(l), lang);
-                await expect.poll(() => viewLines(page).then(ls => ls.some(l => l.date?.text.startsWith(about + ' ')))).toBe(true);
+                await expect.poll(() => viewLines(page).then(ls => ls.some(l => l.date?.text.startsWith(about)))).toBe(true);
                 await expect.poll(() => cardBoxesMatchLayout(page)).toBe(true);
                 const lines = await viewLines(page);
                 const dated = lines.filter(l => l.date);
-                expect(dated.map(l => l.date!.text).filter(t => t.startsWith(about + ' 17') || t.startsWith(about + ' 19'))).toHaveLength(3);
+                expect(dated.map(l => l.date!.text).filter(t => t.startsWith(about + '17') || t.startsWith(about + '19'))).toHaveLength(3);
                 // Only the range of whole dates is long (with years only it is a range of years, an ordinary date).
                 const long = lines.filter(l => l.long);
                 expect(long.map(l => l.name), lang).toEqual(fullDate ? ['Anna Vlková'] : []);
@@ -844,7 +850,7 @@ function gedQualifiedWhole(): string {
 test.describe('"about / before / after" a whole date is a long date (N25)', () => {
     test('in cs, en and de it takes its own row and never widens the date column; N15\'s dates stay ordinary; the poster draws the same', async ({ page }) => {
         await setupGed(page, gedQualifiedWhole(), 'Jan', 1440, { fullDate: true, height: 'content' });
-        const words = { cs: ['kolem', 'před', 'po'], en: ['c.', 'before', 'after'], de: ['um', 'vor', 'nach'] } as const;
+        const words = { cs: ['kolem', 'před', 'po'], en: ['about', 'before', 'after'], de: ['um', 'vor', 'nach'] } as const;
         for (const lang of ['cs', 'en', 'de'] as const) {
             await page.evaluate(l => window.Strom.UI.setLanguage(l), lang);
             await expect.poll(() => viewLines(page).then(ls => ls.some(l => l.date?.text.startsWith(words[lang][0] + ' ')))).toBe(true);

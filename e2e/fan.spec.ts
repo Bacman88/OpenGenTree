@@ -4,9 +4,9 @@ import { openApp, card, createFirstPerson } from './helpers.js';
 /**
  * Fan chart view: semicircular ancestor diagram as the fourth display mode.
  */
-test('fan view shows ancestor sectors and clicking one refocuses', { tag: '@smoke' }, async ({ page }) => {
+test('fan view shows ancestor sectors and re-centring from a click\'s menu refocuses', { tag: '@smoke' }, async ({ page }) => {
     await openApp(page);
-    await page.getByRole('button', { name: 'Try a sample tree' }).click();
+    await page.getByRole('button', { name: 'Try the small sample' }).click();
     await expect(card(page, 'Johan')).toBeVisible();
 
     await page.locator('#view-mode-fan').click();
@@ -20,7 +20,9 @@ test('fan view shows ancestor sectors and clicking one refocuses', { tag: '@smok
     await expect(container.locator('.fan-focus')).toContainText('Johan');
     const father = container.locator('[data-fan-person]', { hasText: 'Peter' }).first();
     await expect(father).toBeVisible();
+    // A click opens his menu (spec 158); Re-centre there refocuses.
     await father.click();
+    await page.locator('.fan-menu [data-fan-menu="recenter"]').click();
     await expect(container.locator('.fan-focus')).toContainText('Peter');
 
     // Back to the family view: cards return, fan hidden.
@@ -31,7 +33,7 @@ test('fan view shows ancestor sectors and clicking one refocuses', { tag: '@smok
 
 test('fan view: the generations stepper changes the ring count and is remembered (3-10)', async ({ page }) => {
     await openApp(page);
-    await page.getByRole('button', { name: 'Try a sample tree' }).click();
+    await page.getByRole('button', { name: 'Try the small sample' }).click();
     await page.locator('#view-mode-fan').click();
 
     const stepper = page.locator('#fan-gen-stepper');
@@ -95,7 +97,7 @@ test('fan view: empty ancestor slot offers adding a parent', async ({ page }) =>
 
 test('Kekule numbers are off by default, drawn when enabled, always in the tooltip (K9)', async ({ page }) => {
     await openApp(page);
-    await page.getByRole('button', { name: 'Try a sample tree' }).click();
+    await page.getByRole('button', { name: 'Try the small sample' }).click();
     await expect(card(page, 'Johan')).toBeVisible();
     await page.evaluate(() => window.Strom.UI.setDisplayViewMode('fan'));
     await expect(page.locator('#fan-container .fan-svg')).toBeVisible();
@@ -121,7 +123,7 @@ test.describe('mobile', () => {
         await createFirstPerson(page, 'Jan', 'Novak');
 
         // The three primary views are bottom-bar tabs.
-        for (const m of ['family', 'descendants', 'timeline']) {
+        for (const m of ['family', 'descendants', 'table']) {
             await expect(page.locator(`#bb-view-${m}`)).toBeVisible();
         }
         // Fan lives in the More sheet.
@@ -182,7 +184,7 @@ async function sectorPoint(page: Page, name: string): Promise<{ x: number; y: nu
 
 async function openFan(page: Page): Promise<void> {
     await openApp(page);
-    await page.getByRole('button', { name: 'Try a sample tree' }).click();
+    await page.getByRole('button', { name: 'Try the small sample' }).click();
     await expect(card(page, 'Johan')).toBeVisible();
     await page.evaluate(() => window.Strom.UI.setDisplayViewMode('fan'));
     await expect(page.locator('#fan-chart .fan-svg')).toBeVisible();
@@ -233,7 +235,7 @@ test('fan view: ＋ − ⛶ and the wheel zoom the fan, the toolbar stands still
     await expect(page.locator('#fan-chart [data-fan-ahnentafel="3"]')).toHaveClass(/evidence-dim/);
 });
 
-test('fan view: a tap after zooming in re-centres the person under it; a drag moves the fan (K1.2, 1031)', async ({ page }) => {
+test('fan view: a click after zooming in offers re-centring on the person under it; a drag moves the fan (K1.2, 1031, 158)', async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     await openFan(page);
     const whole = await viewBox(page);
@@ -258,11 +260,51 @@ test('fan view: a tap after zooming in re-centres the person under it; a drag mo
     await page.waitForTimeout(400);
     await expect(page.locator('.fan-focus')).toContainText('Johan');
 
-    // A tap on Peter re-centres the fan on him (and starts from the whole fan).
+    // A click on Peter offers re-centring (spec 158): the fan on him starts from the whole fan.
     const peter = await sectorPoint(page, 'Peter');
     await page.mouse.click(peter.x, peter.y);
+    await page.locator('.fan-menu [data-fan-menu="recenter"]').click();
     await expect(page.locator('.fan-focus')).toContainText('Peter');
     await expect.poll(async () => (await viewBox(page))[2]).toBeGreaterThan(whole[2] * 0.9);
+});
+
+test('fan view: family-line colours stay when the fan re-centres (spec 114 §3)', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await openFan(page);
+    await page.locator('#fan-toolbar [data-fan-color="rod"]').click();
+    await expect(page.locator('#fan-toolbar [data-fan-color="rod"]')).toHaveAttribute('aria-checked', 'true');
+    // Each drawn person's fill (the first sector of a repeated one).
+    const fills = () => page.evaluate(() => {
+        const out: Record<string, string> = {};
+        for (const g of document.querySelectorAll<SVGGElement>('#fan-chart [data-fan-person]')) {
+            const fill = g.querySelector('.fan-fill');
+            const id = g.dataset.fanPerson!;
+            if (fill && !(id in out)) out[id] = getComputedStyle(fill).fill;
+        }
+        return out;
+    });
+    // Two-way: Johan's descendants too, and Johan below his father once the fan is on him.
+    await page.locator('#fan-toolbar [role="radio"]', { hasText: 'Two-way' }).click();
+    await expect(page.locator('#fan-chart [data-fan-kind="desc"]').first()).toBeAttached();
+    const before = await fills();
+    expect(Object.keys(before).length).toBeGreaterThan(5);
+    const peter = await sectorPoint(page, 'Peter');
+    await page.mouse.click(peter.x, peter.y);
+    await page.locator('.fan-menu [data-fan-menu="recenter"]').click();
+    await expect(page.locator('.fan-focus')).toContainText('Peter');
+    await expect.poll(async () => Object.keys(await fills()).length).toBeGreaterThan(0);
+    const onPeter = await fills();
+    // Back on Johan: every person in both fans keeps the colour.
+    const johan = await sectorPoint(page, 'Johan');
+    await page.mouse.click(johan.x, johan.y);
+    await page.locator('.fan-menu [data-fan-menu="recenter"]').click();
+    await expect(page.locator('.fan-focus')).toContainText('Johan');
+    await expect.poll(async () => Object.keys(await fills()).length).toBe(Object.keys(before).length);
+    const after = await fills();
+    for (const id of Object.keys(before)) expect(after[id], id).toBe(before[id]);
+    const both = Object.keys(onPeter).filter(id => id in before);
+    expect(both.length).toBeGreaterThan(1);
+    for (const id of both) expect(onPeter[id], id).toBe(before[id]);
 });
 
 test('fan view: three shapes, kept after a reload; the descendants stepper only for two-way (1-5) (1031)', async ({ page }) => {
@@ -371,6 +413,9 @@ test('fan view: printing shows the whole fan without the toolbar, then the zoom 
     const bounds = await page.evaluate(() => window.Strom.TreeRenderer.getFanView()?.getModel()?.bounds ?? null);
     expect(bounds).not.toBeNull();
 
+    // The print layout of the view itself: under Full details (a tree with living people under a protecting mode
+    // prints one sentence instead, spec 166 C7, e2e/view-print-protection.spec.ts).
+    await page.evaluate(() => window.Strom.SettingsManager.setOutputPrivacy('full'));
     // The browser's order: beforeprint, then the print layout (its new size alone would start from the whole fan, §1.6).
     await page.evaluate(() => window.dispatchEvent(new Event('beforeprint')));
     await page.emulateMedia({ media: 'print' });
@@ -407,6 +452,8 @@ test.describe('fan view on a phone', () => {
         await expect.poll(async () => (await viewBox(page))[2]).toBeLessThan(whole[2] / 2);
         await page.waitForTimeout(400);
         await expect(page.locator('.fan-focus')).toContainText('Johan');
+        // The double tap opens no menu (spec 158: a single tap does).
+        await expect(page.locator('.fan-menu-sheet .bottom-sheet')).toHaveCount(0);
         await page.touchscreen.tap(x, y);
         await page.waitForTimeout(80);
         await page.touchscreen.tap(x, y);

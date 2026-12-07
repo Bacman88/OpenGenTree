@@ -5,10 +5,11 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { diffByPerson, diffOther, baseCopy, markOlderCopy, otherRowCount, previewInexact, OtherChanges } from '../research-changes.js';
+import { diffByPerson, diffOther, baseCopy, markOlderCopy, otherRowCount, previewInexact, previewNothing, OtherChanges, sendCounts } from '../research-changes.js';
 import { researchAutoState } from '../research-device.js';
 import { getStringsForLang } from '../strings.js';
 import { normalizeSingleParents } from '../single-parent.js';
+import { addPersonMedia } from '../media.js';
 import { StromData, Person, PersonId, PartnershipId } from '../types.js';
 
 const P = (id: string): PersonId => id as PersonId;
@@ -94,13 +95,13 @@ describe('changes beyond the people', () => {
     it('an attachment of a source is told at the source only, not at the person holding it', () => {
         const base = baseCopy(tree());
         const cur = copyOf(tree());
-        cur.persons[P('p3')].attachments = [{ id: 'a1', name: 'scan.jpg', mimeType: 'image/jpeg', dataUrl: 'data:image/jpeg;base64,AAAA', sizeBytes: 3, sourceId: 's2' }];
+        addPersonMedia(cur, P('p3'), { id: 'a1', name: 'scan.jpg', mimeType: 'image/jpeg', dataUrl: 'data:image/jpeg;base64,AAAA', sizeBytes: 3 }, 's2');
         const o = diffOther(base, cur)!;
         expect(o.sources).toEqual([{ sourceId: 's2', title: 'Sčítání lidu 1921', kinds: ['attachment'], citedBy: { persons: 0 } }]);
         expect(diffByPerson(base, cur)).toEqual([]);
         // An attachment of the person's own (no source) stays the person's.
         const own = copyOf(tree());
-        own.persons[P('p3')].attachments = [{ id: 'a2', name: 'foto.jpg', mimeType: 'image/jpeg', dataUrl: 'data:image/jpeg;base64,AAAA', sizeBytes: 3 }];
+        addPersonMedia(own, P('p3'), { id: 'a2', name: 'foto.jpg', mimeType: 'image/jpeg', dataUrl: 'data:image/jpeg;base64,AAAA', sizeBytes: 3 });
         expect(diffOther(base, own)!.sources).toEqual([]);
         expect(diffByPerson(base, own)).toEqual([{ personId: 'p3', name: 'Petr Dvořák', kinds: ['attachment'] }]);
     });
@@ -108,7 +109,7 @@ describe('changes beyond the people', () => {
     it('an attachment naming a source in neither version: a row of its own named by its file (no link)', () => {
         const base = baseCopy(tree());
         const cur = copyOf(tree());
-        cur.persons[P('p3')].attachments = [{ id: 'a1', name: 'list.pdf', mimeType: 'application/pdf', dataUrl: 'data:application/pdf;base64,AAAA', sizeBytes: 3, sourceId: 's77' }];
+        addPersonMedia(cur, P('p3'), { id: 'a1', name: 'list.pdf', mimeType: 'application/pdf', dataUrl: 'data:application/pdf;base64,AAAA', sizeBytes: 3 }, 's77');
         expect(diffOther(base, cur)!.sources).toEqual([{ sourceId: 's77', title: 'list.pdf', kinds: ['attachment'], citedBy: { persons: 0 }, attachmentOnly: true }]);
     });
 
@@ -221,16 +222,34 @@ describe('the preview\'s subtitle and "cannot be told exactly"', () => {
     it('no base (copy not read yet, a restore before loading, a send taken back with no copy before it): inexact', () => {
         // All three leave researchChangesBase() without a base: no list of people, nothing beyond them.
         expect(previewInexact(null, null)).toBe(true);
-        expect(previewInexact(null, null, { confirm: true })).toBe(true);
+        expect(previewInexact(null, null, { inStep: true })).toBe(true);
         expect(previewInexact([], other(0), { inexact: true })).toBe(true);
+        expect(previewInexact([], other(0), { inexact: true, inStep: true })).toBe(true);
     });
 
     it('no people but other changes: exact', () => {
-        expect(previewInexact([], other(2), { confirm: true })).toBe(false);
         expect(previewInexact([], other(2))).toBe(false);
-        expect(previewInexact([{ personId: P('p1'), name: 'Karel', kinds: ['name'] }], other(0), { confirm: true })).toBe(false);
-        // About to send with nothing to name at all although the tree differs: said so.
-        expect(previewInexact([], other(0), { confirm: true })).toBe(true);
+        expect(previewInexact([{ personId: P('p1'), name: 'Karel', kinds: ['name'] }], other(0))).toBe(false);
+        // Nothing to name at all although the tree differs: said so (never "0 people" with Send).
+        expect(previewInexact([], other(0))).toBe(true);
+    });
+
+    it('a tree in step with the research and nothing listed: nothing to send, exact, no Send', () => {
+        expect(previewInexact([], other(0), { inStep: true })).toBe(false);
+        expect(previewNothing([], other(0), true)).toBe(true);
+        // Something listed, the tree not in step, no base, or the base moved: not "nothing".
+        expect(previewNothing([], other(1), true)).toBe(false);
+        expect(previewNothing([{ personId: P('p1'), name: 'Karel', kinds: ['name'] }], other(0), true)).toBe(false);
+        expect(previewNothing([], other(0), false)).toBe(false);
+        expect(previewNothing(null, null, true)).toBe(false);
+        expect(previewNothing([], other(0), true, { inexact: true })).toBe(false);
+    });
+
+    it('nothing to send is said in every language', () => {
+        expect(getStringsForLang('en').changes.nothingToSend).toBe('Nothing to send: the tree is in step with the research.');
+        expect(getStringsForLang('cs').changes.nothingToSend).toBe('Není co poslat: strom je v souladu s výzkumem.');
+        expect(getStringsForLang('de').changes.nothingToSend).toBe('Nichts zu senden: Der Stammbaum ist mit der Forschung abgeglichen.');
+        expect(getStringsForLang('pl').changes.nothingToSend).toBe('Nie ma nic do wysłania: drzewo jest zgodne z badaniem.');
     });
 });
 
@@ -256,5 +275,47 @@ describe('what a written send did not write, as kept', () => {
         const items = researchAutoState('t1').notWritten!.items;
         expect(items[0]).toEqual({ person: 'I0007', fact: 'BIRT', why: 'kept', name: 'Karel Dvořák', family: 'F0003' });
         expect(items[1]).toEqual({ person: 'I0008', fact: '', why: 'pick' });
+    });
+});
+
+describe('the numbers of What will be sent after a merge (134 V-N5)', () => {
+    it('the lead and the sections count the same rows: a "?" is no new person, a new couple is told at its partners', () => {
+        const base = baseCopy(tree());
+        const cur = copyOf(tree());
+        const u = (id: string, a: string, b: string, kids: string[]) =>
+            ({ id: id as PartnershipId, person1Id: P(a), person2Id: P(b), childIds: kids.map(P), status: 'married' });
+        // A merge brought: Kvido, a child of the couple; Zbyhněv, a child of Petr and a "?" stand-in; Dalimil, Eva's husband.
+        cur.persons[P('p5')] = person('p5', 'Kvido', { parentIds: [P('p1'), P('p2')] });
+        cur.persons[P('p1')].childIds.push(P('p5'));
+        cur.persons[P('p2')].childIds.push(P('p5'));
+        cur.partnerships['u1' as PartnershipId].childIds.push(P('p5'));
+        cur.persons[P('p6')] = person('p6', '?', { lastName: '', gender: 'female', isPlaceholder: true, partnerships: ['u2' as PartnershipId], childIds: [P('p7')] });
+        cur.persons[P('p7')] = person('p7', 'Zbyhněv', { parentIds: [P('p3'), P('p6')] });
+        cur.persons[P('p3')].partnerships = ['u2' as PartnershipId];
+        cur.persons[P('p3')].childIds = [P('p7')];
+        cur.partnerships['u2' as PartnershipId] = u('u2', 'p3', 'p6', ['p7']) as never;
+        cur.persons[P('p8')] = person('p8', 'Dalimil', { partnerships: ['u3' as PartnershipId] });
+        cur.persons[P('p4')].partnerships = ['u3' as PartnershipId];
+        cur.partnerships['u3' as PartnershipId] = u('u3', 'p8', 'p4', []) as never;
+
+        const list = diffByPerson(base, cur);
+        const other = diffOther(base, cur);
+        const c = sendCounts(list, other);
+        // Three new people (not the "?"); Eva, a person of the research, married Dalimil: a row of her own.
+        // A new child is told at the child (its parents' rows say nothing). One couple's own row: Petr and the "?".
+        expect(c.added).toBe(3);
+        expect(list.filter(ch => ch.kinds.includes('added')).map(ch => ch.personId).sort()).toEqual(['p5', 'p7', 'p8']);
+        expect(list.filter(ch => !ch.kinds.includes('added')).map(ch => ch.personId)).toEqual(['p4']);
+        expect(c.persons).toBe(list.length);
+        expect(c.changed).toBe(1);
+        expect(c.couples).toBe(other!.couples.length);
+        expect(c.couples).toBe(1);
+        // The lead says these numbers, the heads of the list the same.
+        const W = getStringsForLang('en').mergeWizard;
+        const ch = getStringsForLang('en').changes;
+        expect(W.resSendLeadList('Dvořákovi', c.added, c.changed, c.couples, c.sources))
+            .toContain('Dvořákovi: 3 new people, 1 other person changed, 1 couple.');
+        expect(ch.sectionPersons(c.persons)).toBe(`People · ${c.added + c.changed}`);
+        expect(ch.sectionCouples(c.couples)).toBe('Couples · 1');
     });
 });

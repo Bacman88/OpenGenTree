@@ -18,7 +18,7 @@ import { strings, getCurrentLanguage } from '../strings.js';
 import { SettingsManager } from '../settings.js';
 import { DataManager } from '../data.js';
 import { TreeManager } from '../tree-manager.js';
-import { researchSiteUrl, researchLinkMark } from '../research-link.js';
+import { inShowcase, researchSiteUrl, researchLinkMark } from '../research-link.js';
 import {
     ResearchPromoContext,
     isPromoAvailable,
@@ -29,7 +29,7 @@ import {
 } from '../research-promo.js';
 import { isTabletOrMobile } from '../breakpoints.js';
 import { uiModule } from './module.js';
-import { onComputer } from './research-ui.js';
+import { researchHere } from './research-ui.js';
 import { researchDisplayName } from './research-sync-ui.js';
 
 const INFO_MODAL_ID = 'research-info-modal';
@@ -270,13 +270,27 @@ export const researchPromoMethods = uiModule({
      * menu trigger it came from.
      */
     showResearchInfoDialog(): void {
+        // The showcase (spec 143 K4.1): its research's overview, only read; nothing set up for it.
+        if (inShowcase()) {
+            this.closeActionsMenu();
+            this.hideBottomSheet();
+            this.openResearchOverview();
+            return;
+        }
         // A tree that has its research already, on a phone or tablet: not the way to install it — where
         // the research is and what a phone can do (finding 2 of the mobile round).
         const link = TreeManager.getActiveTreeMetadata()?.research;
-        if (link && !onComputer()) {
+        if (link && !researchHere()) {
             this.closeActionsMenu();
             this.hideBottomSheet();
             void this.showAlert(strings.research.phoneHasResearch(researchDisplayName(link.id)), 'info');
+            return;
+        }
+        // The sample tree: never tied to a research — said why, nothing set up for it.
+        if (TreeManager.getActiveTreeMetadata()?.demo) {
+            this.closeActionsMenu();
+            this.hideBottomSheet();
+            void this.showAlert(strings.demo.noResearch, 'info');
             return;
         }
         // Not here yet: the way to install it (the research, once here, takes the tree over).
@@ -418,6 +432,7 @@ export const researchPromoMethods = uiModule({
                 emptyTree: DataManager.getAllPersons().length === 0,
                 busy: this.isWhatsNewBlocked(),
                 tourActive: this.tourActive,
+                importNextOpen: this.importNextThisRun(),
             });
             if (decision === 'mark-shown') {
                 SettingsManager.setWhatsNew30Shown();

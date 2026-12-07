@@ -1,5 +1,5 @@
 import { test, expect, Page } from '@playwright/test';
-import { openApp, card, openPersonSubmenu, AFTER_HAND_OVER, openTreeActions } from './helpers.js';
+import { openApp, card, openPersonSubmenu, openTreeActions, closeHandedOver } from './helpers.js';
 import { acceptLoad } from './research-bridge.js';
 
 /**
@@ -180,7 +180,8 @@ test.describe('Follow live from the app', () => {
         await expect(item.locator('.research-open-mark')).toHaveCount(0);
         await item.click();
         expect(await launched(page)).toEqual([`strom-research://live?tree=${UUID}`]);
-        await expect(page.locator('.toast')).toContainText('Opening the research');
+        // A link without a terminal: "Loading…" until the research says it took the link.
+        await expect(page.locator('.toast--progress').last()).toContainText('Loading…');
     });
 
     test('not announced by the research: no item', async ({ page }) => {
@@ -198,6 +199,9 @@ test.describe('live panel: up next, update, spend', () => {
     async function follow(page: Page, extra: Record<string, unknown>): Promise<void> {
         await page.setViewportSize({ width: 1440, height: 900 });
         await seed(page, ALL);
+        // Up next kept expanded by choice: the panel's head (◎ ⤢ ⋯ Stop following under the name)
+        // leaves the 520px panel short of room, and Up next would otherwise fold by itself.
+        await page.addInitScript(() => localStorage.setItem('strom-live-section-prefs', JSON.stringify({ v: 1, s: { queue: 'expanded' } })));
         await page.route(`${BRIDGE}/**`, async (route) => {
             const path = new URL(route.request().url()).pathname;
             if (path.endsWith('/status')) {
@@ -238,9 +242,24 @@ test.describe('live panel: up next, update, spend', () => {
         await expect(panel.locator('.live-queue-rest')).toHaveText('and 9 more in the research, opens in the research');
         // Order: at work → latest changes → up next (nobody waits here).
         const headings = await panel.locator('.live-section__title').allTextContents();
-        expect(headings.map(h => h.trim())).toEqual(['At work', 'Latest changes', 'Up next']);
+        expect(headings.map(h => h.trim())).toEqual(['At work', 'Diary', 'Up next']);
         await expect(panel.locator('.live-panel-update')).toContainText('New Strom Research 1.7.0');
+        // The cost hidden by default (spec 057): the sessions alone; switched on, both.
+        await expect(panel.locator('.live-panel-spend-text')).toHaveText('Agent this month: 4 sessions');
+        await expect(panel.locator('.live-panel-spend')).not.toContainText('$');
+        const setTop = (t: Record<string, boolean>) => page.evaluate((top) => {
+            localStorage.setItem('strom-live-section-prefs', JSON.stringify({ v: 2, s: {}, t: top }));
+            document.dispatchEvent(new CustomEvent('strom:live-section-prefs'));
+        }, t);
+        await setTop({ 'month.price': true });
         await expect(panel.locator('.live-panel-spend')).toHaveText(/Agent this month: 4 sessions · \$3\.20/);
+        await setTop({ 'month.price': true, 'month.sessions': false });
+        await expect(panel.locator('.live-panel-spend-text')).toHaveText('Agent this month: $3.20');
+        // Neither part: no foot at all.
+        await setTop({ 'month.sessions': false });
+        await expect(panel.locator('.live-panel-spend')).toHaveCount(0);
+        await setTop({});
+        await expect(panel.locator('.live-panel-spend')).toHaveCount(1);
 
         // ⋯ → a small menu; Escape closes it (and only it).
         const more = panel.locator('.live-queue-more').first();
@@ -310,6 +329,20 @@ test.describe('live panel: up next, update, spend', () => {
         await expect(overview.locator('.live-queue-note')).toHaveCount(4);
     });
 
+    test('038: a research with branches says a task about nobody outside the directions in the branches\' words, not the older "waits"', async ({ page }) => {
+        await follow(page, {
+            features: ['tasks.offLine', 'offLine.branches'],
+            queue: [
+                { id: 'T0202', text: 'Matriky Lhota 1850–1860', state: 'next', offLine: 'occasional' },
+                { id: 'T0203', text: 'Sčítání Lhota 1880', state: 'next', offLine: 'last' },
+                { id: 'T0204', text: 'Pozemková kniha Lhota', state: 'next', offLine: 'never' },
+            ],
+        });
+        await expect(page.locator('#live-panel .live-queue-row .live-queue-note')).toHaveText([
+            'outside the directions · now and then', 'outside the directions · at the end', 'outside the directions · never',
+        ]);
+    });
+
     test('036: without the feature the same fields add no note', async ({ page }) => {
         await follow(page, {
             queue: [
@@ -349,7 +382,7 @@ test.describe('live panel: up next, update, spend', () => {
         await expect(panel.locator('.live-queue-toggle')).toHaveCount(0);
         await expect(panel.locator('.live-panel-update')).toHaveCount(0);
         await expect(panel.locator('.live-panel-spend')).toHaveCount(0);
-        await panel.getByRole('button', { name: 'Stop' }).click();
+        await panel.getByRole('button', { name: 'End following' }).click();
         await page.evaluate(() => window.Strom.UI.showResearchWaiting());
         await expect(page.locator('#live-panel.idle')).toBeVisible();
         await expect(page.locator('#live-panel .live-queue-toggle')).toHaveCount(0);
@@ -357,26 +390,26 @@ test.describe('live panel: up next, update, spend', () => {
 });
 
 test.describe('What the research knows', () => {
-    test('first in "Research ›" only with data, its conflict tag on the row too; Find descendants under Find ancestors', async ({ page }) => {
+    test('first in "Research ›" with data, the signal above or not; Find descendants under Find ancestors', async ({ page }) => {
         await setup(page);
+        // Jan: his conflicts lead there from the signal at the top (signal-knows), and "Research ›" has it too, with its count.
         const actions = await menuActions(page, 'Jan');
         expect(actions).not.toContain('research-knows');
+        expect(actions).toContain('signal-knows');
         const row = page.locator('.context-menu [data-menu="research"]');
         await expect(row.locator('.menu-item-tag')).toHaveText('2 conflicts');
-        await expect(row).toHaveAttribute('aria-label', 'Research, 2 conflicts');
         const sub = await openPersonSubmenu(page, 'research');
         expect(await sub.locator('[data-action]').evaluateAll(els => els.map(el => (el as HTMLElement).dataset.action)))
             .toEqual(['research-knows', 'research-review', 'research-ancestors', 'research-descendants', 'research-ask']);
-        const knows = sub.locator('[data-action="research-knows"]');
-        await expect(knows.locator('.menu-item-tag')).toHaveText('2 conflicts');
-        await expect(knows).toHaveAttribute('aria-label', 'What the research knows, 2 conflicts');
+        await expect(sub.locator('[data-action="research-knows"] .menu-item-tag')).toHaveText('2 conflicts');
         await sub.locator('[data-action="research-descendants"]').click();
         expect(await launched(page)).toEqual([`strom-research://research?tree=${UUID}&person=P0012&direction=descendants`]);
 
-        // Anna: searched only — no tag. Eva: nothing — not in the submenu.
+        // Anna: searched only — first in the submenu, no tag. Eva: nothing — not in the submenu.
         await menuActions(page, 'Anna');
         await expect(page.locator('.context-menu [data-menu="research"] .menu-item-tag')).toHaveCount(0);
         await openPersonSubmenu(page, 'research');
+        await expect(page.locator('.context-submenu [data-action]').first()).toHaveAttribute('data-action', 'research-knows');
         await expect(page.locator('.context-submenu [data-action="research-knows"] .menu-item-tag')).toHaveCount(0);
         await page.keyboard.press('Escape');
         await page.keyboard.press('Escape');
@@ -409,7 +442,8 @@ test.describe('What the research knows', () => {
 
         await dialog.locator('[data-do="decide"]').first().click();
         await dialog.locator('[data-do="agent"]').first().click();
-        await expect(page.locator('.toast')).toContainText('Opening the agent…');
+        // The dialog stays: the button itself says it (waiting buttons §3.1).
+        await expect(dialog.locator('[data-do="agent"]').first()).toContainText('Opening the agent…');
         expect(await launched(page)).toEqual([
             `strom-research://conflict?tree=${UUID}&id=X0007&do=decide`,
             `strom-research://conflict?tree=${UUID}&id=X0007&do=agent`,
@@ -460,11 +494,13 @@ test.describe('What the research knows', () => {
         await dropFile(page, researchGed());
         await expect(card(page, 'Jan')).toBeVisible();
         await card(page, 'Jan').click();
-        // No research links on a phone: "What the research knows" alone stays on the first level.
+        // No research links on a phone; Jan's conflicts lead to "What the research knows" from the signal at the top
+        // (a "Research ›" of that one row alone would only repeat it).
         await expect(page.locator('.bottom-sheet [data-menu="research"]')).toHaveCount(0);
-        const item = page.locator('.bottom-sheet [data-action="research-knows"]');
+        await expect(page.locator('.bottom-sheet [data-action="research-knows"]')).toHaveCount(0);
+        const item = page.locator('.bottom-sheet [data-action="signal-knows"]');
         await expect(item).toBeVisible();
-        await expect(item.locator('.menu-item-tag')).toHaveText('2 conflicts');
+        await expect(item).toContainText('2 conflicts');
         await item.click();
         await expect(page.locator('#person-research-modal')).toBeVisible();
         // No research links on a phone, the content is there.
@@ -548,14 +584,10 @@ test.describe('Start research with this tree (G3)', () => {
         await expect(dialog).toHaveCount(0);
         const [url] = await launched(page);
         expect(url).toMatch(TOKEN_RE);
-        await expect(page.locator('.toast .toast-spinner')).toBeVisible();
-        await expect(page.locator('.toast')).toContainText('Waiting for the research… Finish setting up in the terminal.');
+        // The link's state where it was started (the dialog gone: a toast); the waiting after it: research-adopt-busy.spec.ts.
+        await expect(page.locator('.toast--progress')).toContainText('Opening the research…');
         const stored = await page.evaluate(() => window.Strom.TreeManager.getActiveTreeMetadata()?.researchAdoptToken?.token);
         expect(stored).toBe(url.match(TOKEN_RE)![1]);
-        // Closing the toast keeps the token.
-        await page.locator('.toast-close').click();
-        await expect(page.locator('.toast')).toHaveCount(0);
-        expect(await page.evaluate(() => window.Strom.TreeManager.getActiveTreeMetadata()?.researchAdoptToken?.token)).toBe(stored);
     });
 
     /** The research's next version of the adopted tree: its own numbers, no images. */
@@ -614,13 +646,12 @@ test.describe('Start research with this tree (G3)', () => {
         await expect(dialog).toBeVisible();
         await expect(dialog.locator('.close-btn')).toHaveCount(0);
         await expect(dialog.locator('.audit-log-subtitle')).toHaveText('Dvořákovi → research “Dvořákovi – výzkum”');
-        // What goes over, as tiles; "trial" beside the title, the backup said by the buttons.
+        // What goes over, as tiles; the backup said by the buttons.
         await expect(dialog.locator('.research-adopt-tile')).toHaveText(['2people', '1family', '0sources']);
-        await expect(dialog.locator('.research-trial-tag')).toHaveText('trial');
         await expect(dialog.locator('.research-send-dialog-note')).toHaveText('A backup is saved before handing over.');
         await expect(dialog.locator('#research-adopt-images')).toHaveCount(0);
         await dialog.locator('#research-adopt-confirm').click();
-        await expect(page.locator('.toast')).toContainText('Dvořákovi is now linked to the research.', AFTER_HAND_OVER);
+        await closeHandedOver(page);
         expect(calls.posted[0]).toContain('1 NAME Karel /Dvořák/');
         // As the dialog said: a backup before handing over.
         const reasons = await page.evaluate(() => new Promise<string[]>((resolve, reject) => {
@@ -657,16 +688,37 @@ test.describe('Start research with this tree (G3)', () => {
         await routeBridge(page, token, calls, { ged: adoptedGed() });
         await page.evaluate((b) => window.Strom.UI.openExternalRequest(new URLSearchParams({ adopt: b })), BRIDGE);
         await page.locator('#research-adopt-confirm').click();
-        await expect(page.locator('.toast')).toContainText('Dvořákovi is now linked to the research.', AFTER_HAND_OVER);
+        await closeHandedOver(page);
         // The research never got the images.
         expect(calls.posted[0]).not.toContain('AAAA');
         return { img, att };
     }
 
+    test('a research that keeps the app’s files (media.app): the images are offered and go with the tree (spec 108)', async ({ page }) => {
+        await appTree(page, ALL);
+        await page.evaluate(() => {
+            const dm = window.Strom.DataManager;
+            const url = `data:image/jpeg;base64,${'A'.repeat(3000)}`;
+            dm.updatePerson('a', { photo: url });
+            dm.addAttachment('b', { name: 'page.jpg', mimeType: 'image/jpeg', dataUrl: url, sizeBytes: 2250 });
+        });
+        await page.evaluate(() => window.Strom.UI.startResearchAdopt(window.Strom.DataManager.getCurrentTreeId()));
+        const token = (await launched(page))[0].match(TOKEN_RE)![1];
+        const calls = { cancel: [] as string[], posted: [] as string[] };
+        await routeBridge(page, token, calls, { ged: adoptedGed(), status: { features: ['media.app'] } });
+        await page.evaluate((b) => window.Strom.UI.openExternalRequest(new URLSearchParams({ adopt: b })), BRIDGE);
+        const box = page.locator('#research-adopt-modal #research-adopt-images');
+        await expect(box).toBeChecked();
+        await page.locator('#research-adopt-confirm').click();
+        await closeHandedOver(page);
+        expect(calls.posted[0]).toContain('AAAA');
+    });
+
     const media = (page: Page) => page.evaluate(() => {
         const persons = Object.values(window.Strom.DataManager.getData().persons) as any[];
         const by = (n: string) => persons.find(p => p.firstName === n);
-        return { karel: by('Karel')?.photo ?? null, petr: (by('Petr')?.attachments ?? []).map((a: any) => a.id) };
+        const petr = by('Petr');
+        return window.Strom.Images.expandedData({ karel: by('Karel')?.photo ?? null, petr: petr ? window.Strom.DataManager.personMedia(petr.id).map(a => a.id) : [] });
     });
 
     test('adopted tree: "load the new version" without edits keeps the photos and attachments', async ({ page }) => {
@@ -704,8 +756,8 @@ test.describe('Start research with this tree (G3)', () => {
         await expect(page.locator('.toast')).toContainText('Research version loaded.');
         await expect(card(page, 'Marie')).toBeVisible();
         expect(await media(page)).toEqual({ karel: img, petr: [att] });
-        expect(await page.evaluate(() => (Object.values(window.Strom.DataManager.getData().persons) as any[])
-            .find(p => p.firstName === 'Petr').photo)).toBe(other);
+        expect(await page.evaluate(() => window.Strom.Images.expandedData((Object.values(window.Strom.DataManager.getData().persons) as any[])
+            .find(p => p.firstName === 'Petr').photo))).toBe(other);
     });
 
     test('the research dropped a person with a photo: never silently, a dialog warns', async ({ page }) => {
@@ -857,9 +909,9 @@ test.describe('Start research with this tree (G3)', () => {
                 await dialog.locator('#research-adopt-confirm').click();
                 await expect.poll(() => calls.posted.length).toBe(1);
                 expect(calls.posted[0]).toContain('1 NAME Marie /Safárová/');
-                const kept = await page.evaluate(() => {
+                const kept = await page.evaluate(async () => {
                     const m = Object.values(window.Strom.DataManager.getData().persons).find(p => p.firstName === 'Marie');
-                    return { photo: (m?.photo ?? '').length, research: !!window.Strom.TreeManager.getActiveTreeMetadata()?.research };
+                    return { photo: (await window.Strom.Images.expandedData(m?.photo ?? '')).length, research: !!window.Strom.TreeManager.getActiveTreeMetadata()?.research };
                 });
                 expect(kept).toEqual({ photo: photo.length, research: true });
                 // The copy in Safari is said, and that it can go once all is right here.
@@ -923,7 +975,6 @@ test.describe('Start research with this tree (G3)', () => {
         await tree.locator('#actions-tree-researchAdopt-row').click();
         await expect.poll(async () => (await launched(page))[0]).toMatch(TOKEN_RE);
         // The tree manager's row menu offers it too.
-        await page.locator('.toast-close').click();
         await page.evaluate(() => window.Strom.UI.showTreeManagerDialog());
         const row = page.locator('.tree-manager-item').first();
         await row.locator('.tree-row-menu-btn').click();
@@ -981,7 +1032,7 @@ test.describe('Where evidence is missing (tree overview, Data quality)', () => {
         // so that row is not shown.
         await expect(block.locator('.tov-ev-label')).toHaveText(['People without a source', /^Line ends ◉$/]);
         await expect(block.locator('.tov-ev-count')).toHaveText(['1 of 4', '2 of 3 ancestors']);
-        await expect(block.locator('.tov-ev-levels')).toHaveText('Evidence in the tree (● ◐ ○ on cards)');
+        await expect(block.locator('.tov-ev-levels')).toHaveText('Evidence in the tree');
 
         await block.locator('[data-kind="lineEnds"]').click();
         await expect(page.locator('#tree-overview-modal')).toHaveCount(0);

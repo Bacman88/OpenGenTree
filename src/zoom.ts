@@ -21,6 +21,27 @@ function treePillRects(): ClearRect[] {
     return out;
 }
 
+/**
+ * The bars fixed over the tree's edge: a file's banner ("Standalone file")
+ * and the focus bar ("Focused on"), above the tree in a gift's or an HTML
+ * file's app. Fitting the tree keeps its cards out from under them, as from
+ * under the pills.
+ */
+const TREE_EDGE_BARS = '#embedded-mode-banner, #focus-controls';
+
+/** The pills' and the edge bars' boxes on screen (a hidden one has none). */
+function treeCoverRects(): ClearRect[] {
+    const out = treePillRects();
+    document.querySelectorAll<HTMLElement>(TREE_EDGE_BARS).forEach(el => {
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) return;
+        const cs = getComputedStyle(el);
+        if (cs.visibility === 'hidden' || Number(cs.opacity) === 0) return;
+        out.push({ left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+    });
+    return out;
+}
+
 // Import dynamically to avoid circular dependency
 let getTreeRenderer: () => { getFocusPersonId: () => PersonId | null } | null = () => null;
 
@@ -76,8 +97,10 @@ const CONTEXT_SCALE = 0.75;
 const JUMP_TOGETHER_SCALE = 0.6;
 /** Glide of a jump to a card elsewhere in the view (ms). */
 const JUMP_GLIDE_MS = 300;
-/** Below this scale the card badges become dots and the status icons hide. */
+/** Below this scale the card badges become dots and the status mark grows to stay readable (spec 066 P4 §7). */
 const ZOOM_FAR = 0.55;
+/** Below this scale the status mark hides too: the cards are specks (spec 066 P4 §7). */
+const ZOOM_TINY = 0.3;
 /** Below this scale the research edge's stub becomes a stretch of the card's top edge. */
 const ZOOM_EDGE_BAR = 0.6;
 /** From this scale on the stub has its word (a hair under 1: a reset lands on 1 exactly). */
@@ -91,11 +114,16 @@ const ZOOM_ANIMATION_DURATION = 200; // ms
  * the wheel has been quiet this long, then it is drawn sharp again.
  */
 const WHEEL_IDLE_MS = 150;
-/** Class on #tree-canvas while it moves (drag, pinch, wheel, animation): will-change: transform. */
+/**
+ * Class on #tree-canvas while its scale changes (pinch, wheel, animation): will-change: transform.
+ * A pan (drag, one finger) moves it without the class, as the minimap does: see beginMotion.
+ */
 const MOVING_CLASS = 'is-moving';
 /** Views drawn in their own container over the (hidden) tree canvas. */
 // The welcome of an empty tree scrolls itself too (a phone held sideways is shorter than it).
-const STANDALONE_VIEW_SELECTOR = '.timeline-container, .fan-container, .map-container, #empty-state';
+// The Timeline's detail (the panel beside the axis and the larger detail, .tld) stands in
+// #tree-container beside .timeline-container and scrolls itself; so do its hover card and zoom bar.
+const STANDALONE_VIEW_SELECTOR = '.timeline-container, .fan-container, .map-container, .table-container, #empty-state, .tld, .tl-hover, .tl-fzoom';
 
 /** Keep the hover card of the person card at (x, y) hidden until the pointer leaves it. */
 function quietTooltipUntilLeave(x: number, y: number): void {
@@ -248,7 +276,7 @@ class ZoomPanClass {
             this.notifyCardPanStart();
         }
         if (!this.dragging) return;
-        this.beginMotion();
+        // A pan only moves the canvas: no layer hint (see beginMotion).
         this.tx = e.clientX - this.dragStartX;
         this.ty = e.clientY - this.dragStartY;
         this.apply();
@@ -358,7 +386,7 @@ class ZoomPanClass {
                         document.getElementById('tree-container')?.classList.add(CARD_PANNING_CLASS);
                         this.notifyCardPanStart();
                     }
-                    this.beginMotion();
+                    // A pan only moves the canvas: no layer hint (see beginMotion).
                     this.touchState.lastX = touch.clientX;
                     this.touchState.lastY = touch.clientY;
                 }
@@ -420,6 +448,7 @@ class ZoomPanClass {
         } else if (e.touches.length === 1 && this.lastPinchDistance > 0) {
             // Went from pinch to single finger - reset to pan mode
             this.lastPinchDistance = 0;
+            this.endMotion();
             const touch = e.touches[0];
             this.touchState = {
                 startTime: Date.now(),
@@ -443,20 +472,32 @@ class ZoomPanClass {
     // ==================== LAYER HINT ====================
 
     /**
-     * While the canvas moves it is its own compositor layer (will-change:
-     * transform), so dragging stays smooth. A layer kept for good is drawn
-     * once and then only scaled, which blurs the cards; at rest the hint is
-     * dropped and the browser draws the cards sharp at the current scale.
+     * While the canvas zooms it is its own compositor layer (will-change:
+     * transform), so pinch, wheel and animated zooms stay smooth. A layer kept
+     * for good is drawn once and then only scaled, which blurs the cards; at
+     * rest the hint is dropped and the browser draws the cards sharp at the
+     * current scale.
+     *
+     * A pan (mouse drag, one finger) takes no hint: it only moves the canvas,
+     * as the minimap does. As a layer of its own the canvas forced the
+     * generation labels (#gen-labels, between the lines and the cards, with a
+     * transform of their own) into a layer too, and with them every card
+     * painted over them: those cards gained and lost layers of their own as
+     * the pan went on and were drawn anew, and on a large tree they flickered
+     * (zoomed out to where the labels still show, 0.3-0.55 on a real tree).
      */
     private beginMotion(): void {
         document.getElementById('tree-canvas')?.classList.add(MOVING_CLASS);
     }
 
-    /** Drop the layer hint, unless something still moves the canvas. */
+    /** Drop the layer hint and show the scale's classes and variables, unless something still zooms the canvas. */
     private endMotion(): void {
-        if (this.dragging || this.touchState?.isPanning || this.lastPinchDistance > 0
-            || this.animationFrame !== null || this.wheelIdleTimer !== null) return;
-        document.getElementById('tree-canvas')?.classList.remove(MOVING_CLASS);
+        if (this.isZooming()) return;
+        const canvas = document.getElementById('tree-canvas');
+        if (!canvas) return;
+        canvas.classList.remove(MOVING_CLASS);
+        // The scale's classes and variables the zoom left out (see apply).
+        this.applyScaleStyle(canvas);
     }
 
     /**
@@ -662,10 +703,11 @@ class ZoomPanClass {
     }
 
     /**
-     * The scale and centre that show every card with a margin, or null when
-     * nothing is rendered. The scale is not clamped.
+     * The scale and centre that show every card with a margin, clear of the
+     * floating pills (the band between them), or null when nothing is
+     * rendered. The scale is not clamped.
      */
-    private computeFit(): { scale: number; centerX: number; centerY: number } | null {
+    private computeFit(): { scale: number; centerX: number; centerY: number; bandTop: number; bandBottom: number } | null {
         const container = document.getElementById('tree-container');
         const canvas = document.getElementById('tree-canvas');
         if (!container || !canvas) return null;
@@ -686,9 +728,32 @@ class ZoomPanClass {
 
         const treeWidth = maxX - minX + 2 * FIT_PADDING;
         const treeHeight = maxY - minY + 2 * FIT_PADDING;
-        const scale = Math.min(container.clientWidth / treeWidth, container.clientHeight / treeHeight);
+        const band = this.pillFreeBand(container);
+        const scale = Math.min(container.clientWidth / treeWidth, (band.bottom - band.top) / treeHeight);
         if (!isFinite(scale) || scale <= 0) return null;
-        return { scale, centerX: (minX + maxX) / 2, centerY: (minY + maxY) / 2 };
+        return { scale, centerX: (minX + maxX) / 2, centerY: (minY + maxY) / 2, bandTop: band.top, bandBottom: band.bottom };
+    }
+
+    /**
+     * The tree's rows free of the floating pills (the selection's or a
+     * highlighted group's, the follow pill), in the container's coordinates:
+     * a pill in the upper half (a computer, a tablet) moves the top edge
+     * below it, one in the lower half (a phone, above the bottom bar) the
+     * bottom edge above it. The bars fixed over the tree (a file's banner,
+     * the focus bar) count as pills. The whole height when none is up.
+     */
+    private pillFreeBand(container: HTMLElement): { top: number; bottom: number } {
+        const h = container.clientHeight;
+        let top = 0, bottom = h;
+        const cr = container.getBoundingClientRect();
+        for (const p of treeCoverRects()) {
+            const pTop = p.top - cr.top, pBottom = p.bottom - cr.top;
+            if (pBottom <= 0 || pTop >= h || p.right <= cr.left || p.left >= cr.left + container.clientWidth) continue;
+            if ((pTop + pBottom) / 2 < h / 2) top = Math.max(top, pBottom + PILL_CLEARANCE);
+            else bottom = Math.min(bottom, pTop - PILL_CLEARANCE);
+        }
+        // A pill taking most of the view (a tiny window): the whole height, as before.
+        return bottom - top < h / 2 ? { top: 0, bottom: h } : { top, bottom };
     }
 
     /**
@@ -726,7 +791,7 @@ class ZoomPanClass {
         // Don't zoom in too much if the tree is small
         this.scale = Math.max(FIT_MIN_SCALE, Math.min(FIT_MAX_SCALE, fit.scale));
         this.tx = container.clientWidth / 2 - fit.centerX * this.scale;
-        this.ty = container.clientHeight / 2 - fit.centerY * this.scale;
+        this.ty = (fit.bandTop + fit.bandBottom) / 2 - fit.centerY * this.scale;
 
         this.apply();
     }
@@ -1169,6 +1234,23 @@ class ZoomPanClass {
         this.settleAnimation();
     }
 
+    /** The world point in the middle of the view (what another window of the view centres on, spec 079 §1). */
+    viewCenterWorld(): { x: number; y: number } {
+        const { width, height } = this.getViewportSize();
+        return { x: (width / 2 - this.tx) / this.scale, y: (height / 2 - this.ty) / this.scale };
+    }
+
+    /**
+     * A satellite window's start (spec 079 §1): the scale and the world point
+     * in the middle of the view as the main window had them (the scale kept
+     * within this window's limits).
+     */
+    restoreView(scale: number, worldX: number, worldY: number): void {
+        this.settleAnimation();
+        this.scale = Math.max(this.zoomFloor(), Math.min(MAX_SCALE, scale));
+        this.centerOnWorldPoint(worldX, worldY);
+    }
+
     /** Center the viewport on a world-space point, keeping the current scale. */
     centerOnWorldPoint(worldX: number, worldY: number): void {
         this.settleAnimation();
@@ -1178,23 +1260,59 @@ class ZoomPanClass {
         this.apply();
     }
 
+    /**
+     * The canvas's transform, and the scale's classes and variables when no
+     * zoom is running. While one runs (a pinch, a wheel, an animated zoom or
+     * glide) only the transform changes: the scale's classes (zoom-far, …)
+     * and variables (--zoom-inv, --tree-zoom) are read by every card, and
+     * setting them restyles the whole canvas, on a large rendered family
+     * thousands of elements, frame after frame (NALEZY 3. 12.: the pinch and
+     * the +/− buttons stuttered on a phone, the pan did not). They follow
+     * once the zoom ends (endMotion), so the view at rest is as before.
+     */
     private apply(): void {
         const canvas = document.getElementById('tree-canvas');
         if (canvas) {
             // Whole-pixel pan: a fractional translate puts every card between
             // device pixels and blurs its text and borders.
             canvas.style.transform = `translate(${Math.round(this.tx)}px, ${Math.round(this.ty)}px) scale(${this.scale})`;
-            // Far out the card badges turn into dots that keep a readable size.
-            canvas.classList.toggle('zoom-far', this.scale < ZOOM_FAR);
-            // The research edge: a stretch of the top edge far out, its words from 100 %.
-            canvas.classList.toggle('zoom-edge-bar', this.scale < ZOOM_EDGE_BAR);
-            canvas.classList.toggle('zoom-edge-labels', this.scale >= ZOOM_EDGE_LABELS);
-            // The marriage-order pill: whole from 60 %, none below.
-            canvas.classList.toggle('zoom-order-hidden', this.scale < ZOOM_UNION_ORDER_HIDDEN);
-            canvas.style.setProperty('--zoom-inv', String(1 / Math.max(this.scale, 0.05)));
+            if (!this.isZooming()) this.applyScaleStyle(canvas);
             // Fonts scale naturally with CSS transform - no counter-scaling needed
         }
         for (const cb of this.changeListeners) cb();
+    }
+
+    /** A zoom runs: a pinch, a wheel not yet quiet, an animated zoom or glide. */
+    private isZooming(): boolean {
+        return this.lastPinchDistance > 0 || this.animationFrame !== null || this.wheelIdleTimer !== null;
+    }
+
+    /** The scale as the canvas showed it last (its classes and variables), null before the first. */
+    private styledScale: number | null = null;
+
+    /**
+     * How many times the scale's classes and variables were set anew (each
+     * restyles the whole canvas): read by the tests (a pinch sets them once,
+     * when it ends).
+     */
+    scaleStyleWrites = 0;
+
+    /** The scale's classes and variables on the canvas, for the current scale (nothing when they are). */
+    private applyScaleStyle(canvas: HTMLElement): void {
+        if (this.styledScale === this.scale) return;
+        this.styledScale = this.scale;
+        this.scaleStyleWrites++;
+        // Far out the card badges turn into dots that keep a readable size.
+        canvas.classList.toggle('zoom-far', this.scale < ZOOM_FAR);
+        canvas.classList.toggle('zoom-tiny', this.scale < ZOOM_TINY);
+        // The research edge: a stretch of the top edge far out, its words from 100 %.
+        canvas.classList.toggle('zoom-edge-bar', this.scale < ZOOM_EDGE_BAR);
+        canvas.classList.toggle('zoom-edge-labels', this.scale >= ZOOM_EDGE_LABELS);
+        // The marriage-order pill: whole from 60 %, none below.
+        canvas.classList.toggle('zoom-order-hidden', this.scale < ZOOM_UNION_ORDER_HIDDEN);
+        canvas.style.setProperty('--zoom-inv', String(1 / Math.max(this.scale, 0.05)));
+        // The scale itself: far out the status mark grows by 0.85 / zoom (about 10px on screen).
+        canvas.style.setProperty('--tree-zoom', String(Math.max(this.scale, 0.05)));
     }
 }
 

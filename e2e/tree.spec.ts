@@ -160,9 +160,9 @@ test('tree validation flags date inconsistencies with details', async ({ page })
     const treeId = await page.evaluate(() => window.Strom.TreeManager.getActiveTreeId());
     await page.evaluate((id) => window.Strom.UI.showTreeOverview(id, { section: 'quality' }), treeId);
     const quality = page.locator('#tree-overview-modal .tov-sec[data-section="quality"]');
-    await quality.getByRole('button', { name: 'Validation details', exact: true }).click();
+    await quality.getByRole('button', { name: 'Data issues ›', exact: true }).click();
 
-    const modal = page.locator('#tree-validation-modal');
+    const modal = page.locator('#tree-health-modal');
     await expect(modal).toBeVisible();
     // The error's group is open; the warning's group opens on a click.
     const deathGroup = modal.locator('.vq-group--error', { hasText: 'Death date is before birth' });
@@ -179,9 +179,9 @@ test('a clean tree shows the passed badge as an SVG check, never an emoji', asyn
 
     // A lone, dateless, source-free person raises no issues.
     const treeId = await page.evaluate(() => window.Strom.TreeManager.getActiveTreeId());
-    await page.evaluate((id) => window.Strom.UI.showTreeValidationDialog(id), treeId);
+    await page.evaluate((id) => window.Strom.UI.openTreeHealthReport({ treeId: id, section: 'errors' }), treeId);
 
-    const modal = page.locator('#tree-validation-modal');
+    const modal = page.locator('#tree-health-modal');
     await expect(modal).toBeVisible();
 
     // Passed state: the badge is a green circle with an inline SVG check —
@@ -214,24 +214,20 @@ test('hiding the active tree switches to a visible one; the last visible cannot 
     await expect(page.locator('.tree-switcher-btn .tree-name')).toHaveText(original);
 });
 
-test('tree manager: Close button closes; the active tree has Open too', async ({ page }) => {
+test('tree manager: Close button closes; the open tree has no Open, only its chip', async ({ page }) => {
     await openApp(page);
     await createFirstPerson(page, 'Jan', 'Novak');
     await createTree(page, 'Branch E');   // creates + switches, manager open
     const manager = page.locator('#tree-manager-modal');
     await expect(manager).toBeVisible();
 
-    // Every row offers Open — the active one included: it also just shows the
-    // tree (a missing button on the active row read as an inconsistency).
+    // The open tree is labelled by its chip at the name and offers no Open (spec 139 §8.1).
     const activeRow = manager.locator('.tree-manager-item.active');
     await expect(activeRow).toContainText('Branch E');
-    await activeRow.locator('.tree-open-btn').click();
-    await expect(manager).toBeHidden();
-    await expect(page.locator('.tree-switcher-btn .tree-name')).toHaveText('Branch E');
+    await expect(activeRow.locator('.active-badge')).toBeVisible();
+    await expect(activeRow.locator('.tree-open-btn')).toHaveCount(0);
 
     // The header × closes it (the footer Close does the same).
-    await page.evaluate(() => window.Strom.UI.showTreeManagerDialog());
-    await expect(manager).toBeVisible();
     await expect(manager.locator('.tree-manager-footer [data-dismiss]')).toHaveText('Close');
     await manager.locator('.modal-header .close-btn').click();
     await expect(manager).toBeHidden();
@@ -241,7 +237,7 @@ test('cancelling the file picker returns to the New Tree menu, not to nowhere', 
     await openApp(page);
     await createFirstPerson(page, 'Jan', 'Novak');
     await page.evaluate(() => window.Strom.UI.showTreeManagerDialog());
-    await page.locator('.tree-manager-footer .primary').click();   // New Tree
+    await page.locator('.tree-manager-footer .tree-manager-new-btn').click();   // New Tree
     const menu = page.locator('#new-tree-menu-modal');
     await expect(menu).toBeVisible();
 

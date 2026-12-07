@@ -3,8 +3,17 @@
  * see src/ui/module.ts for the composition pattern.
  */
 
+import { canvasBusy } from './canvas-busy.js';
+import { busyButtonHtml } from './busy.js';
+import { refreshWindowControls } from '../windows/window-open.js';
 import { initDialogFocus } from './dialog-focus.js';
+import { renderMergeRulesSetting } from './merge-rules-settings.js';
+import { initClosedPopups } from './closed-popups.js';
+import { initSheetSlide } from './sheet-slide.js';
 import { initKeyboardAccess } from './keyboard-access.js';
+import { startAboutCoffee, stopAboutCoffee } from './about-coffee-anim.js';
+import { syncTreeLegendLift } from './legend-lift.js';
+import { syncBranchLegend, syncBranchMarkerSetting } from './branch-marker-ui.js';
 import { DataManager, auditPersonName } from '../data.js';
 import { announcedResearchLinks, researchLinksEnabled, setResearchLinksEnabled } from '../research-device.js';
 import { TreeManager } from '../tree-manager.js';
@@ -21,11 +30,14 @@ import {
     RelationContext,
     StromData,
     TreeId,
-    LAST_FOCUSED,
     LastFocusedMarker
 } from '../types.js';
+import { LAST_FOCUSED } from '../model-values.js';
 import { strings, getCurrentLanguage } from '../strings.js';
-import { aboutUsersGroupLink, aboutChangelogLink, changelogIsBeta } from '../about-links.js';
+import { CARD_STATUS_CLASSES } from '../reliability.js';
+import { cardStatusLegendLabel, statusMarkHtml } from './fact-status.js';
+import { storyFoldHtml } from '../card-signals.js';
+import { aboutUsersGroupLink, aboutChangelogLink, changelogIsBeta, aboutAuthorXLink, shareStrom, shareStromUrl, isDesktopAppWindow, learnGuideUrl } from '../about-links.js';
 import { parseGedcom, convertToStrom, GedcomConversionResult } from '../ged-parser.js';
 import {
     validateJsonImport,
@@ -39,7 +51,9 @@ import {
 import { PersonPicker } from '../person-picker.js';
 import { AppExporter } from '../export.js';
 import { SettingsManager } from '../settings.js';
-import { ThemeMode, LanguageSetting, AppMode, AuditLog, APP_VERSION, ViewMode, STANDALONE_VIEWS, SurnameDisplay } from '../types.js';
+import { ThemeMode, LanguageSetting, AppMode, AuditLog, ViewMode, SurnameDisplay } from '../types.js';
+import { STANDALONE_VIEWS } from '../model-values.js';
+import { APP_VERSION } from '../version.js';
 import { CryptoSession, isEncrypted, encrypt, decrypt, EncryptedData } from '../crypto.js';
 import { validateTreeData, ValidationResult as TreeValidationResult, ValidationIssue } from '../validation.js';
 import * as CrossTree from '../cross-tree.js';
@@ -47,29 +61,25 @@ import { AuditLogManager } from '../audit-log.js';
 import { uiModule } from './module.js';
 import { yearOf } from '../dates.js';
 import { twoFiguresSvg } from '../icons.js';
-import { shownNameOrEmpty, nameHtml } from '../person-name.js';
+import { shownNameOrEmpty, nameHtml, surnameDisplay, titlesShown } from '../person-name.js';
 import { forgetCardTypeCopy } from './card-fields-ui.js';
-import { setResearchOpenLabel } from './research-open-mark.js';
+import { showToast as showToastNow, putToast as putToastNow, showProgressToast as showProgressToastNow, type ToastOptions, type ToastHandle, type LongOpts, type ProgressStep, type ProgressToastHandle } from './toast.js';
+import { helpMark, setHelpMarkTopic } from './help-mark.js';
+import { HELP_TOPICS, type HelpTopic } from '../help/topics.js';
+import { openHelp } from './help-ui.js';
+import { fanStylePreviewSvg } from '../fan-look.js';
+import { FAN_STYLES } from '../fan-colors.js';
 import { syncControlBlock } from './minimap.js';
 import { addLender, cancelWaiting, removeLender, watchToasts, whenFree } from '../toast-slot.js';
+import { defaultFocusKey, focusDefaultPerson, isDefaultFocusContext, updateDefaultFocusButtons } from './default-focus.js';
+import { syncMergeHold } from '../merge/research-hold.js';
+import { inDeviceMode } from './device-mode-ui.js';
+import { guardEdit } from './browse-mode-ui.js';
 
 
-/** How a message shows (UI.showToast). */
-interface ToastOptions {
-    title?: string;
-    spinner?: boolean;
-    closable?: boolean;
-    kind?: string;
-    /** `research`: it opens the research (its mark at the end, §6). */
-    /** `research`: the action opens the research's terminal (its mark); `ai`: an agent works there too. */
-    action?: { label: string; run: () => void; research?: boolean; ai?: boolean };
-    hold?: boolean;
-    /** A notice to be read: it stands 3 s at least before a newer toast takes its place (round 7 §53). */
-    notice?: boolean;
-    /** A dialog's footer (selector) the toast stands above while it is on the screen: shown over a
-     *  dialog, the toast must not cover the dialog's action buttons. */
-    clearOf?: string;
-}
+
+/** Dialog backdrops: a click on one closes its dialog (their own handlers, the info dialogs' below). */
+const BACKDROP = '.modal-overlay, .bottom-sheet-overlay';
 
 /** The sample name under Settings > Surname display (no titles shown). */
 const SURNAME_SAMPLE = { firstName: 'Marie', lastName: 'Dvořáková', marriedSurname: 'Nováková' };
@@ -86,8 +96,10 @@ export const miscMethods = uiModule({
             versionEl.textContent = APP_VERSION;
         }
 
-        // What's new: the changelog in the UI language at this version's
-        // section, on the beta branch for a beta build (see about-links.ts).
+        // What's new: the same dialog as after an update (its "All changes"
+        // leads on to GitHub). A version without notes in the UI language:
+        // the changelog in that language at this version's section, on the
+        // beta branch for a beta build (see about-links.ts).
         const changelogEl = modal.querySelector<HTMLAnchorElement>('#about-changelog');
         if (changelogEl) {
             const changelog = aboutChangelogLink(getCurrentLanguage(), APP_VERSION,
@@ -95,7 +107,25 @@ export const miscMethods = uiModule({
             changelogEl.href = changelog.href;
             changelogEl.target = changelog.target;
             changelogEl.rel = changelog.rel;
-            changelogEl.textContent = changelog.label;
+            const inApp = this.hasAppReleaseNotes();
+            changelogEl.textContent = inApp ? strings.releaseNotes.title : changelog.label;
+            changelogEl.dataset.opens = inApp ? 'dialog' : 'web';
+            if (inApp) changelogEl.setAttribute('aria-haspopup', 'dialog');
+            else changelogEl.removeAttribute('aria-haspopup');
+            changelogEl.onclick = inApp ? (e) => {
+                e.preventDefault();
+                this.showAboutWhatsNew();
+            } : null;
+        }
+
+        // The author on X: a web page in a new tab, in every language.
+        const authorXEl = modal.querySelector<HTMLAnchorElement>('#about-author-x');
+        if (authorXEl) {
+            const x = aboutAuthorXLink(getCurrentLanguage());
+            authorXEl.href = x.href;
+            authorXEl.target = x.target;
+            authorXEl.rel = x.rel;
+            authorXEl.textContent = x.label;
         }
 
         // The users' group: a row of its own under the source link, only in the
@@ -121,6 +151,8 @@ export const miscMethods = uiModule({
         this.updateAboutStats();
 
         modal.classList.add('active');
+        // A small surprise on the coffee button, a moment after opening.
+        startAboutCoffee();
     },
 
     updateAboutStats(): void {
@@ -266,16 +298,34 @@ export const miscMethods = uiModule({
     },
 
     closeAboutDialog(): void {
+        stopAboutCoffee();
         document.getElementById('about-modal')?.classList.remove('active');
     },
 
+    /**
+     * "Share Strom" in About: the system share sheet with the website in the UI
+     * language, or a copy of its address with a short notice. A cancelled sheet
+     * shows nothing; where neither works, the notice carries the address. The
+     * notice stands over the open dialog, clear of its Close button.
+     */
+    async shareStromFromAbout(): Promise<void> {
+        const lang = getCurrentLanguage();
+        const outcome = await shareStrom(lang, navigator, 'Strom', { appWindow: isDesktopAppWindow(window) });
+        const opts = { kind: 'about-share', clearOf: '#about-modal.active .about-footer' };
+        if (outcome === 'copied') this.showToast(strings.about.shareCopied, 3000, opts);
+        else if (outcome === 'failed') this.showToast(shareStromUrl(lang), 10000, opts);
+    },
+
     // ---- SETTINGS DIALOG ----
-    showSettingsDialog(): void {
+    /** Settings; `section` 'fan': scrolled to the fan's group (the Appearance panel's link, spec 118 §10). */
+    showSettingsDialog(section?: 'fan' | 'privacy'): void {
         const modal = document.getElementById('settings-modal');
         if (!modal) return;
         // A fresh opening (not a redraw while open, as on a language change): no
         // notice of a preset taken over as Custom is left from the last time.
         if (!modal.classList.contains('active')) forgetCardTypeCopy();
+        // View mode for the open tree (spec 153 §8): its state and the tree's name.
+        this.syncBrowseSettingRow();
 
         // Set current theme selection
         const currentTheme = SettingsManager.getTheme();
@@ -350,13 +400,17 @@ export const miscMethods = uiModule({
         this.renderResearchEdgeSettings();
         const kekuleToggle = document.getElementById('fan-kekule-toggle') as HTMLInputElement | null;
         if (kekuleToggle) kekuleToggle.checked = SettingsManager.isFanKekuleEnabled();
+        this.syncFanDefaultSetting();
         const titlesToggle = document.getElementById('show-titles-toggle') as HTMLInputElement | null;
-        if (titlesToggle) titlesToggle.checked = SettingsManager.isShowTitles();
+        // As names show now: an open tree from someone else's file by its author's (spec 166 C23).
+        if (titlesToggle) titlesToggle.checked = titlesShown();
+        const relCardToggle = document.getElementById('reliability-card-toggle') as HTMLInputElement | null;
+        if (relCardToggle) relCardToggle.checked = SettingsManager.isReliabilityCardEnabled();
         this.syncSurnameDisplaySetting();
-        const crossTreeToggle = document.getElementById('cross-tree-badges-toggle') as HTMLInputElement | null;
-        if (crossTreeToggle) crossTreeToggle.checked = SettingsManager.isCrossTreeBadgesEnabled();
-        const branchColorsToggle = document.getElementById('branch-colors-toggle') as HTMLInputElement | null;
-        if (branchColorsToggle) branchColorsToggle.checked = SettingsManager.isBranchColorsEnabled();
+        this.syncTreeSpacingSetting();
+        // The previews draw with the tag's letters of the language (also before a tree is drawn).
+        this.applyBranchMarkerAttrs();
+        syncBranchMarkerSetting(SettingsManager.getBranchMarker(), SettingsManager.isBranchTintOn());
         const descFamiliesToggle = document.getElementById('descendants-families-default-toggle') as HTMLInputElement | null;
         if (descFamiliesToggle) descFamiliesToggle.checked = SettingsManager.isDescendantsFullFamiliesDefault();
 
@@ -371,14 +425,54 @@ export const miscMethods = uiModule({
 
         const importImagesToggle = document.getElementById('import-images-toggle') as HTMLInputElement | null;
         if (importImagesToggle) importImagesToggle.checked = SettingsManager.isImportImages();
+        const webPhotos = SettingsManager.getOutputWebPhotos();
+        document.querySelectorAll<HTMLInputElement>('input[name="output-web-photos"]').forEach(r => { r.checked = r.value === webPhotos; });
+        const houseLocation = SettingsManager.isOutputHouseLocation() ? 'show' : 'hide';
+        document.querySelectorAll<HTMLInputElement>('input[name="output-house-location"]').forEach(r => { r.checked = r.value === houseLocation; });
+        const outputPrivacy = SettingsManager.getOutputPrivacy();
+        document.querySelectorAll<HTMLInputElement>('input[name="output-privacy"]').forEach(r => { r.checked = r.value === outputPrivacy; });
+        // The help mark of the row (spec 151 §10): made once, named again in the language of the day.
+        const privacyHead = document.querySelector<HTMLElement>('#output-privacy-setting .pv-h');
+        const privacyMark = privacyHead?.querySelector<HTMLButtonElement>(':scope > .help-mark');
+        if (privacyMark) setHelpMarkTopic(privacyMark, 'privacy');
+        else privacyHead?.append(helpMark('privacy'));
+        renderMergeRulesSetting();
         const advancedToggle = document.getElementById('advanced-fields-toggle') as HTMLInputElement | null;
         if (advancedToggle) advancedToggle.checked = SettingsManager.isAdvancedFields();
 
         this.syncSettingsDependents();
         this.renderHistorySettings(true);
         this.syncExperimentsGroup();
+        this.renderResearchFollowSettings();
+        this.renderResearchLiveSettings();
         modal.classList.add('active');
         this.fitSurnameDisplaySetting();
+        if (section === 'fan') document.getElementById('settings-group-fan')?.scrollIntoView({ block: 'start' });
+        // From the block of an output (spec 151 §1): the row of the protection of the living, its checked mode focused.
+        if (section === 'privacy') {
+            const row = document.getElementById('output-privacy-setting');
+            row?.scrollIntoView({ block: 'center' });
+            row?.querySelector<HTMLInputElement>('input[type="radio"]:checked')?.focus({ preventScroll: true });
+        }
+    },
+
+    /**
+     * Settings › Fan (spec 118 §10): the default look's choices as the device
+     * keeps them, each style's row with its small fan (drawn once).
+     */
+    syncFanDefaultSetting(): void {
+        const look = TreeRenderer.getFanLookDefault();
+        document.querySelectorAll<HTMLElement>('#settings-modal [data-fan-style-prev]').forEach(el => {
+            const style = FAN_STYLES.find(s => s === el.dataset.fanStylePrev);
+            if (style && !el.firstElementChild) el.innerHTML = fanStylePreviewSvg(style);
+        });
+        const check = (name: string, value: string) => document.querySelectorAll<HTMLInputElement>(`#settings-modal input[name="${name}"]`)
+            .forEach(radio => { radio.checked = radio.value === value; });
+        check('fan-default-style', look.style);
+        check('fan-default-scope', look.rodScope);
+        check('fan-default-content', look.content);
+        const portraits = document.getElementById('fan-default-portraits') as HTMLInputElement | null;
+        if (portraits) portraits.checked = look.portraits;
     },
 
     /** Experimental features: the group shows only while it has a row (none at the moment). */
@@ -389,7 +483,7 @@ export const miscMethods = uiModule({
 
     /** Surname display: the checked option and the name samples. */
     syncSurnameDisplaySetting(): void {
-        const current = SettingsManager.getSurnameDisplay();
+        const current = surnameDisplay();
         document.querySelectorAll<HTMLInputElement>('input[name="surname-display"]').forEach(radio => {
             radio.checked = radio.value === current;
         });
@@ -398,6 +492,20 @@ export const miscMethods = uiModule({
         });
         const shared = document.getElementById('surname-display-sample');
         if (shared) shared.innerHTML = nameHtml(SURNAME_SAMPLE, { display: current });
+    },
+
+    /**
+     * Spacing (Settings > Person card): the checked option, and the hint
+     * about the Compact card while another type is chosen (spec 069 §5; the
+     * stylesheet shows it only on a small screen).
+     */
+    syncTreeSpacingSetting(): void {
+        const current = SettingsManager.getTreeSpacing();
+        document.querySelectorAll<HTMLInputElement>('input[name="tree-spacing"]').forEach(radio => {
+            radio.checked = radio.value === current;
+        });
+        const hint = document.getElementById('tree-spacing-hint');
+        if (hint) hint.hidden = SettingsManager.getCardDensity() === 'compact';
     },
 
     /**
@@ -454,7 +562,27 @@ export const miscMethods = uiModule({
     // ==================== DISPLAY VIEW MODE (family / descendants) ====================
 
     setDisplayViewMode(mode: ViewMode): void {
-        TreeRenderer.setViewMode(mode); // re-renders + calls updateViewModeUI
+        // A phone's Research screen (spec 094 §7): a view is the tree's, opened from the screen first.
+        if (this.phoneResearchActive()) {
+            void this.phoneOpenTree({ view: mode });
+            return;
+        }
+        // The Research overview open without following closes with a switch, as by its ⤡.
+        const from = TreeRenderer.getViewMode();
+        if (mode === from) return;
+        this.researchOverviewViewSwitched();
+        // C5, §8: the view laid out anew under the canvas overlay ("Calculating the layout…" past 120 ms).
+        // The mode is the new one at once; the overlay painted before the layout.
+        void canvasBusy(ready => TreeRenderer.setViewMode(mode, ready), {
+            stateFirst: true, label: mode === 'map' ? strings.busy.mapCalc : strings.busy.layout,
+        }); // re-renders + calls updateViewModeUI
+        // The bars, the classes of the view and what is fitted to them in the first frame, before the layout (1101).
+        this.updateViewModeUI();
+        if (from === 'fan' || from === 'table') {
+            // The chrome of the view now; the followed research's card placed again for it (1101).
+            document.body.dataset.viewMode = mode;
+            this.placeLivePanel?.();
+        }
     },
 
     exitDescendantsView(): void {
@@ -467,25 +595,33 @@ export const miscMethods = uiModule({
         // reliable beat to keep the toolbar Undo/Redo state honest.
         this.refreshUndoRedoToolbar();
         const mode = TreeRenderer.getViewMode();
-        // The family line's choice (spec 039 §1.5): hidden on the timeline and the map.
-        this.syncRodPickerHost();
+        // Away from the Table view its rows kept in place after an edit are sorted again next time (§10.3).
+        if (mode !== 'table') this.forgetTableOrder();
+        // The window's selection choice (spec 098 §2): hidden on the timeline, the map and the table.
+        this.syncSelectionPickerHost();
+        // The pill's "Hide others" in the Fan only for a selection of ancestors (§11b).
+        this.syncEvidencePillHide();
         // Mobile CSS hides the focus bar under the descendants badge.
         document.body.classList.toggle('descendants-view', mode === 'descendants');
         // Standalone views (map/timeline/fan) have their own top-left controls;
         // the tree focus chip does not apply there and must not overlap them.
         document.body.classList.toggle('standalone-view',
-            mode === 'map' || mode === 'timeline' || mode === 'fan');
+            mode === 'map' || mode === 'timeline' || mode === 'fan' || mode === 'table');
         // The map's bottom bars lift the toasts and offers (index.html).
         document.body.classList.toggle('map-view', mode === 'map');
-        for (const m of ['family', 'descendants', 'timeline', 'fan', 'map']) {
+        for (const m of ['family', 'descendants', 'timeline', 'fan', 'map', 'table']) {
             document.getElementById(`view-mode-${m}`)?.classList.toggle('active', mode === m);
         }
-        // Mobile bottom bar: three primary view tabs plus "More" (fan/map live
-        // in the More sheet, so More lights up while either is active).
-        document.getElementById('bb-view-family')?.classList.toggle('active', mode === 'family');
-        document.getElementById('bb-view-descendants')?.classList.toggle('active', mode === 'descendants');
-        document.getElementById('bb-view-timeline')?.classList.toggle('active', mode === 'timeline');
-        document.getElementById('bb-view-more')?.classList.toggle('active', mode === 'fan' || mode === 'map');
+        // ⧉ and its menu ("this view", the Table tab's tooltip in the language now; spec 079 §1).
+        refreshWindowControls();
+        // Mobile bottom bar: three primary view tabs plus "More" (fan, map and
+        // timeline live in the More sheet, so More lights up while one is active; spec 082 K1.1).
+        // A phone's Research screen seen: its own tab is the one marked (spec 094 §1 point 3).
+        const tree = !this.phoneResearchActive();
+        document.getElementById('bb-view-family')?.classList.toggle('active', tree && mode === 'family');
+        document.getElementById('bb-view-descendants')?.classList.toggle('active', tree && mode === 'descendants');
+        document.getElementById('bb-view-table')?.classList.toggle('active', tree && mode === 'table');
+        document.getElementById('bb-view-more')?.classList.toggle('active', tree && (mode === 'fan' || mode === 'map' || mode === 'timeline'));
 
         const badge = document.getElementById('descendants-badge');
         const text = document.getElementById('descendants-badge-text');
@@ -548,20 +684,73 @@ export const miscMethods = uiModule({
         // shown (family/descendants — not timeline, not fan).
         const cardsShown = mode === 'family' || mode === 'descendants';
         const treeLegend = document.getElementById('tree-legend');
+        // The lineage part (spec 112 §3): the signs in the cards' shape, the lines'
+        // names (numbered under R5, read from the canvas the cards were drawn on).
+        const legend = document.getElementById('branch-legend');
+        const branchShown = !!legend && cardsShown && SettingsManager.isBranchLegendEnabled()
+            && syncBranchLegend(legend, SettingsManager.getBranchMarker(),
+                !!document.getElementById('tree-canvas')?.classList.contains('branch-numbered'), SettingsManager.isBranchTintOn());
+        if (legend) legend.style.display = branchShown ? 'flex' : 'none';
         if (treeLegend) {
             const hasPersons = DataManager.getAllPersons().length > 0;
-            treeLegend.style.display = (cardsShown && hasPersons
-                && SettingsManager.isBranchLegendEnabled()) ? 'flex' : 'none';
+            const shown = cardsShown && hasPersons && SettingsManager.isBranchLegendEnabled();
+            treeLegend.style.display = shown ? 'flex' : 'none';
+            treeLegend.classList.toggle('has-branch', branchShown);
+            syncTreeLegendLift(treeLegend, shown);
         }
         // The ring of an unknown sex is explained only when such a person is in view.
         const unknownItem = document.getElementById('legend-unknown');
         if (unknownItem) {
             unknownItem.style.display = document.querySelector('#tree-canvas .person-card.unknown') ? '' : 'none';
         }
-        const legend = document.getElementById('branch-legend');
-        if (legend) {
-            legend.style.display = (cardsShown && SettingsManager.isBranchColorsEnabled()
-                && SettingsManager.isBranchLegendEnabled()) ? 'flex' : 'none';
+        if (treeLegend) {
+            this.updateLegendMarks(treeLegend);
+            this.syncTreeLegendFold(treeLegend);
+        }
+    },
+
+    /**
+     * The legend's part on the card marks (spec 066 P4 §5): only the marks the
+     * cards drawn now show (each status mark, the story's two corners, what
+     * waits, ⇄), then "What the marks mean" (the help, in the app).
+     */
+    updateLegendMarks(treeLegend: HTMLElement): void {
+        let part = treeLegend.querySelector<HTMLElement>('#legend-marks');
+        const has = (sel: string): boolean => !!document.querySelector(`#tree-canvas .person-card ${sel}`);
+        const l = strings.card.legend;
+        const rows: [string, string][] = [];
+        // The kind of each row, for the folded legend's "new mark" dot (src/ui/tree-legend.ts).
+        const kinds: string[] = [];
+        for (const cls of CARD_STATUS_CLASSES) {
+            if (has(`> .card-status-mark.${cls}`)) {
+                rows.push([statusMarkHtml({ cls, source: 'evidence', facts: [] }, { className: 'card-status-mark--inline' }), cardStatusLegendLabel(cls)]);
+                kinds.push(cls);
+            }
+        }
+        if (has('> .card-story:not(.couple):not(.draft)')) { rows.push([storyFoldHtml({ kind: 'own', final: true }, true), l.storyOwn]); kinds.push('story-own'); }
+        if (has('> .card-story:is(.couple, .draft)')) { rows.push([storyFoldHtml({ kind: 'couple', final: true }, true), l.storyOther]); kinds.push('story-other'); }
+        if (has(':is(.card-signal, .card-signal-stack)')) { rows.push(['<span class="menu-signal-glyph" aria-hidden="true">≠</span>', l.action]); kinds.push('action'); }
+        if (has('.cross-tree-badge')) { rows.push(['<span class="legend-cross" aria-hidden="true">⇄ 1</span>', l.cross]); kinds.push('cross'); }
+        treeLegend.dataset.marks = kinds.join(' ');
+        treeLegend.classList.toggle('has-marks', rows.length > 0);
+        if (rows.length === 0) { part?.remove(); return; }
+        if (!part) {
+            part = document.createElement('div');
+            part.id = 'legend-marks';
+            part.className = 'legend-marks';
+            treeLegend.appendChild(part);
+        }
+        const esc = (t: string): string => this.escapeHtml(t);
+        const html = `<div class="legend-marks-title">${esc(l.marksTitle)}</div>`
+            + rows.map(([mark, text]) => `<div class="legend-mark-row"><span class="legend-mark">${mark}</span><span>${esc(text)}</span></div>`).join('')
+            + `<button type="button" class="link-button legend-marks-help">${esc(strings.reliability.help)}</button>`;
+        // Rendered again only when it says something else (a render redraws the legend often).
+        if (part.dataset.html !== html) {
+            part.dataset.html = html;
+            part.innerHTML = html;
+            part.querySelector('.legend-marks-help')?.addEventListener('click', (e) => {
+                void openHelp(HELP_TOPICS.reliability, e.currentTarget as HTMLElement);
+            });
         }
     },
 
@@ -576,6 +765,10 @@ export const miscMethods = uiModule({
         this.updateTreeSwitcher();
         this.updateEncryptionStatus();
         this.retranslateNewerDataNotice();
+        // The toolbar's Selection choice now, with the rest of the bar: not left to the render's beat
+        // (asynchronous; a render overtaken or failed kept its old language).
+        const pick = document.getElementById('view-rod-picker');
+        if (pick && !pick.hidden && pick.querySelector('details.sp-rodpick')) this.renderSelectionPickerHost();
         TreeRenderer.render();
         // Panels drawn from code: the live research panel and its overview,
         // the research menu, the highlight pill, "Show on card".
@@ -584,6 +777,8 @@ export const miscMethods = uiModule({
         this.renderEvidencePill();
         this.renderCardSignalSettings();
         this.renderResearchEdgeSettings();
+        // A device's quiet line of the home-screen icon (spec 094 §2); the switcher's second line comes with updateTreeSwitcher.
+        this.retranslateDeviceHomeLine();
         // Settings drawn from code while open (the originals waiting, the change history's state): the new language
         // at once, not at the next opening (J4 of the language round).
         if (document.getElementById('settings-modal')?.classList.contains('active')) this.showSettingsDialog();
@@ -659,11 +854,17 @@ export const miscMethods = uiModule({
         // Central dialog focus (open → into the dialog, Tab trapped, close →
         // back to the opener) and keyboard access for click-only controls.
         initDialogFocus();
+        // Closed dialogs and menus out of the accessibility tree (after the focus
+        // watcher: focus has returned before a closed dialog is hidden).
+        initClosedPopups();
+        // A bottom sheet hits nothing while it slides in.
+        initSheetSlide();
         initKeyboardAccess();
         // Every single user mutation raises the Undo toast (bulk import/merge
         // pass silent — they have their own UI). Registered once, at startup.
-        DataManager.onMutationCommitted = (description: string) => {
-            this.showUndoToast(description);
+        DataManager.onMutationCommitted = (description, toast) => {
+            // A toast of its own (spec 095): its sentence instead of the history's entry, a note under it.
+            this.showUndoToast(toast?.text ?? description, toast?.note, !!toast);
             this.refreshUndoRedoToolbar();  // R3: keep the visible toolbar pair in sync
         };
         // R3: fires for EVERY commit, silent bulk flows included — a silent
@@ -684,7 +885,21 @@ export const miscMethods = uiModule({
         // dialog (a text selection dragged out) is not a backdrop click, and
         // overlays wiring their own backdrop handler keep it.
         let pressTarget: EventTarget | null = null;
-        document.addEventListener('pointerdown', (e) => { pressTarget = e.target; }, true);
+        let pressBackdrop: Element | null = null;
+        window.addEventListener('pointerdown', (e) => {
+            pressTarget = e.target;
+            pressBackdrop = e.target instanceof Element ? e.target.closest(BACKDROP) : null;
+        }, true);
+        // A backdrop's click counts only when the press started on the backdrop itself. A press inside the
+        // dialog released on the backdrop (a word in a field selected by dragging past the dialog's edge),
+        // or one whose element was drawn anew before the release, makes the browser fire the click on the
+        // nearest common ancestor: the backdrop. Stopped here, before every overlay's own close handler.
+        window.addEventListener('click', (e) => {
+            const t = e.target;
+            if (!e.isTrusted || !(t instanceof Element) || !t.matches(BACKDROP)) return;
+            if (pressBackdrop !== t || pressTarget === t) return;
+            e.stopImmediatePropagation();
+        }, true);
         document.addEventListener('click', (e) => {
             const overlay = e.target;
             if (!(overlay instanceof HTMLElement) || pressTarget !== overlay) return;
@@ -734,6 +949,42 @@ export const miscMethods = uiModule({
                 }
                 // The Places dialog's menu, preview and selection close one at a time first.
                 if (this.topActiveOverlay()?.id === 'places-modal' && this.placesEscape()) return;
+                // The Houses window: its menu, its glossary and its small dialogs close one at a time first.
+                if (this.housesEscape(this.topActiveOverlay()?.id)) return;
+                // The house page: its ⋯ menu, the name being written, then the page (back to the dialog under it).
+                if (this.housePageEscape(this.topActiveOverlay()?.id)) return;
+                // Change structure…: one screen back, from its options back to the dialog it was opened from.
+                if (this.topActiveOverlay()?.id === 'structure-modal' && this.isStructureDialogOpen()) {
+                    this.structureEscape();
+                    return;
+                }
+                // Give a family tree: the cover page's window over it closes first.
+                if (this.topActiveOverlay()?.id === 'gift-cover-modal' && this.giftCloseCover()) return;
+                // Give a family tree: its person choice first, then the guide (nothing made, the settings remembered).
+                if (this.topActiveOverlay()?.id === 'gift-modal' && this.isGiftTreeOpen() && !this.bottomSheet) {
+                    this.giftEscape();
+                    return;
+                }
+                // Edit the family (spec 164 §5): its person choice, then the dialog.
+                if (this.topActiveOverlay()?.id === 'family-axes-modal' && this.isFamilyAxesDialogOpen()) {
+                    this.familyAxesEscape();
+                    return;
+                }
+                // New list / Save as list: its person choice, then the dialog (over Lists of people).
+                if (this.isNewPersonListOpen() && ['person-list-new', 'person-list-save'].includes(this.topActiveOverlay()?.id ?? '')) {
+                    this.newPersonListEscape();
+                    return;
+                }
+                // Add person (to a fixed list, over Lists of people).
+                if (this.topActiveOverlay()?.id === 'person-list-add') {
+                    this.closeAddPersonsToList();
+                    return;
+                }
+                // Lists of people: an open menu, then the name being edited, then the dialog.
+                if (this.topActiveOverlay()?.id === 'person-lists-modal') {
+                    this.personListsEscape();
+                    return;
+                }
                 // The questions about places: a bulk preview closes first, then the window.
                 if (this.topActiveOverlay()?.id === 'waiting-places-modal') {
                     this.waitingPlacesEscape();
@@ -758,6 +1009,11 @@ export const miscMethods = uiModule({
                 // The one-time "What's new" card (not a modal): Escape = "Not now".
                 if (this.isWhatsNewCardOpen()) {
                     this.dismissWhatsNewCard(false);
+                    return;
+                }
+                // The "What next" card after a GEDCOM import (not a modal): Escape = Close.
+                if (this.isImportNextOpen() && !this.topActiveOverlay()) {
+                    this.closeImportNextCard();
                     return;
                 }
                 // The interactive tour takes precedence (it is not a modal).
@@ -890,6 +1146,8 @@ export const miscMethods = uiModule({
                         confirmModal.classList.remove('active');
                         return;
                     }
+                    // The image field's help closes first, the editor stays.
+                    if (this.closeSourceImageHelp()) return;
                     this.closeSourceEditor();
                     return;
                 }
@@ -934,6 +1192,25 @@ export const miscMethods = uiModule({
 
                     // Dynamic overlays (built per-open): full close removes the
                     // element + its stack entry, not just the 'active' class.
+                    if (currentDialog === 'ft-results-modal') {
+                        this.closeFtResults();
+                        return;
+                    }
+                    if (currentDialog === 'tree-stats-modal') {
+                        if (this.closeTreeStatsPopover()) return;
+                        this.dismissTreeStats();
+                        return;
+                    }
+                    if (currentDialog === 'tree-health-modal') {
+                        if (this.closeTreeHealthPop()) return;
+                        this.closeTreeHealthReport();
+                        return;
+                    }
+                    if (currentDialog === 'tree-health-dlg') {
+                        if (this.closeTreeHealthPop()) return;
+                        this.closeTreeHealthDialog();
+                        return;
+                    }
                     if (currentDialog === 'tree-overview-modal') {
                         if (this.closeTreeOverviewPopover()) return;
                         this.dismissTreeOverview();
@@ -970,12 +1247,21 @@ export const miscMethods = uiModule({
                         return;
                     }
                     // The person page: Esc closes the whole window, never a step back (spec 025).
+                    // "Order of marriages…" over the page (spec 152 §2): Esc = Cancel.
+                    if (currentDialog === 'marriage-order-modal') {
+                        this.closeMarriageOrderDialog();
+                        return;
+                    }
                     if (currentDialog === 'person-page-export-modal') {
                         this.closePersonPageExport();
                         return;
                     }
                     if (currentDialog === 'person-page-modal') {
                         this.closePersonPage();
+                        return;
+                    }
+                    if (currentDialog === 'direction-form-modal') {
+                        this.closeDirectionForm();
                         return;
                     }
                     if (currentDialog === 'research-review-modal') {
@@ -1014,6 +1300,14 @@ export const miscMethods = uiModule({
                         this.closePhoneDialog();
                         return;
                     }
+                    if (currentDialog === 'device-conn-modal') {
+                        this.closeDeviceConnection();
+                        return;
+                    }
+                    if (currentDialog === 'device-home-modal') {
+                        this.closeDeviceHomeHow();
+                        return;
+                    }
                     if (currentDialog === 'research-update-modal') {
                         this.closeResearchUpdateHelp();
                         return;
@@ -1032,6 +1326,10 @@ export const miscMethods = uiModule({
                     }
                     if (currentDialog === 'research-adopt-modal') {
                         this.cancelResearchAdoptDialog();
+                        return;
+                    }
+                    if (currentDialog === 'copy-research-modal') {
+                        this.closeCopyResearchDialog();
                         return;
                     }
                     if (currentDialog === 'research-tree-settings-modal') {
@@ -1054,12 +1352,20 @@ export const miscMethods = uiModule({
                         this.closePlacesManager();
                         return;
                     }
+                    if (currentDialog === 'house-request-modal') {
+                        this.closeHouseRequest();
+                        return;
+                    }
                     if (currentDialog === 'history-place-modal') {
                         this.closeHistoryPlaceFind();
                         return;
                     }
                     if (currentDialog === 'history-align-modal') {
                         this.closeHistoryAlign();
+                        return;
+                    }
+                    if (currentDialog === 'source-split-modal') {
+                        this.closeSourceSplit();
                         return;
                     }
                     if (currentDialog === 'history-map-modal') {
@@ -1105,6 +1411,18 @@ export const miscMethods = uiModule({
                         return;
                     }
 
+                    // The Unify dialog of a shared event: close only itself.
+                    if (currentDialog === 'shared-unify-modal') {
+                        this.closeSharedUnify();
+                        return;
+                    }
+
+                    // The shared event's person picker: close only itself.
+                    if (currentDialog === 'shared-picker-modal') {
+                        this.closeSharedPicker();
+                        return;
+                    }
+
                     // Wedding witnesses: close only itself (asking about edited
                     // rows), leaving the relationships panel underneath.
                     if (currentDialog === 'wedding-witnesses-modal') {
@@ -1126,6 +1444,8 @@ export const miscMethods = uiModule({
                             confirmModal.classList.remove('active');
                             return;
                         }
+                        // A shared-event menu open: Escape closes only the menu.
+                        if (this.closeSharedMenus()) return;
                         this.closeEventEditor();
                         return;
                     }
@@ -1179,7 +1499,8 @@ export const miscMethods = uiModule({
                 this.hideContextMenu();
                 this.closeGedcomResultDialog();
                 this.closeSaveCurrentDialog();
-                this.closeValidationDialog();
+                this.closeFileCheckDialog();
+                this.closeTreeHealthReport(false);
                 this.closePendingMergeDialog();
                 this.closeNewTreeMenu();
                 this.closeExportAllDialog();
@@ -1204,7 +1525,17 @@ export const miscMethods = uiModule({
             const activeModals = document.querySelectorAll('.modal-overlay.active');
             if (activeModals.length > 0) return;
 
-            // Alt+Left / Alt+Right: focus-history back / forward
+            // Alt+Left / Alt+Right: focus-history back / forward. Not in the
+            // Table view (T54 G14): it neither shows nor sets the diagram's
+            // focus, so its ↩ ↪ are hidden and these keys step nothing either;
+            // a text field keeps its own Alt+arrow, elsewhere the browser does
+            // not go back a page.
+            if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') && TreeRenderer.getViewMode() === 'table') {
+                const el = document.activeElement as HTMLElement | null;
+                const typing = !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
+                if (!typing) e.preventDefault();
+                return;
+            }
             if (e.altKey && e.key === 'ArrowLeft') {
                 e.preventDefault();
                 TreeRenderer.goBack();
@@ -1229,15 +1560,29 @@ export const miscMethods = uiModule({
             // view copy keeps the browser default.
             const saveMod = this.isMacPlatform() ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
             if (saveMod && !e.altKey && !e.shiftKey && (e.key === 's' || e.key === 'S')) {
-                if (DataManager.isViewMode() || DataManager.isLocked() || !DataManager.getCurrentTreeId()) return;
+                // A device of the home network has no file of its own to save into (spec 094 §3).
+                if (DataManager.isViewMode() || DataManager.isLocked() || !DataManager.getCurrentTreeId() || inDeviceMode()) return;
                 e.preventDefault();
                 this.saveTreeCopy();
                 return;
             }
 
-            // Skip shortcuts when focus is in input/textarea/select
-            const activeEl = document.activeElement;
-            if (activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT')) return;
+            // Focus the tree's default person (spec 111 §6): ⌘1 (Mac) / Ctrl+1 (elsewhere) by the
+            // key's place, also from a text field; H / h outside one. Not while held down, not over a
+            // menu or a sheet; in the map, the timeline, the table and other windows the key goes on
+            // untouched (the browser keeps ⌘1 / Ctrl+1 for its tabs there).
+            const activeEl = document.activeElement as HTMLElement | null;
+            const typing = !!activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT' || activeEl.isContentEditable);
+            if (defaultFocusKey(e, this.isMacPlatform(), typing)) {
+                if (isDefaultFocusContext() && !this.defaultFocusKeyHeld()) {
+                    e.preventDefault();
+                    if (!e.repeat) focusDefaultPerson('shortcut');
+                }
+                return;
+            }
+
+            // Skip shortcuts when focus is in a text field (also an editable element)
+            if (typing) return;
 
             // "/" focuses the toolbar search (only when not typing — the guard
             // above already returned for inputs/textareas/selects).
@@ -1264,13 +1609,22 @@ export const miscMethods = uiModule({
                 // Only where the focused card is on screen and editable: not in
                 // the read-only view mode or with locked data, not in the fan/map/timeline views
                 // (the focus person is not even visible there).
-                if (DataManager.isReadOnly()) return;
                 const viewMode = TreeRenderer.getViewMode();
+                const onCard = (viewMode === 'family' || viewMode === 'descendants') && !!TreeRenderer.getFocusPersonId();
+                // View mode (spec 153 §11): nothing is deleted, the notice says why.
+                if (onCard && DataManager.isBrowse()) { guardEdit(); return; }
+                if (DataManager.isReadOnly()) return;
                 if (viewMode !== 'family' && viewMode !== 'descendants') return;
                 const focusId = TreeRenderer.getFocusPersonId();
                 if (focusId && !DataManager.isPersonLocked(focusId)) {
                     this.confirmDelete(focusId);
                 }
+                return;
+            }
+
+            // The Timeline's own zoom (spec 128 §10): + − 0 and ← → move its years.
+            if (this.timelineZoomKey(e)) {
+                e.preventDefault();
                 return;
             }
 
@@ -1292,6 +1646,18 @@ export const miscMethods = uiModule({
                 return;
             }
         });
+    },
+
+    /**
+     * A menu, a sheet or another floating layer is open over the tree (the
+     * dialogs return earlier): the default person's shortcut waits (spec 111 §6).
+     */
+    defaultFocusKeyHeld(): boolean {
+        if (this.contextMenu || this.bottomSheet || this.crossTreeChooser || this.tourActive) return true;
+        if (TreePreview.isOpen() || TreeCompare.isOpen() || this.isResearchMenuOpen()) return true;
+        if (TreeRenderer.getFanView()?.menuOpen()) return true;
+        if (document.body.classList.contains('focus-steppers-open')) return true;
+        return !!document.querySelector('#actions-menu-dropdown.active, #tree-switcher-dropdown.active, .tree-row-menu.open, #fan-sheet:not([hidden])');
     },
 
     /**
@@ -1339,6 +1705,8 @@ export const miscMethods = uiModule({
     openDialogById(dialogId: string | undefined): void {
         if (!dialogId) return;
         document.getElementById(dialogId)?.classList.add('active');
+        // Change structure… drawn again on return: a copy or a split made meanwhile changes its options.
+        if (dialogId === 'structure-modal') this.structureRender();
     },
 
     /**
@@ -1355,18 +1723,19 @@ export const miscMethods = uiModule({
         this.dialogStack = [];
     },
 
-    // ---- VALIDATION DIALOG ----
+    // ---- FILE CHECK DIALOG ----
     /**
-     * Show validation errors/warnings dialog
-     */
-    /**
+     * A JSON file's own errors or warnings before its import (spec 091 D1):
+     * with errors "The file cannot be imported" (the list, Close), with
+     * warnings "File import" (the warnings, the images' checkbox, Cancel /
+     * Continue). The tree check of the data follows the import.
      * @param imageBytes when the file carries images: offer to leave them out
      *   (checkbox pre-set from the setting); onContinue gets the choice.
      */
-    showValidationDialog(result: ValidationResult, onContinue?: (includeImages: boolean) => void, imageBytes?: number): void {
-        const modal = document.getElementById('validation-modal');
-        const content = document.getElementById('validation-content');
-        const continueBtn = document.getElementById('validation-continue-btn');
+    showFileCheckDialog(result: ValidationResult, onContinue?: (includeImages: boolean) => void, imageBytes?: number): void {
+        const modal = document.getElementById('file-check-modal');
+        const content = document.getElementById('file-check-content');
+        const continueBtn = document.getElementById('file-check-continue-btn');
 
         if (!modal || !content || !continueBtn) return;
 
@@ -1405,7 +1774,7 @@ export const miscMethods = uiModule({
             html += `
                 <div class="import-images-row">
                     <label class="import-images-check">
-                        <input type="checkbox" id="validation-import-images"${SettingsManager.isImportImages() ? ' checked' : ''}>
+                        <input type="checkbox" id="file-check-images"${SettingsManager.isImportImages() ? ' checked' : ''}>
                         <span>${this.escapeHtml(strings.importImages.label)}</span>
                         <span class="import-images-size">${this.escapeHtml(strings.importImages.size((imageBytes / (1024 * 1024)).toFixed(1)))}</span>
                     </label>
@@ -1420,9 +1789,9 @@ export const miscMethods = uiModule({
             continueBtn.style.display = 'block';
             continueBtn.onclick = () => {
                 const include = offerImages
-                    ? (document.getElementById('validation-import-images') as HTMLInputElement | null)?.checked ?? true
+                    ? (document.getElementById('file-check-images') as HTMLInputElement | null)?.checked ?? true
                     : SettingsManager.isImportImages();
-                this.closeValidationDialog();
+                this.closeFileCheckDialog();
                 onContinue(include);
             };
         } else {
@@ -1430,15 +1799,17 @@ export const miscMethods = uiModule({
         }
         // Only errors: nothing to go on with, so "Close"; with Continue it cancels.
         const canContinue = continueBtn.style.display !== 'none';
-        const dismiss = document.getElementById('validation-dismiss');
+        const dismiss = document.getElementById('file-check-dismiss');
         if (dismiss) dismiss.textContent = canContinue ? strings.buttons.cancel : strings.buttons.close;
         modal.querySelector('.modal')?.setAttribute('data-dialog-kind', canContinue ? 'choice' : 'info');
+        const title = document.getElementById('file-check-title');
+        if (title) title.textContent = result.errors.length > 0 ? strings.validation.validationFailed : strings.validation.importFileTitle;
 
         modal.classList.add('active');
     },
 
-    closeValidationDialog(): void {
-        document.getElementById('validation-modal')?.classList.remove('active');
+    closeFileCheckDialog(): void {
+        document.getElementById('file-check-modal')?.classList.remove('active');
     },
 
     formatValidationMessage(code: string): string {
@@ -1502,6 +1873,14 @@ export const miscMethods = uiModule({
             const key = el.getAttribute('data-i18n');
             if (key) {
                 el.textContent = getString(key);
+                // A tab's label holds the width of its bold cut (src/ui/sel-css.ts).
+                if (el.classList.contains('sel-l')) el.setAttribute('data-label', el.textContent);
+                // A button whose working words are drawn with it (§1.2: its width the same at rest and working).
+                const busyKey = el.getAttribute('data-i18n-busy');
+                if (busyKey && el instanceof HTMLElement) {
+                    el.innerHTML = busyButtonHtml(this.escapeHtml(getString(key)), getString(busyKey), undefined, { own: true });
+                    if (!el.dataset.busy) el.dataset.busy = 'idle';
+                }
             }
         });
 
@@ -1529,57 +1908,36 @@ export const miscMethods = uiModule({
             }
         });
 
-        this.installFieldHints();
+        // The empty tree's link to the beginners' guide reads the guide in the app's language (spec 101 U6).
+        const learn = document.getElementById('empty-state-learn');
+        if (learn instanceof HTMLAnchorElement) learn.href = learnGuideUrl(getCurrentLanguage());
+        this.installFieldHelpMarks();
+        // ⌂'s tooltip and name are composed, not data-i18n (spec 111).
+        updateDefaultFocusButtons();
     },
 
     /**
-     * Move long field explanations off the form and behind a "?" on the label.
-     *
-     * These paragraphs run to three or four lines and sat open permanently, so
-     * on a phone a single explained field pushed the rest of the form off the
-     * screen — and the text is read once, when someone first meets the field.
-     * Pressing the "?" opens it as a popup the reader dismisses, rather than
-     * unfolding it in place: an explanation that grows the form as you read it
-     * moves the field you were about to fill in.
-     *
-     * Folded only when all three hold, so nothing useful is hidden:
-     * - the text is static (carries data-i18n) — a hint written by code, like
-     *   the birth-date estimate, is a live result and keeps showing itself;
-     * - it is long enough to be in the way (a line of date formats is quicker
-     *   to read than to open);
-     * - it has a label to hang the "?" on. A note explaining a whole section
-     *   has nowhere to attach and stays where it is.
+     * A field whose rule "How Strom works" explains carries the help mark "?"
+     * right after its label (061; the mark of 1105 §9): `label[data-help]`
+     * names its topic in HELP_TOPICS. The mark stands beside the label, never
+     * inside it (the label stays the field's name, its words free to change),
+     * in a row made once; again on a change of language it only takes the new
+     * name and title.
      */
-    installFieldHints(): void {
-        /** Below this a hint costs less to read than to open. */
-        const LONG_HINT = 80;
-
-        document.querySelectorAll('.field-hint[data-i18n]').forEach(hint => {
-            if (!(hint instanceof HTMLElement)) return;
-            const text = hint.textContent?.trim() ?? '';
-            if (text.length < LONG_HINT) return;
-
-            const group = hint.closest('.form-group');
-            const label = group?.querySelector('label');
-            if (!label || label.querySelector('.hint-toggle')) return;
-
-            hint.classList.add('is-folded');
-
-            const toggle = document.createElement('button');
-            toggle.type = 'button';
-            toggle.className = 'hint-toggle';
-            toggle.textContent = '?';
-            toggle.setAttribute('aria-label', strings.labels.showHint);
-            toggle.title = strings.labels.showHint;
-            toggle.onclick = () => {
-                // Read at click time: the language can change under us, and the
-                // hint element keeps being refreshed by initializeStrings.
-                const title = (label.cloneNode(true) as HTMLElement);
-                title.querySelector('.hint-toggle')?.remove();
-                void this.showAlert(hint.textContent?.trim() ?? '', 'info',
-                    title.textContent?.trim() || undefined);
-            };
-            label.appendChild(toggle);
+    installFieldHelpMarks(): void {
+        document.querySelectorAll<HTMLElement>('label[data-help]').forEach(label => {
+            const topic = label.dataset.help ?? '';
+            if (!Object.prototype.hasOwnProperty.call(HELP_TOPICS, topic)) return;
+            let row = label.parentElement;
+            if (!row?.classList.contains('field-label-row')) {
+                row = document.createElement('div');
+                row.className = 'field-label-row';
+                label.before(row);
+                row.append(label);
+            }
+            const mark = row.querySelector<HTMLButtonElement>(':scope > .help-mark');
+            if (mark) setHelpMarkTopic(mark, topic as HelpTopic);
+            else row.append(helpMark(topic as HelpTopic));
         });
     },
 
@@ -1615,100 +1973,18 @@ export const miscMethods = uiModule({
      * §53): a message coming sooner waits and shows then, with its full time.
      * `notice`: this message is such a toast as well (a warning to be read).
      */
-    showToast(message: string, duration = 3000, opts: ToastOptions = {}): void {
-        watchToasts();
-        whenFree('message', () => this.putToast(message, duration, opts));
+    showToast(message: string, duration = 3000, opts: ToastOptions = {}): ToastHandle {
+        return showToastNow(message, duration, opts);
     },
 
     /** Put the message on the screen now (showToast, its turn come). */
     putToast(message: string, duration: number, opts: ToastOptions): void {
-        // Remove existing toast
-        const existing = document.querySelector('.toast');
-        if (existing) existing.remove();
+        putToastNow(message, duration, opts);
+    },
 
-        const toast = document.createElement('div');
-        toast.className = opts.title || opts.spinner ? 'toast toast--rich' : 'toast';
-        toast.setAttribute('role', 'status');
-        if (opts.kind) toast.dataset.kind = opts.kind;
-        if (opts.notice) toast.dataset.notice = '';
-        if (opts.spinner) {
-            const spin = document.createElement('span');
-            spin.className = 'toast-spinner';
-            spin.setAttribute('aria-hidden', 'true');
-            toast.appendChild(spin);
-        }
-        if (opts.title) {
-            const body = document.createElement('span');
-            body.className = 'toast-body';
-            const title = document.createElement('strong');
-            title.className = 'toast-title';
-            title.textContent = opts.title;
-            body.append(title, document.createTextNode(message));
-            toast.appendChild(body);
-        } else {
-            toast.appendChild(document.createTextNode(message));
-        }
-        if (opts.action) {
-            const { label, run, research, ai } = opts.action;
-            const act = document.createElement('button');
-            act.type = 'button';
-            act.className = 'toast-action';
-            if (research) setResearchOpenLabel(act, label, { ai });
-            else act.textContent = label;
-            act.onclick = () => {
-                toast.classList.remove('show');
-                setTimeout(() => toast.remove(), 300);
-                run();
-            };
-            // In the group of actions: an "Undo" or "↩ Back" riding along joins it, the group wraps whole
-            const actions = document.createElement('span');
-            actions.className = 'toast-actions';
-            actions.appendChild(act);
-            toast.appendChild(actions);
-        }
-        if (opts.closable) {
-            const close = document.createElement('button');
-            close.type = 'button';
-            close.className = 'toast-close';
-            close.setAttribute('aria-label', strings.buttons.close);
-            close.innerHTML = '&times;';
-            close.onclick = () => {
-                toast.classList.remove('show');
-                setTimeout(() => toast.remove(), 300);
-            };
-            toast.classList.add('toast--closable');
-            toast.appendChild(close);
-        }
-        document.body.appendChild(toast);
-        if (opts.clearOf) {
-            const foot = document.querySelector<HTMLElement>(opts.clearOf);
-            const top = foot?.offsetParent ? foot.getBoundingClientRect().top : 0;
-            if (top > 0) toast.style.bottom = `${Math.max(0, window.innerHeight - top) + 8}px`;
-        }
-
-        // Trigger animation
-        requestAnimationFrame(() => {
-            toast.classList.add('show');
-        });
-
-        // Auto-hide; a toast with a button (its action, or "Undo" / "↩ Back" riding
-        // in it) stays while the keyboard is on it (reached with Tab) and goes
-        // once focus leaves (`hold`: also under the pointer).
-        if (!Number.isFinite(duration)) return;
-        const hide = (): void => {
-            if (toast.isConnected && toast.contains(document.activeElement)) {
-                toast.addEventListener('focusout', () => setTimeout(hide, 0), { once: true });
-                return;
-            }
-            // `hold`: it also stays while the pointer is on it.
-            if (opts.hold && toast.isConnected && toast.matches(':hover')) {
-                toast.addEventListener('mouseleave', () => setTimeout(hide, 1000), { once: true });
-                return;
-            }
-            toast.classList.remove('show');
-            setTimeout(() => toast.remove(), 300);
-        };
-        setTimeout(hide, duration);
+    /** The progress toast of a long action (waiting buttons §2.1). */
+    showProgressToast(opts: LongOpts, first?: ProgressStep): ProgressToastHandle {
+        return showProgressToastNow(opts, first);
     },
 
     // ---- UNDO TOAST ----
@@ -1744,23 +2020,43 @@ export const miscMethods = uiModule({
      * the message runs its own time. A message gone sooner gives the pill
      * back for the time left.
      */
-    showUndoToast(description: string): void {
+    showUndoToast(description: string, note?: string, ownToast = false): void {
         // A newer pill replaces the one standing at once (its "Undo" would undo the newer change);
         // over another toast to be read it waits for that toast's 3 s (round 7 §53)
         this.dismissUndoToast();
-        whenFree('undo', () => this.putUndoToast(description));
+        // A toast of its own made in a dialog (a citation's chip, the source viewer's citation bar):
+        // it stands over the dialog (any other pill waits for the dialogs to close, as before).
+        // Made in the materials viewer or a materials dialog (spec 102 §3's "×"): over them too.
+        const overDialog = ownToast && document.querySelector('.modal-overlay.active') !== null;
+        const overViewer = ownToast && document.querySelector('#attachment-overlay.active, .mdlg-overlay') !== null;
+        whenFree('undo', () => this.putUndoToast(description, note, overDialog, overViewer));
     },
 
-    /** Put the undo pill on the screen now (showUndoToast, its turn come). */
-    putUndoToast(description: string): void {
+    /**
+     * Put the undo pill on the screen now (showUndoToast, its turn come).
+     * `note`: a second sentence under it (the pill wraps, stands 10 s);
+     * `overDialog`: the change was made in a dialog, the pill stands over it
+     * so its "Undo" can be clicked there (spec 095 §2, §3); `overViewer`: the
+     * same over the image viewer and the materials dialogs (spec 102 §3).
+     */
+    putUndoToast(description: string, note?: string, overDialog = false, overViewer = false): void {
         const el = document.createElement('div');
         el.className = 'undo-toast';
+        if (note) el.classList.add('undo-toast-roomy');
+        if (overDialog) el.classList.add('undo-toast-over-dialog');
+        if (overViewer) el.classList.add('undo-toast-over-viewer');
         el.setAttribute('role', 'status');
         el.setAttribute('aria-live', 'polite');
 
         const msg = document.createElement('span');
         msg.className = 'undo-toast-msg';
         msg.textContent = description;
+        if (note) {
+            const small = document.createElement('small');
+            small.className = 'undo-toast-note';
+            small.textContent = note;
+            msg.appendChild(small);
+        }
 
         const btn = document.createElement('button');
         btn.type = 'button';
@@ -1783,7 +2079,7 @@ export const miscMethods = uiModule({
         this.undoToastEl = el;
 
         // Countdown with hover-to-pause: track the time left, re-arm on leave.
-        let remaining = 6000;
+        let remaining = note ? 10000 : 6000;
         let startedAt = Date.now();
         const clear = () => {
             if (this.undoToastTimer) { clearTimeout(this.undoToastTimer); this.undoToastTimer = null; }
@@ -1835,36 +2131,48 @@ export const miscMethods = uiModule({
      */
     performUndo(): void {
         this.dismissUndoToast();
-        // A locked tree is read-only: say why nothing happens (review S21).
-        if (DataManager.isTreeLocked() && !DataManager.isViewMode() && DataManager.canUndo()) {
+        // View mode (spec 153 §11): no step back, the notice with Edit (keys, the sheet, a satellite's forwarded step).
+        if (!guardEdit()) return;
+        // A locked tree is read-only: say why nothing happens (review S21); a list's step
+        // while following a research goes (N2).
+        if (DataManager.undoLocked('undo') && !DataManager.isViewMode() && DataManager.canUndo()) {
             this.showToast(strings.storageSafety.treeLocked);
             return;
         }
         const result = DataManager.undo();
         if (!result) return;
+        syncMergeHold(DataManager.getCurrentTreeId()!, DataManager.getData());   // a merge undone or back (spec 134 §11)
         void TreeRenderer.renderAsync();
         // Undo can add/remove/rename people — the picker's cached list too.
         this.refreshSearch();
         this.refreshUndoRedoToolbar();  // R3
         this.materialsTreeChanged();    // attachments brought back or gone again
         this.placesManagerTreeChanged();
+        this.housesWindowTreeChanged();
+        this.sourceSplitTreeChanged();  // the Sources manager's lines, an open split dialog
+        this.citationsTreeChanged();    // an open source viewer's citation bar (spec 095 R9)
         this.showToast(strings.undo.undone(result.description), 3000, { kind: 'undo-result' });
     },
 
     /** Replay the last undone mutation. Symmetric to performUndo(). */
     performRedo(): void {
         this.dismissUndoToast();
-        if (DataManager.isTreeLocked() && !DataManager.isViewMode() && DataManager.canRedo()) {
+        if (!guardEdit()) return;
+        if (DataManager.undoLocked('redo') && !DataManager.isViewMode() && DataManager.canRedo()) {
             this.showToast(strings.storageSafety.treeLocked);
             return;
         }
         const result = DataManager.redo();
         if (!result) return;
+        syncMergeHold(DataManager.getCurrentTreeId()!, DataManager.getData());   // a merge undone or back (spec 134 §11)
         void TreeRenderer.renderAsync();
         this.refreshSearch();
         this.refreshUndoRedoToolbar();  // R3
         this.materialsTreeChanged();
         this.placesManagerTreeChanged();
+        this.housesWindowTreeChanged();
+        this.sourceSplitTreeChanged();  // the Sources manager's lines, an open split dialog
+        this.citationsTreeChanged();
         this.showToast(strings.undo.redone(result.description), 3000, { kind: 'undo-result' });
     },
 

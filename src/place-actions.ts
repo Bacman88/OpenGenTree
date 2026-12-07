@@ -24,6 +24,11 @@ export interface MapBarInput {
     access: PlacesResearchAccess;
     /** Places the research waits to have confirmed. */
     confirm: number;
+    /**
+     * Of the places without a location, those the research could look up (no
+     * location or not identified; not queued, worked on or waiting for an answer).
+     */
+    look: number;
 }
 
 export interface MapBarState {
@@ -34,15 +39,18 @@ export interface MapBarState {
 }
 
 /**
- * The bar's actions. Before the map's lookup: look them up on the map and
- * Places. After it, with places it did not find: Look up in the research
- * (the research here), "? N to confirm" (any research), Places.
+ * The bar's actions. Before the map's lookup: look them up on the map, in the
+ * research (spec 058) and Places. After it, with places it did not find: Look
+ * up in the research, "? N to confirm", Places. The research's step stands
+ * with any research that has places to look up; where its steps do not go
+ * (another computer, a phone, an older research) it says where they go.
  */
 export function mapBarState(i: MapBarInput): MapBarState {
     const after = i.missing > 0 && i.missingTried >= i.missing;
-    if (!after) return { after, actions: i.missing > 0 ? ['geocode', 'places'] : ['places'] };
+    const research = i.access !== 'none' && i.look > 0;
+    if (!after) return { after, actions: i.missing > 0 ? ['geocode', ...(research ? ['research' as const] : []), 'places'] : ['places'] };
     const actions: MapBarAction[] = [];
-    if (i.access === 'ok') actions.push('research');
+    if (research) actions.push('research');
     if (i.access !== 'none' && i.confirm > 0) actions.push('confirm');
     actions.push('places');
     return { after, actions };
@@ -76,7 +84,7 @@ export function mapBubbleResearch(id: PlaceIdentity, access: PlacesResearchAcces
 
 // ==================== PERSON CARD ====================
 
-export type PlaceMenuAction = 'answer' | 'find' | 'look' | 'lookAgain' | 'unqueue' | 'places';
+export type PlaceMenuAction = 'answer' | 'find' | 'look' | 'lookAgain' | 'unqueue' | 'places' | 'house';
 
 export interface PlaceMenuItem {
     action: PlaceMenuAction;
@@ -100,10 +108,10 @@ export function placeMenuBadge(id: PlaceIdentity): boolean {
 
 /**
  * The menu of a place without a location on the person card (§8), by its
- * state. The research's steps only with the research here; any other research access
+ * state; `house`: the row's event is at a house of the tree (its history item last). The research's steps only with the research here; any other research access
  * says where they go instead (not for a place waiting for an answer).
  */
-export function placeMenu(id: PlaceIdentity, access: PlacesResearchAccess): PlaceMenu {
+export function placeMenu(id: PlaceIdentity, access: PlacesResearchAccess, house = false): PlaceMenu {
     const res = access === 'ok';
     const item = (action: PlaceMenuAction, primary = false): PlaceMenuItem =>
         ({ action, primary, research: action === 'look' || action === 'lookAgain' || action === 'unqueue' });
@@ -128,5 +136,7 @@ export function placeMenu(id: PlaceIdentity, access: PlacesResearchAccess): Plac
             researchStep = true;
             items = res ? [item('find', true), item('look'), item('places')] : [item('find', true), item('places')];
     }
+    // The event's house of the tree (spec 030 §5): its history, last.
+    if (house) items.push(item('house'));
     return { items, note: researchStep && !res && access !== 'none' };
 }

@@ -8,13 +8,31 @@
  * in src/ui/research-ui.ts. Nothing here touches the DOM or storage.
  */
 
-import { StromData, Person, PersonId, PartnershipId, Partnership, ResearchLink, Source, APP_VERSION, isPrimaryName, PlaceRecordBy } from './types.js';
+import { keepPersonListData } from './person-lists-data.js';
+import { StromData, Person, PersonId, PartnershipId, Partnership, ResearchLink, Source, PlaceRecordBy, LifeEvent, EventRoleAt, PortraitSource, Attachment, MediaPlace } from './types.js';
+import { isPrimaryName } from './model-values.js';
+import { APP_VERSION } from './version.js';
+import { allMedia, isPersonPlace, personMedia, personMediaIndex, placePersonId, samePlace } from './media.js';
+import { eventIsShareable, eventValueIsOnTag } from './events.js';
+import { SUPPORTED_LANGUAGES, getStringsForLang } from './strings.js';
 import { withoutConvertedStandIns, isPurePlaceholder } from './single-parent.js';
 import { carryOverTreeDecisions, withRejectionDetails } from './quality-dismiss.js';
 import { keepPlaceOrigins, placesWithoutMeta, isPlaceRecordId, cleanCoords } from './place-records.js';
 import { PhoneSummary, sanitizePhoneSummary } from './phone.js';
 import { ReadAccepts, LiveRead, READ_FEATURE, sanitizeReadAccepts, sanitizeReads } from './research-read.js';
+import { readAgainSaid, waitingProposalsSaid, type ReadSourceProposal, type ReadSourceState } from './research-read-task.js';
+import { READ_CHOICES_NOW_FEATURE, READ_CHOOSE_FEATURE } from './read-choices.js';
+import { verifyStatusSaid, type LiveVerifyStatus } from './research-verify.js';
+import { parseHealthStatus, type HealthStatus } from './research-health-ai.js';
+import { researchPersonRef, researchFamilyRef, personResearchRef, familyResearchRef, confirmationEdits } from './verify.js';
+import { TASKS_AUDIT_FEATURE, sanitizeWaitingAudit, type WaitingAudit } from './research-audit.js';
 import { HISTORY_KINDS, isHistoryKind, parseHistoryKindList, type HistoryKind } from './history.js';
+import { sourcePlaceKey } from './source-location.js';
+import { isImageValue, isPoolRef } from './image-ref.js';
+import { pooledImageToken } from './image-meta.js';
+import { sameImageSync, imageFinder } from './image-equal.js';
+import { graphemes } from './text-clip.js';
+import type { DeviceClient } from './device-client.js';
 
 /** `1 SOUR` value that marks a file written by Strom Research. */
 export const STROM_RESEARCH_SOURCE = 'STROM_RESEARCH';
@@ -45,7 +63,7 @@ export const RESEARCH_LINK_ACTIONS = [
     'send', 'excerpt', 'app', 'open', 'chat', 'task', 'review', 'research',
     'new', 'update', 'sessions', 'conflict', 'story', 'sync-undo', 'setup', 'live',
     'direction', 'finish', 'media', 'archive', 'seal', 'experiment', 'history', 'fixes', 'doctor', 'places',
-    'history-kinds', 'history-align',
+    'history-kinds', 'history-align', 'hypothesis', 'hypotheses', 'work', 'book', 'house',
 ] as const;
 export type ResearchLinkAction = typeof RESEARCH_LINK_ACTIONS[number];
 
@@ -67,14 +85,25 @@ export const RESEARCH_LINK_MARKS: Readonly<Record<ResearchLinkAction, ResearchAc
     // The research answers without a terminal: an excerpt or an original in the system's viewer,
     // the tree into the app (as it is now, or followed live).
     excerpt: 'none', media: 'none', app: 'none', live: 'none',
+    // A book's folder in the shared inbox opens in the system's file manager (spec 105, V7): no terminal.
+    book: 'none',
     // Its terminal: shows, asks, writes tasks for later; nothing is paid on the click.
     send: 'terminal', open: 'terminal', task: 'terminal', review: 'terminal', research: 'terminal',
     new: 'terminal', update: 'terminal', sessions: 'terminal', conflict: 'terminal', story: 'terminal',
     'sync-undo': 'terminal', setup: 'terminal', direction: 'terminal', finish: 'terminal', archive: 'terminal',
     seal: 'terminal', experiment: 'terminal', fixes: 'terminal', doctor: 'terminal',
     'history-kinds': 'terminal', 'history-align': 'terminal',
+    // A hypothesis decided (or its decision changed) by a person there; who decides them, confirmed there.
+    hypothesis: 'terminal', hypotheses: 'terminal',
     // The agent's work: a conversation, or a session the terminal starts with its estimate.
     chat: 'agent', history: 'agent', places: 'agent',
+    // Work on the queue (spec 052 §5): the terminal shows what runs and starts the agent's sessions on a yes;
+    // "Process now" after a try of the verification (`do=tasks&task=`, spec 065 K7.2) the same.
+    work: 'agent',
+    // A house's history (spec 030 §2.10): asked for, the terminal says the estimate and the agent works at once on a
+    // yes; talking a house over (`do=chat`, spec 145 T2) the agent's chat on a yes; taking one's own research over
+    // (`do=import`) only asks for its files there — `researchLinkMark` refines it.
+    house: 'agent',
 };
 
 /** What a link asks of the research besides its action (the `do=` of a task, a conflict, an experiment, a fix). */
@@ -85,18 +114,66 @@ export interface ResearchLinkMarkParams {
     fixDo?: string;
     /** `fixes`: the fix's own word that its agent reads again and costs (`paid` in the bridge's list; not in the link). */
     fixPaid?: boolean;
+    houseDo?: string;
 }
 
 /** The mark of an action of the research, by its link (see `ResearchActionMark`). */
 export function researchLinkMark(action: ResearchLinkAction, p: ResearchLinkMarkParams = {}): ResearchActionMark {
+    const own = computerLinkMark(action, p);
+    // A device of the home network (spec 094 §6): what it draws goes through the bridge, never a terminal — except
+    // the agent's work, which the gateway starts in the research's terminal on the computer (K3.15, `agent.start`):
+    // the same mark as on the computer.
+    if (deviceState) return own === 'agent' && deviceState.actions.includes(DEVICE_AGENT_START) ? 'agent' : 'none';
+    return own;
+}
+
+/** The mark of a link as the app on the computer with the research draws it. */
+function computerLinkMark(action: ResearchLinkAction, p: ResearchLinkMarkParams): ResearchActionMark {
     // A conversation about a task or a conflict is the agent's; an experiment switched off goes at once.
     if (action === 'task' && p.taskDo === 'chat') return 'agent';
     if (action === 'conflict' && p.conflictDo === 'agent') return 'agent';
     if (action === 'experiment' && p.experimentDo === 'off') return 'none';
     // A fix whose agent reads again (paid) starts its work in the terminal on a yes; its undo does not.
     if (action === 'fixes' && p.fixPaid && p.fixDo !== 'undo') return 'agent';
+    // Taking one's own research of a house over: the terminal asks for the files, no agent works on the click.
+    if (action === 'house' && p.houseDo === 'import') return 'terminal';
     return RESEARCH_LINK_MARKS[action];
 }
+
+/**
+ * Actions asked through the research's bridge, no link and no terminal (spec 065): verify a fact,
+ * a person or the tree (an AI agent works on them in the research's background), confirm a fact
+ * from the scan or take it back, stop the verification not yet begun, split the older sources'
+ * locations into fields and undo that split (spec 075 §5, no agent: the research's code), stop one
+ * run and set the most runs at once (spec 126 U10, `run.stop`, `run.limit`).
+ */
+export const RESEARCH_BRIDGE_ACTIONS = ['verify', 'verify-bulk', 'fact-confirm', 'verify-stop', 'sources-split', 'material-sort',
+    'run-stop', 'run-limit', 'house-story', 'health-run', 'health-stop', 'audit-decide', 'run-finish', 'queue-state'] as const;
+export type ResearchBridgeAction = typeof RESEARCH_BRIDGE_ACTIONS[number];
+
+/**
+ * What an action asked through the bridge carries: `none` (nothing), or `bridgeAgent` — an AI
+ * agent works without a terminal: the AI badge alone (Milan, 2 Nov 2026).
+ */
+export type ResearchBridgeMark = 'none' | 'bridgeAgent';
+
+/** The mark of each action asked through the bridge (`researchBridgeActionLabel` draws it). */
+export const RESEARCH_BRIDGE_MARKS: Readonly<Record<ResearchBridgeAction, ResearchBridgeMark>> = {
+    verify: 'bridgeAgent', 'verify-bulk': 'bridgeAgent',
+    'fact-confirm': 'none', 'verify-stop': 'none', 'sources-split': 'none',
+    // The agent proposes titles, dates and links for files in the research's background (spec 102 §13).
+    'material-sort': 'bridgeAgent',
+    // spec 126 U10: stop one run (it finishes its task, its window closes) and the most runs at once — no terminal, no new agent.
+    'run-stop': 'none', 'run-limit': 'none',
+    // spec 145 T4: the agent writes a house's story; its task goes on top of the queue, no terminal.
+    'house-story': 'bridgeAgent',
+    // spec 091 §2, Q2: the AI checks of the tree check, a task first in the queue (no terminal); stopping one and
+    // the person's decision on a finding (accepted: a task in the queue, nothing done yet) carry nothing.
+    'health-run': 'bridgeAgent', 'health-stop': 'none', 'audit-decide': 'none',
+    // spec 157 K3.3: a run ended now (the agent writes what it found, its task waits); K1.4: a task parked, dropped
+    // or woken through the bridge — no terminal, no new agent.
+    'run-finish': 'none', 'queue-state': 'none',
+};
 
 /**
  * The mark of a ready link (one the research's bridge handed over): its action and `do=` read
@@ -107,7 +184,546 @@ export function researchUrlMark(url: string): ResearchActionMark | null {
     if (!m || !(RESEARCH_LINK_ACTIONS as readonly string[]).includes(m[1])) return null;
     const action = m[1] as ResearchLinkAction;
     const what = new URLSearchParams(m[2] ?? '').get('do') ?? undefined;
-    return researchLinkMark(action, { taskDo: what, conflictDo: what, experimentDo: what, fixDo: what });
+    return researchLinkMark(action, { taskDo: what, conflictDo: what, experimentDo: what, fixDo: what, houseDo: what });
+}
+
+/**
+ * The mark of an action asked through the bridge: its own (RESEARCH_BRIDGE_MARKS); on a device (spec 094 §6) none,
+ * unless the gateway lets it ask the bridge's actions with an agent (K3.15, `agent.bridge`): then its own too.
+ */
+export function researchBridgeMark(action: ResearchBridgeAction): ResearchBridgeMark {
+    return deviceState && !deviceState.actions.includes(DEVICE_AGENT_BRIDGE) ? 'none' : RESEARCH_BRIDGE_MARKS[action];
+}
+
+// ==================== A DEVICE OF THE HOME NETWORK (spec 094 P3) ====================
+
+/**
+ * The device action (`status.device.actions`) by which the gateway lets a device start the agent's work in the
+ * research's terminal on the computer (`POST device/agent {link}`, spec 094 K3.15): only a research where an agent
+ * works (not an archive, not one waiting for the agent).
+ */
+export const DEVICE_AGENT_START = 'agent.start';
+/** The device action by which the gateway lets a device ask the bridge's actions where an agent works without a terminal (K3.15). */
+export const DEVICE_AGENT_BRIDGE = 'agent.bridge';
+/** The feature of `/status` (only with the devices on) saying the gateway knows `device/agent` (K3.15). */
+export const DEVICE_AGENT_FEATURE = 'device.agent';
+
+/**
+ * The app opened from the research's gateway on another device and paired
+ * (spec 094 P3): where it is (`origin`), the trees the pairing opens, the
+ * computer's name to show, and the device actions its status announced
+ * (`status.device.actions`). null: not a device — the app as always.
+ */
+export interface ResearchDeviceState {
+    origin: string;
+    trees: readonly string[];
+    computer: string;
+    actions: readonly string[];
+    /** How many other devices are connected now (`status.device.others`, spec 094 §9); absent: not said. */
+    others?: number;
+    /** The research's features its status announced (`/status.features`; spec 157: `device.houses`…); absent: not read yet. */
+    features?: readonly string[];
+}
+
+let deviceState: ResearchDeviceState | null = null;
+/** A page of the research's gateway, its device mode not yet confirmed or turned down (spec 094 P3). */
+let devicePage = false;
+
+/** The page may be a device of the gateway (true at start), or turned out not to be one (false). */
+export function setResearchDevicePage(on: boolean): void {
+    devicePage = on;
+}
+
+/** A page of the research's gateway (a device): never the research's own computer, even before it is confirmed. */
+export function researchDevicePage(): boolean {
+    return devicePage || deviceState !== null;
+}
+
+/** The device mode confirmed and paired (or left: null). */
+export function setResearchDeviceState(next: ResearchDeviceState | null): void {
+    deviceState = next ? { origin: next.origin, trees: [...next.trees], computer: next.computer, actions: [...next.actions],
+        ...(next.features ? { features: [...next.features] } : {}) } : null;
+    if (!next) refusedOnDevice.clear();
+}
+
+/**
+ * The device actions a status announced (`status.device.actions`), kept with the device's state, how many
+ * other devices it says are connected now (`status.device.others`; a status without it: not known), and the
+ * research's features of the same status (`/status.features`, spec 157: what the gateway carries besides the
+ * actions — `device.houses`; a status without them keeps those read before).
+ */
+export function noteResearchDeviceActions(actions: unknown, others?: unknown, features?: unknown): void {
+    if (!deviceState || !Array.isArray(actions)) return;
+    const n = typeof others === 'number' && Number.isFinite(others) && others >= 0 ? Math.min(999, Math.floor(others)) : null;
+    const { others: _was, features: had, ...rest } = deviceState;
+    const f = Array.isArray(features) ? features.filter((a): a is string => typeof a === 'string' && a.length <= 64).slice(0, 1000) : had;
+    deviceState = { ...rest, actions: actions.filter((a): a is string => typeof a === 'string'),
+        ...(n !== null ? { others: n } : {}), ...(f ? { features: f } : {}) };
+}
+
+/** The device's state, or null outside the device mode. */
+export function researchDeviceState(): ResearchDeviceState | null {
+    return deviceState;
+}
+
+/** The path under the device's own origin that stands for a tree's bridge (no token: the tunnel carries the key). */
+export const DEVICE_BRIDGE_PATH = '/__device/';
+
+/** The bridge of a tree reached through the gateway: `<origin>/__device/<tree>` (the origin: the device's own). */
+export function deviceBridgeBase(treeId: string, origin: string = deviceState?.origin ?? ''): string {
+    return `${origin.replace(/\/+$/, '')}${DEVICE_BRIDGE_PATH}${encodeURIComponent(treeId)}`;
+}
+
+/**
+ * A URL of a tree's bridge through the gateway: the tree and the bridge's path
+ * after it (`status`, `media/<sha>?thumb=1`). Only in the device mode and at
+ * the device's own origin; anything else is null.
+ */
+export function parseDeviceBridge(raw: unknown): { treeId: string; base: string; path: string } | null {
+    if (!deviceState || typeof raw !== 'string' || raw.length > 4096) return null;
+    let url: URL;
+    try {
+        url = new URL(raw, deviceState.origin);
+    } catch {
+        return null;
+    }
+    if (url.origin !== deviceState.origin || url.username || url.password || !url.pathname.startsWith(DEVICE_BRIDGE_PATH)) return null;
+    const rest = url.pathname.slice(DEVICE_BRIDGE_PATH.length);
+    const slash = rest.indexOf('/');
+    let treeId: string;
+    try {
+        treeId = decodeURIComponent(slash < 0 ? rest : rest.slice(0, slash));
+    } catch {
+        return null;
+    }
+    if (!treeId) return null;
+    return { treeId, base: deviceBridgeBase(treeId), path: (slash < 0 ? '' : rest.slice(slash + 1)) + url.search };
+}
+
+/**
+ * What a device may do besides the actions of the scheme and of the bridge
+ * (spec 094 §6): undo this one send, answer what waits, read a document with
+ * the agent, the devices, the research tools, the tree's settings in the
+ * research, a newer version loaded, a new direction or the agent's work on one,
+ * a conflict left to the agent.
+ */
+export type ResearchDeviceExtra = 'sync-undo-this' | 'waiting-answer' | 'read-document' | 'devices' | 'research-tools'
+    | 'tree-settings' | 'load-version' | 'direction-new' | 'direction-work' | 'conflict-agent'
+    // One write each, so a refusal hides only it (spec 157 K2.3): a file or a book's images answering what waits, a
+    // research's file taken over or one's own kept, a finding of the tree check fixed from What waits; the houses read,
+    // a house's history asked for, a house confirmed, a memory or files given a house, the houses' history by itself;
+    // a book's file set aside answered, a branch outside the lines and the tree outside them, a place's history looked up.
+    | 'waiting-file' | 'waiting-import' | 'waiting-fix' | 'houses-read' | 'house-request' | 'house-confirm' | 'house-material'
+    | 'houses-auto' | 'book-aside' | 'branch-mode' | 'offline-tree' | 'history-place'
+    // A file of the tree sent to the research straight (`PUT media`, not a task's): originals, a document's pages.
+    | 'media-send';
+
+export type ResearchDeviceAction = ResearchLinkAction | ResearchBridgeAction | ResearchDeviceExtra;
+
+/**
+ * §6 of spec 094: true — the device does it through the bridge, without a mark;
+ * a device action of the gateway or a feature of the research's status (spec 157: `device.houses`) — only when
+ * the status announced it; several — only when it announced each; false — only on the computer with the
+ * research (not drawn on a device).
+ */
+type DeviceRule = boolean | string | readonly string[];
+
+/** The feature of `/status` (only with the devices on) saying the gateway carries the houses (spec 157 K1.1–K1.3). */
+export const DEVICE_HOUSES_FEATURE = 'device.houses';
+
+const DEVICE_ALLOWS: Readonly<Record<ResearchDeviceAction, DeviceRule>> = {
+    // The tree's own things through the bridge: changes sent, an excerpt or an original, the tree, a book's files.
+    send: true, excerpt: true, media: true, app: true, live: true, book: true,
+    // A direction paused, ended, resumed or moved (its state through the bridge).
+    direction: true,
+    // Decided through the gateway's own paths, when it says so.
+    conflict: 'conflict.decide', hypothesis: 'hypothesis.decide', hypotheses: 'hypothesis.decide', 'sync-undo-this': 'sync.undo',
+    // Asked through the bridge without an agent.
+    'fact-confirm': true, 'verify-stop': true, 'sources-split': true, 'run-stop': true, 'waiting-answer': true,
+    // spec 157 (each drawn only with its feature: `run.finish`, `queue.state`): a run ended now, a task parked, dropped, woken.
+    'run-finish': true, 'queue-state': true,
+    // The houses through the gateway (spec 157 K1.1–K1.3): read, asked for, confirmed, given a memory or files, their
+    // story asked of the agent; the history of a house searched for and a conversation about it the agent's in the
+    // terminal (K3.15; a research of one's own taken over from files stays the computer's: `researchDeviceLinkAllows`).
+    'houses-read': DEVICE_HOUSES_FEATURE, 'house-request': DEVICE_HOUSES_FEATURE, 'house-confirm': DEVICE_HOUSES_FEATURE,
+    'house-material': DEVICE_HOUSES_FEATURE, 'house-story': DEVICE_HOUSES_FEATURE, house: [DEVICE_AGENT_START, DEVICE_HOUSES_FEATURE],
+    // The agent's work in the research's terminal on the computer, started by the gateway (K3.15 `device/agent`): the
+    // queue, a line's run or a conversation about it, a task or a conflict left to the agent, the places and a place's
+    // history searched, a paid fix. Only their agent's links: `researchDeviceLinkAllows` refines them by `do=`.
+    work: DEVICE_AGENT_START, chat: DEVICE_AGENT_START, task: DEVICE_AGENT_START, places: DEVICE_AGENT_START,
+    history: DEVICE_AGENT_START, fixes: DEVICE_AGENT_START, 'direction-work': DEVICE_AGENT_START, 'conflict-agent': DEVICE_AGENT_START,
+    // An agent through the bridge, no terminal (K3.15): verifying, sorting files, reading a record or a source.
+    verify: DEVICE_AGENT_BRIDGE, 'verify-bulk': DEVICE_AGENT_BRIDGE, 'material-sort': DEVICE_AGENT_BRIDGE,
+    // Reading a document sends its pages with `PUT media` (X-Strom-Read), which the gateway refuses (403 `media.put`)
+    // until it lets `device/media` through (spec 157 U4/U5): the computer's alone, the device says where it goes (K2.2).
+    'read-document': false,
+    // The terminal for a person, the research's settings and approvals: only on the computer.
+    open: false, review: false, research: false, new: false, update: false, sessions: false,
+    story: false, 'sync-undo': false, setup: false, finish: false, archive: false, seal: false, experiment: false,
+    doctor: false, 'history-kinds': false, 'history-align': false, 'run-limit': false,
+    // Settings and what the computer alone decides (spec 157, class a; the gateway refuses them): the houses' history
+    // by itself, the tree's mode outside the lines. Not yet a device's (spec 157 P2): a file or a book's images
+    // answering what waits, taking a research's file over or keeping one's own, a finding fixed, a book's file set
+    // aside, a branch's mode outside the lines, a place's history looked up.
+    'houses-auto': false, 'offline-tree': false, 'waiting-file': false, 'waiting-import': false, 'waiting-fix': false,
+    'book-aside': false, 'branch-mode': false, 'history-place': false, 'media-send': false,
+    // The AI checks of the tree check and the decisions on their findings (spec 091 Q9): only on the computer.
+    'health-run': false, 'health-stop': false, 'audit-decide': false,
+    devices: false, 'research-tools': false, 'tree-settings': false, 'load-version': false, 'direction-new': false,
+};
+
+/** Whether a rule holds by what the gateway announced (`actions`) and the research's features (`features`). */
+function deviceRuleHolds(rule: DeviceRule, actions: readonly string[], features: readonly string[]): boolean {
+    if (typeof rule === 'boolean') return rule;
+    const named = typeof rule === 'string' ? [rule] : rule;
+    return named.length > 0 && named.every(n => actions.includes(n) || features.includes(n));
+}
+
+/** Whether a rule starts the agent's work in the research's terminal (K3.15, `agent.start`). */
+function deviceRuleAgent(rule: DeviceRule): boolean {
+    return rule === DEVICE_AGENT_START || (Array.isArray(rule) && rule.includes(DEVICE_AGENT_START));
+}
+
+/**
+ * Whether `action` may be drawn on a device by what §6 allows, what the gateway announced (`actions`) and the
+ * research's features (`features`, spec 157).
+ */
+export function deviceAllows(action: ResearchDeviceAction, actions: readonly string[], features: readonly string[] = []): boolean {
+    return deviceRuleHolds(DEVICE_ALLOWS[action], actions, features);
+}
+
+/** Whether an action of the research is drawn here: always outside the device mode, on a device only what §6 allows. */
+export function researchDeviceAllows(action: ResearchDeviceAction): boolean {
+    // The showcase (spec 143 K4.1): what it does not show is hidden as on a device without the right.
+    if (inShowcase()) return researchShowcaseShown(action) !== 'hide';
+    return deviceState ? deviceAllows(action, deviceState.actions, deviceState.features) && !refusedOnDevice.has(action) : true;
+}
+
+/**
+ * Whether a link of the research is drawn here, by its action and what it asks (`do=`): always outside the device
+ * mode; on a device the agent's link (its mark on the computer `agent`) when the gateway announced `agent.start`
+ * (K3.15), any other link by what §6 allows — never a link of an `agent.start` action that only asks in the terminal
+ * (a fix that is not paid, a task not talked over).
+ */
+export function researchDeviceLinkAllows(action: ResearchLinkAction, p: ResearchLinkMarkParams = {}): boolean {
+    if (inShowcase()) return researchShowcaseShown(showcaseActionOfLink(action, p)) !== 'hide';
+    if (!deviceState) return true;
+    if (refusedOnDevice.has(action)) return false;
+    const rule = DEVICE_ALLOWS[action];
+    // The agent's link: `agent.start`, and what else its action needs (the houses: `device.houses`, spec 157).
+    if (computerLinkMark(action, p) === 'agent') {
+        return deviceState.actions.includes(DEVICE_AGENT_START)
+            && (!deviceRuleAgent(rule) || deviceRuleHolds(rule, deviceState.actions, deviceState.features ?? []));
+    }
+    return !deviceRuleAgent(rule) && deviceAllows(action, deviceState.actions, deviceState.features);
+}
+
+/**
+ * Whether a ready link (`strom-research…://<action>?…`) goes from this device to the computer through the gateway
+ * (`POST device/agent`, K3.15): a device whose gateway announced `agent.start`, and a link of the agent's work
+ * (false outside the device mode: the computer opens its links itself).
+ */
+export function researchDeviceAgentLink(url: string, extra: Pick<ResearchLinkMarkParams, 'fixPaid'> = {}): boolean {
+    if (!deviceState || !deviceState.actions.includes(DEVICE_AGENT_START)) return false;
+    const m = /^strom-research(?:-[a-z0-9-]{1,32})?:\/\/([a-z-]+)(?:\?(.*))?$/.exec(url.trim());
+    if (!m || !(RESEARCH_LINK_ACTIONS as readonly string[]).includes(m[1])) return false;
+    const action = m[1] as ResearchLinkAction;
+    const what = new URLSearchParams(m[2] ?? '').get('do') ?? undefined;
+    // A fix's link does not say it is paid: the app that drew it does (`extra.fixPaid`).
+    const p: ResearchLinkMarkParams = { taskDo: what, conflictDo: what, experimentDo: what, fixDo: what, houseDo: what, ...extra };
+    return computerLinkMark(action, p) === 'agent' && researchDeviceLinkAllows(action, p);
+}
+
+/** Said on the page when the gateway refused an action as the computer's only (its button goes; spec 094 §4). */
+export const DEVICE_COMPUTER_ONLY_EVENT = 'strom-device-computer-only';
+
+/** Actions the gateway refused on this device as the computer's only (`403 device.computer-only`), for this page. */
+const refusedOnDevice = new Set<ResearchDeviceAction>();
+
+/** A field of a write's JSON body (a string or an object), or undefined (none, not JSON, a file's bytes). */
+function writeBodyField(body: unknown, key: string): unknown {
+    let b = body;
+    if (typeof b === 'string') {
+        if (b.length > 65536) return undefined;
+        try {
+            b = JSON.parse(b);
+        } catch {
+            return undefined;
+        }
+    }
+    return b && typeof b === 'object' && !Array.isArray(b) && !(b instanceof ArrayBuffer) && !ArrayBuffer.isView(b)
+        ? (b as Record<string, unknown>)[key] : undefined;
+}
+
+/**
+ * The action a write of the bridge stands for on a device (what a `403 device.computer-only` of it hides), or null
+ * (a read, or a path no action is drawn for). `task`: the write carries a task (a file to what waits). `body`: the
+ * write's body (its JSON text or object) — what it asks (`do`, `finish`) names the one action a refusal hides, never
+ * a whole part of the page (spec 157 K2.3).
+ */
+export function deviceActionOfBridgeWrite(method: string, path: string, task = false, body?: unknown): ResearchDeviceAction | null {
+    if (method === 'GET' || method === 'HEAD') return null;
+    const p = path.split('?')[0];
+    if (p === 'runs/stop') return writeBodyField(body, 'finish') === true ? 'run-finish' : 'run-stop';
+    // The gateway's own decisions (spec 094 §2.7).
+    if (p.startsWith('device/conflict/')) return 'conflict';
+    if (p.startsWith('device/hypothesis/')) return 'hypothesis';
+    if (p.startsWith('device/sync/')) return 'sync-undo-this';
+    if (p.startsWith('waiting/')) {
+        const what = writeBodyField(body, 'do');
+        if (what === 'import' || what === 'own') return 'waiting-import';
+        // A finding of the tree check fixed, its fix undone, or its keeping undone (the gateway's: the computer's).
+        if (what === 'fix' || what === 'unfix' || what === 'unkeep') return 'waiting-fix';
+        return 'waiting-answer';
+    }
+    // A file or a book's images answering what waits; any other file of the tree sent straight (originals, pages).
+    if (method === 'PUT' && p.startsWith('media/')) return task ? 'waiting-file' : 'media-send';
+    if (p.startsWith('queue/')) {
+        const what = writeBodyField(body, 'do');
+        return what === 'park' || what === 'drop' || what === 'wake' ? 'queue-state' : null;
+    }
+    // The houses (spec 157 K1.1–K1.3): each write its own; the history by itself (POST houses) a setting.
+    if (p === 'houses') return 'houses-auto';
+    if (p === 'houses/request') return 'house-request';
+    if (p === 'houses/confirm') return 'house-confirm';
+    if (p === 'houses/material') return 'house-material';
+    if (p === 'houses/story') return 'house-story';
+    if (p === 'books/aside') return 'book-aside';
+    if (p === 'offline') return 'offline-tree';
+    if (p.startsWith('offline/')) return 'branch-mode';
+    if (p === 'history/place') return 'history-place';
+    if (p === 'history/kinds') return 'history-kinds';
+    if (p === 'experiments') return 'experiment';
+    if (p.startsWith('directions/')) return 'direction';
+    // An agent through the bridge (K3.15, `agent.bridge`).
+    if (p === 'verify') return 'verify';
+    if (p === 'verify/bulk') return 'verify-bulk';
+    if (p === 'material/sort' || p.startsWith('material/sort/')) return 'material-sort';
+    if (p === 'read' || p.startsWith('read/') || p === 'sources/read' || /^sources\/[^/]+\/read\//.test(p)) return 'read-document';
+    if (p === 'sync') return 'send';
+    if (p.startsWith('media/')) return 'media';
+    return null;
+}
+
+/** The gateway refused `action` here as the computer's only: it is not drawn on this device any more (spec 094 §4). */
+export function noteResearchDeviceRefused(action: ResearchDeviceAction): void {
+    if (deviceState) refusedOnDevice.add(action);
+}
+
+/** The mark an action is drawn with here, or `hidden` (a device: only on the computer with the research). */
+export function researchDeviceMark(action: ResearchLinkAction, p: ResearchLinkMarkParams = {}): ResearchActionMark | 'hidden' {
+    return researchDeviceLinkAllows(action, p) ? researchLinkMark(action, p) : 'hidden';
+}
+
+// ==================== THE SHOWCASE (spec 143 K4, K4.1) ====================
+
+/**
+ * How an action of the research is drawn in the showcase (a sample tree whose
+ * research is a snapshot in its file, only to be read):
+ * - `show`: as anywhere (reading);
+ * - `off`: one of the main actions, drawn greyed with its mark; a click only says why;
+ * - `hide`: not drawn (every other write, and the agent).
+ */
+export type ShowcaseShown = 'show' | 'off' | 'hide';
+
+/**
+ * What the showcase names besides the device's actions: the queue's order changed, "Process now", a task's
+ * "Don't know" / "Postpone" / ⋯, "Next in the queue" / "Do now", the branches' choices outside the lines,
+ * "Merge here", the switch following the research live, and its reads (the overview and its sections, what
+ * the research knows, the materials).
+ */
+export type ResearchShowcaseExtra = 'queue-order' | 'work-now' | 'waiting-defer' | 'queue-next' | 'branch-options' | 'merge-here'
+    | 'research-follow' | 'overview' | 'knows' | 'materials';
+
+export type ResearchShowcaseAction = ResearchDeviceAction | ResearchShowcaseExtra;
+
+/**
+ * The ten main actions of a research, greyed in the showcase (UIX §5): continue the research, send to the
+ * research, decide a conflict there, leave it to the agent, decide a hypothesis (pick a version, none holds,
+ * leave it open, open it again), answer what waits, change the queue's order, process now, a new line, ask
+ * the agent.
+ */
+export const SHOWCASE_MAIN_ACTIONS: readonly ResearchShowcaseAction[] = [
+    'work', 'send', 'conflict', 'conflict-agent', 'hypothesis', 'waiting-answer', 'queue-order', 'work-now', 'direction-new', 'chat',
+];
+
+/** §5 of the showcase's design: the main actions greyed, the reads shown, anything else hidden. */
+const SHOWCASE_ALLOWS: Readonly<Record<ResearchShowcaseAction, ShowcaseShown>> = {
+    // The main actions: seen greyed, each with its group's mark.
+    work: 'off', send: 'off', conflict: 'off', 'conflict-agent': 'off', hypothesis: 'off', 'waiting-answer': 'off',
+    'queue-order': 'off', 'work-now': 'off', 'direction-new': 'off', chat: 'off',
+    // Reading: the overview and its sections, what the research knows, the materials.
+    overview: 'show', knows: 'show', materials: 'show',
+    // Every other write and the agent's work: not drawn. The links need the research on this computer (the
+    // excerpt's or the original's viewer, the tree, a book's folder, the terminal), which the showcase has not.
+    excerpt: 'hide', media: 'hide', app: 'hide', live: 'hide', book: 'hide', direction: 'hide', hypotheses: 'hide',
+    'sync-undo-this': 'hide', 'fact-confirm': 'hide', 'verify-stop': 'hide', 'sources-split': 'hide', 'run-stop': 'hide',
+    'run-limit': 'hide', task: 'hide', places: 'hide', history: 'hide', fixes: 'hide', 'direction-work': 'hide',
+    verify: 'hide', 'verify-bulk': 'hide', 'material-sort': 'hide', 'read-document': 'hide',
+    open: 'hide', review: 'hide', research: 'hide', new: 'hide', update: 'hide', sessions: 'hide', story: 'hide',
+    'sync-undo': 'hide', setup: 'hide', finish: 'hide', archive: 'hide', seal: 'hide', experiment: 'hide', doctor: 'hide',
+    'history-kinds': 'hide', 'history-align': 'hide', house: 'hide', 'house-story': 'hide', 'health-run': 'hide', 'health-stop': 'hide', 'audit-decide': 'hide',
+    devices: 'hide', 'research-tools': 'hide',
+    'tree-settings': 'hide', 'load-version': 'hide',
+    'waiting-defer': 'hide', 'queue-next': 'hide', 'branch-options': 'hide', 'merge-here': 'hide', 'research-follow': 'hide',
+    'run-finish': 'hide', 'queue-state': 'hide', 'waiting-file': 'hide', 'waiting-import': 'hide', 'waiting-fix': 'hide',
+    'houses-read': 'show', 'house-request': 'hide', 'house-confirm': 'hide', 'house-material': 'hide', 'houses-auto': 'hide',
+    'book-aside': 'hide', 'branch-mode': 'hide', 'offline-tree': 'hide', 'history-place': 'hide', 'media-send': 'hide',
+};
+
+/** How `action` is drawn in the showcase (an unknown name: hidden). */
+export function researchShowcaseShown(action: ResearchShowcaseAction): ShowcaseShown {
+    return SHOWCASE_ALLOWS[action] ?? 'hide';
+}
+
+/** No mark: an action that stays in the app or goes through the research's bridge. */
+export function researchMarkNone(): ResearchActionMark {
+    return 'none';
+}
+
+/**
+ * The mark of a showcase's action, its group as outside the showcase (RESEARCH_LINK_MARKS): a link's own; the
+ * conflict left to the agent and "Process now" the agent's work; a new line the lines' link; an answer and
+ * the queue's order through the bridge, no mark.
+ */
+export function showcaseActionMark(action: ResearchShowcaseAction): ResearchActionMark {
+    switch (action) {
+        case 'conflict-agent': return researchLinkMark('conflict', { conflictDo: 'agent' });
+        case 'work-now': return researchLinkMark('work');
+        case 'direction-new': return researchLinkMark('direction');
+        case 'waiting-answer': case 'queue-order': return researchMarkNone();
+    }
+    return (RESEARCH_LINK_ACTIONS as readonly string[]).includes(action) ? researchLinkMark(action as ResearchLinkAction) : researchMarkNone();
+}
+
+/** The showcase's action of a link, by what it asks (`do=`): a conflict left to the agent is its own. */
+export function showcaseActionOfLink(action: ResearchLinkAction, p: ResearchLinkMarkParams = {}): ResearchShowcaseAction {
+    if (action === 'conflict' && p.conflictDo === 'agent') return 'conflict-agent';
+    return action;
+}
+
+/** The showcase's action of a strom-research:// link (null: not one of ours). */
+export function showcaseActionOfUrl(url: string): ResearchShowcaseAction | null {
+    const of = researchLinkActionOf(url);
+    if (!of) return null;
+    const conflictDo = typeof of.params.conflictDo === 'string' ? of.params.conflictDo : undefined;
+    return showcaseActionOfLink(of.link, conflictDo ? { conflictDo } : {});
+}
+
+/** Whether the open tree is a showcase (TreeMetadata.sample): set by the app (no import of its trees here). */
+let showcaseLookup: (() => boolean) | null = null;
+
+export function setInShowcaseLookup(fn: (() => boolean) | null): void {
+    showcaseLookup = fn;
+}
+
+/** The open tree is a showcase: its research is only read (from the snapshot of its file), nothing is ever sent. */
+export function inShowcase(): boolean {
+    if (!showcaseLookup) return false;
+    try {
+        return showcaseLookup();
+    } catch {
+        return false;
+    }
+}
+
+/** A main action in the showcase: drawn greyed with its mark, a click only says why (spec 143 K4.1). */
+export function showcaseOff(action: ResearchShowcaseAction): boolean {
+    return inShowcase() && researchShowcaseShown(action) === 'off';
+}
+
+/** When the open showcase's data is as of (ms; null: no showcase, or no time): set by the app. */
+let showcaseAsOfLookup: (() => number | null) | null = null;
+
+export function setShowcaseAsOfLookup(fn: (() => number | null) | null): void {
+    showcaseAsOfLookup = fn;
+}
+
+/** When the open showcase's research is as of (ms), null outside a showcase. */
+export function showcaseAsOf(): number | null {
+    if (!showcaseAsOfLookup || !inShowcase()) return null;
+    try {
+        const t = showcaseAsOfLookup();
+        return typeof t === 'number' && Number.isFinite(t) ? t : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * "Now" of the research's relative times ("2 h ago", "since 9:14", "yesterday"): in a showcase the
+ * moment its data is as of (a snapshot read days later says what it said then), else the clock.
+ */
+export function researchNow(): number {
+    return showcaseAsOf() ?? Date.now();
+}
+
+/** What says why an action does nothing in the showcase (its bubble, drawn by the UI); `el`: the control clicked. */
+let showcaseWhyHandler: ((el: HTMLElement | null, action: ResearchShowcaseAction | null) => void) | null = null;
+
+export function setShowcaseWhy(fn: ((el: HTMLElement | null, action: ResearchShowcaseAction | null) => void) | null): void {
+    showcaseWhyHandler = fn;
+}
+
+/** An action asked in the showcase: nothing is done, only why is said (when the UI says it). */
+export function showcaseWhy(el: HTMLElement | null = null, action: ResearchShowcaseAction | null = null): void {
+    try {
+        showcaseWhyHandler?.(el, action);
+    } catch { /* its own */ }
+}
+
+/** The path under the page's origin that stands for a showcase research's bridge (answered in the page, spec 143). */
+export const SHOWCASE_BRIDGE_PATH = '/__showcase/';
+
+/** The origin the showcase's bridges are under (null: no showcase bridge), and the researches that have one. */
+let showcaseOrigin: string | null = null;
+const showcaseResearches = new Set<string>();
+
+/** The origin of a showcase bridge: the page's own, or a name that leads nowhere when the page has none (a file). */
+export function showcaseOriginOf(origin: string): string {
+    return /^https?:\/\//.test(origin) ? origin.replace(/\/+$/, '') : 'https://showcase.invalid';
+}
+
+/** The showcase researches answered in this page (their snapshots kept), at `origin`; none: no showcase bridge. */
+export function setShowcaseBridges(origin: string | null, researches: readonly string[]): void {
+    showcaseResearches.clear();
+    for (const id of researches) showcaseResearches.add(id.toLowerCase());
+    showcaseOrigin = origin && showcaseResearches.size > 0 ? showcaseOriginOf(origin) : null;
+}
+
+/** The research has a showcase bridge here (its snapshot kept). */
+export function showcaseResearchKnown(researchId: string | null | undefined): boolean {
+    return !!researchId && showcaseOrigin !== null && showcaseResearches.has(researchId.toLowerCase());
+}
+
+/** The bridge of a showcase research: `<origin>/__showcase/<research>`. */
+export function showcaseBridgeBase(researchId: string, origin: string = showcaseOrigin ?? ''): string {
+    return `${origin.replace(/\/+$/, '')}${SHOWCASE_BRIDGE_PATH}${encodeURIComponent(researchId.toLowerCase())}`;
+}
+
+/**
+ * A URL of a showcase research's bridge: the research and the bridge's path after it (`status`,
+ * `queue?from=0`). Only for a research whose snapshot is kept, at its origin; anything else is null.
+ */
+export function parseShowcaseBridge(raw: unknown): { researchId: string; base: string; path: string } | null {
+    if (showcaseOrigin === null || typeof raw !== 'string' || raw.length > 4096) return null;
+    let url: URL;
+    try {
+        url = new URL(raw, showcaseOrigin);
+    } catch {
+        return null;
+    }
+    if (url.origin !== showcaseOrigin || url.username || url.password || !url.pathname.startsWith(SHOWCASE_BRIDGE_PATH)) return null;
+    const rest = url.pathname.slice(SHOWCASE_BRIDGE_PATH.length);
+    const slash = rest.indexOf('/');
+    let researchId: string;
+    try {
+        researchId = decodeURIComponent(slash < 0 ? rest : rest.slice(0, slash)).toLowerCase();
+    } catch {
+        return null;
+    }
+    if (!showcaseResearches.has(researchId)) return null;
+    return { researchId, base: showcaseBridgeBase(researchId), path: (slash < 0 ? '' : rest.slice(slash + 1)) + url.search };
 }
 
 /** A group of the research tools, in this order: look, assign work, run the agent (from free to paid). */
@@ -151,9 +767,87 @@ export function researchSourceRef(refn: unknown): string | null {
     return typeof refn === 'string' && /^S\d{1,9}$/.test(refn.trim()) ? refn.trim() : null;
 }
 
-/** A person's id in the research (its REFN, e.g. "P0012"), or null. */
-export function researchPersonRef(refn: unknown): string | null {
-    return typeof refn === 'string' && /^P\d{1,7}$/.test(refn.trim()) ? refn.trim() : null;
+// The ids of a person and a family in the research live with the
+// re-verification that names them (src/verify.ts).
+export { researchPersonRef, researchFamilyRef, personResearchRef, familyResearchRef };
+
+/**
+ * The partners of each family of the research's GEDCOM, by the family's id
+ * ("F0054" from `0 @F0054@ FAM`, and its REFN when it has one): the REFN of
+ * the husband first, then of the wife (those without a REFN left out). A
+ * quick read of the lines, no parse: what a row of `working[]` about a couple
+ * needs to name a person of the tree.
+ */
+export function researchFamilyPartners(gedcom: string): Map<string, string[]> {
+    const refnOf = new Map<string, string>();
+    const families: Array<{ keys: string[]; partners: string[] }> = [];
+    let indi: string | null = null;
+    let fam: { keys: string[]; partners: string[] } | null = null;
+    for (const raw of gedcom.split(/\r\n|\r|\n/)) {
+        const line = raw.trim();
+        const head = /^0\s+@([^@]+)@\s+(\S+)/.exec(line);
+        if (line.startsWith('0')) {
+            indi = null;
+            fam = null;
+            if (head?.[2] === 'INDI') indi = head[1];
+            else if (head?.[2] === 'FAM') {
+                fam = { keys: [head[1]], partners: [] };
+                families.push(fam);
+            }
+            continue;
+        }
+        const one = /^1\s+(\S+)\s*(.*)$/.exec(line);
+        if (!one) continue;
+        const [, tag, value] = one;
+        if (indi && tag === 'REFN' && !refnOf.has(indi)) refnOf.set(indi, value.trim());
+        if (fam && tag === 'REFN') fam.keys.push(value.trim());
+        if (fam && (tag === 'HUSB' || tag === 'WIFE')) {
+            const xref = /^@([^@]+)@$/.exec(value.trim())?.[1];
+            if (xref) {
+                if (tag === 'HUSB') fam.partners.unshift(xref);
+                else fam.partners.push(xref);
+            }
+        }
+    }
+    const out = new Map<string, string[]>();
+    for (const f of families) {
+        const partners = f.partners.map(x => refnOf.get(x)).filter((r): r is string => !!researchPersonRef(r));
+        if (!partners.length) continue;
+        for (const key of f.keys) if (researchFamilyRef(key) && !out.has(key)) out.set(key, partners);
+    }
+    return out;
+}
+
+/**
+ * Rows of `working[]` about a couple (`family`, no `person`) get the person
+ * to follow: the first partner the family names (the husband, else the
+ * wife). Rows naming a person stay as they are.
+ */
+export function workingWithFamilyPersons<T extends { person?: string; family?: string }>(working: readonly T[], partners: ReadonlyMap<string, readonly string[]> | null): T[] {
+    return working.map(w => {
+        if (w.person || !w.family) return w;
+        const first = partners?.get(w.family)?.[0];
+        return first ? { ...w, person: first } : w;
+    });
+}
+
+/** A record of the research by its id, any type ("T0815", "I0031", "A0003"; spec 165 §7 `open&show=`), or null. */
+export function researchShowRef(id: unknown): string | null {
+    return typeof id === 'string' && /^[A-Za-z]\d{1,9}$/.test(id) ? id.toUpperCase() : null;
+}
+
+/** The most characters of a search of the research's files (`open&grep=`) and of a query of `GET /find` (spec 165 §7). */
+export const RESEARCH_QUERY_MAX = 200;
+
+/**
+ * A query for the research (`open&grep=`, `GET /find`): the text trimmed and in NFC, 1–200 characters, no control
+ * characters (the research refuses them); null otherwise.
+ */
+export function researchGrepQuery(q: unknown): string | null {
+    if (typeof q !== 'string') return null;
+    const t = q.normalize('NFC').trim();
+    // eslint-disable-next-line no-control-regex
+    return t && t.length <= RESEARCH_QUERY_MAX && !/[\u0000-\u001f\u007f-\u009f]/.test(t) ? t : null;
 }
 
 /** A task's id in the research ("T0003"), or null. */
@@ -168,9 +862,19 @@ export function researchArchiveHost(value: unknown): string | null {
     return v.length <= 253 && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/.test(v) ? v : null;
 }
 
+/** A book's id in the research ("B0003"), or null. */
+export function researchBookRef(id: unknown): string | null {
+    return typeof id === 'string' && /^B\d{1,7}$/.test(id.trim()) ? id.trim() : null;
+}
+
 /** A research direction's id ("G0002"), or null. */
 export function researchDirectionRef(id: unknown): string | null {
     return typeof id === 'string' && /^G\d{1,7}$/.test(id.trim()) ? id.trim() : null;
+}
+
+/** A branch outside the directions ("B-P0031", named after its person), or null. */
+export function researchBranchRef(id: unknown): string | null {
+    return typeof id === 'string' && /^B-P\d{1,7}$/.test(id.trim()) ? id.trim() : null;
 }
 
 /** A conflict's id in the research ("X0007"), or null. */
@@ -218,6 +922,10 @@ export interface ResearchLinkParams {
     directionDo?: ResearchDirectionDo;
     /** The agent's session to finish ("N0132"). */
     session?: string;
+    /** `finish` (spec 126 U10, `run.lines`): the run to finish ("run-1a07", `/status.runs[].id`) — never with `session`. */
+    run?: string;
+    /** `work` with `research` (spec 126 U10, `run.agents`): the agent of the direction's run ("codex", `/status.agents[].id`). */
+    agent?: string;
     /** An original by its SHA-256 (`media`: open it in the system's image viewer). */
     sha?: string;
     /** A story: approve it (or its waiting new version), or keep the approved one. */
@@ -233,12 +941,37 @@ export interface ResearchLinkParams {
     place?: string;
     /** `history`: search the place's history (the research's terminal says the estimate and asks). */
     historyDo?: 'search';
+    /**
+     * `house`: take one's own research of houses over (`import`, spec 030 §2.8; the terminal asks for the files) or
+     * search a house's history (`search` with `house`, part 2 §4.5: the terminal says the estimate, the agent works on a yes)
+     * or talk a house over with the agent (`chat` with `house`, spec 145 T2: the terminal asks, the agent's chat on a yes).
+     */
+    houseDo?: 'import' | 'search' | 'chat';
+    /**
+     * `house` with `do=search` or `do=chat`: the house by its key ("belokamen|16"); `story`: the house whose story is
+     * approved or kept, by its record (A…, spec 145 T4), never with `person`.
+     */
+    house?: string;
+    /** `house` with `do=search`: at most two more houses of the family in the same town, processed together. */
+    houseWith?: string[];
     /** `fixes`: one tree fix by its id ("street-places"); without it the list of fixes. */
     fix?: string;
     /** `fixes`: ask to undo what the fix fixed (only with `fix`); the research asks in its terminal. */
     fixDo?: 'undo';
     /** `places`: run the queue of places to identify (with `place`: that one place); the research asks in its terminal. */
     placesDo?: 'run';
+    /**
+     * `work` (spec 052 §5, `work.link`): work on the queue automatically (`loop`, while the subscription's
+     * gate allows) or only `n` tasks (`tasks`, 1–100); the research's terminal shows what runs and asks.
+     */
+    workDo?: ResearchWorkDo;
+    /** `work` with `workDo: 'tasks'`: how many tasks (1–100; a number or its digits). */
+    n?: number | string;
+    /**
+     * `work` with `workDo: 'tasks'` (spec 065 K7.2, `work.tasks`): exactly these tasks ("T0412"), 1–100,
+     * in this order — never together with `n`.
+     */
+    workTasks?: readonly string[];
     /**
      * `history-kinds` (spec 035): the kinds of events to search — a list of kinds, `all`, `none`
      * or `all` without some (`all,-law`) — or `inherit` (the research's own value dropped).
@@ -250,6 +983,80 @@ export interface ResearchLinkParams {
     inherit?: boolean;
     /** `history-align`: the terminal's alignment offers deleting from the shared catalogues too (`prune=1`). */
     prune?: boolean;
+    /**
+     * `hypothesis` (spec 060, 074): the hypothesis ("H0022") and what to do with it: `decide` (its
+     * screen in the research; with `variant`: that version, confirmed in the terminal), `abandon`
+     * (no version holds), `keep-open` (leave it open), `reopen` (back to open).
+     */
+    hypothesis?: string;
+    hypothesisDo?: ResearchHypothesisDo;
+    /** `hypothesis` with `do=decide` (spec 074): the version chosen ("B"). */
+    variant?: string;
+    /** `hypotheses` (spec 060): who decides the research's hypotheses (the research confirms it in its terminal). */
+    decide?: ResearchHypothesesDecide;
+    /** `hypotheses` (spec 074 P2): accept the agent's proposals of these hypotheses (`do=accept&ids=`, at most 50). */
+    hypothesesDo?: 'accept';
+    ids?: readonly string[];
+    /**
+     * `live` (spec 064, with `live.start` in the research's features): only start the bridge at its last
+     * address (`do=start`), no new window and no terminal; without it the link also opens the app followed live.
+     */
+    liveDo?: 'start';
+    /** `book` (spec 105): the book of the research ("B0003") and what to do with it (only its folder for now). */
+    book?: string;
+    bookDo?: 'folder';
+    /**
+     * `open` (spec 165 §7, feature `find`): the terminal shows one record of the research (`strom show <ID>`, any
+     * type's id: "T0815", "I0031") — never with `grep`.
+     */
+    show?: string;
+    /**
+     * `open` (spec 165 §7, feature `find`): the terminal searches the research's files for the query (`strom grep`,
+     * one argument): the search field's text, at most 200 characters, no control characters — never with `show`.
+     */
+    grep?: string;
+}
+
+/** What a `work` link asks (spec 052 §5): automatic work, or only a number of tasks. */
+export type ResearchWorkDo = 'loop' | 'tasks';
+/** The fewest and the most tasks of "Only N tasks" (`strom run --tasks N`). */
+export const WORK_TASKS_MIN = 1;
+export const WORK_TASKS_MAX = 100;
+
+/**
+ * The tasks of "Process now" (spec 065 K7.2, `work?do=tasks&task=`): 1–100 task ids ("T0412"), each once
+ * in its first place; null when there is none, more than 100, or any is not a task id.
+ */
+export function workTaskIds(value: unknown): string[] | null {
+    if (!Array.isArray(value)) return null;
+    const ids: string[] = [];
+    for (const v of value) {
+        const id = typeof v === 'string' && /^T\d{1,7}$/.test(v) ? v : null;
+        if (!id) return null;
+        if (!ids.includes(id)) ids.push(id);
+    }
+    return ids.length >= WORK_TASKS_MIN && ids.length <= WORK_TASKS_MAX ? ids : null;
+}
+
+/** A number of tasks for "Only N tasks": a whole number 1–100 (as a number, or 1–3 digits), else null. */
+export function workTasksCount(value: unknown): number | null {
+    const n = typeof value === 'number' ? value : typeof value === 'string' && /^\d{1,3}$/.test(value.trim()) ? Number(value.trim()) : NaN;
+    return Number.isInteger(n) && n >= WORK_TASKS_MIN && n <= WORK_TASKS_MAX ? n : null;
+}
+
+/** Who decides the research's hypotheses (spec 060): the person (the default), or the agent on its own. */
+export type ResearchHypothesesDecide = 'person' | 'agent';
+const HYPOTHESES_DECIDE: readonly string[] = ['person', 'agent'];
+
+/** What a `hypothesis` link asks (spec 060, 074; the research's fixed list, V4). */
+export const LINK_HYPOTHESIS_DOS = ['decide', 'abandon', 'keep-open', 'reopen'] as const;
+export type ResearchHypothesisDo = typeof LINK_HYPOTHESIS_DOS[number];
+/** The most hypotheses one "Accept proposals" link names (spec 074 P2). */
+export const MAX_HYPOTHESES_ACCEPT = 50;
+
+/** A hypothesis's id in the research ("H0022"), or null. */
+export function researchHypothesisRef(id: unknown): string | null {
+    return typeof id === 'string' && /^H\d{1,7}$/.test(id.trim()) ? id.trim() : null;
 }
 
 /** A value of `history.kinds` for the `history-kinds` link: `all`, `none`, kinds, or `all` without kinds — else null. */
@@ -288,6 +1095,16 @@ export function researchSessionRef(id: unknown): string | null {
     return typeof id === 'string' && /^N\d{1,7}$/.test(id.trim()) ? id.trim() : null;
 }
 
+/** A run's id in the research ("run-1a07", `/status.runs[].id`, spec 126 U10), or null. */
+export function researchRunRef(id: unknown): string | null {
+    return typeof id === 'string' && /^run-[A-Za-z0-9._-]{1,36}$/.test(id) ? id : null;
+}
+
+/** An agent's id in the research ("claude", "codex"; `/status.agents[].id`, spec 126 U10), or null. */
+export function researchAgentRef(id: unknown): string | null {
+    return typeof id === 'string' && /^[a-z0-9-]{1,32}$/.test(id) ? id : null;
+}
+
 /**
  * What to do with a task in the research (nothing: answer it): park / drop /
  * wake, and the actions a waiting item offers (Strom Research 1.13.2-beta.13,
@@ -303,15 +1120,36 @@ const CONFLICT_DOS: readonly string[] = ['decide', 'agent'];
 export type ResearchConflictTake = 'user' | 'research';
 const CONFLICT_TAKES: readonly string[] = ['user', 'research'];
 
+/** The most characters (as a person sees them) of the name a `new` link suggests — the research's own cut. */
+export const RESEARCH_NEW_NAME_MAX = 120;
+
+/**
+ * The name a `new` link suggests, cleaned as the research cleans it (1.37):
+ * NFC; control and format characters (but the joiners ZWJ/ZWNJ) and line
+ * ends become spaces, spaces merge; at most 120 whole characters as a person
+ * sees them (grapheme clusters — never half an emoji or a letter without its
+ * accent). '' when nothing is left.
+ */
+export function researchNewName(name: string | undefined): string {
+    const line = (name ?? '').normalize('NFC')
+        .replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, (c) => (c === '\u200c' || c === '\u200d' ? c : ' '))
+        .replace(/\s+/g, ' ').trim();
+    return graphemes(line).slice(0, RESEARCH_NEW_NAME_MAX).join('').trim();
+}
+
 /** "Start research with this tree": the one link without a tree (the research makes one). */
-export function researchNewUrl(token: string, browser?: string, file?: string, scheme: string = DEFAULT_RESEARCH_SCHEME): string | null {
+export function researchNewUrl(token: string, browser?: string, file?: string, scheme: string = DEFAULT_RESEARCH_SCHEME, name?: string): string | null {
     const app = researchAdoptToken(token);
     if (!app) return null;
     // The browser it came from (research-transfer.ts AppBrowser): the research opens that one again;
     // from Safari, the file the tree moves by (STROM_FROM_FILE of the line).
     const b = browser && /^[a-z]{1,16}$/.test(browser) ? `&browser=${browser}` : '';
     const f = file && /^strom-prenos-[A-Za-z0-9_-]{8}\.json$/.test(file) ? `&file=${file}` : '';
-    return `${researchLinkScheme(scheme)}://new?app=${app}${b}${f}`;
+    // The new research's suggested name (a copy's own research, spec 139 §11.4). A research that does
+    // not read it (before 1.37) asks the name as it always does, so it goes whenever there is one.
+    const clean = researchNewName(name);
+    const n = clean ? `&name=${encodeURIComponent(clean)}` : '';
+    return `${researchLinkScheme(scheme)}://new?app=${app}${b}${f}${n}`;
 }
 
 /**
@@ -324,16 +1162,30 @@ export function researchSchemeUrl(action: ResearchLinkAction, p: ResearchLinkPar
     if (!tree) return null;
     const base = `${researchLinkScheme(scheme)}://${action}?tree=${tree}`;
     switch (action) {
+        case 'open': {
+            // spec 165 §7: a record shown (`show`) or the research's files searched (`grep`), one of them; plain without.
+            if (p.show !== undefined) {
+                const id = researchShowRef(p.show);
+                return id && p.grep === undefined ? `${base}&show=${id}` : null;
+            }
+            if (p.grep !== undefined) {
+                const q = researchGrepQuery(p.grep);
+                return q ? `${base}&grep=${encodeURIComponent(q)}` : null;
+            }
+            return base;
+        }
         case 'send':
         case 'app':
-        case 'open':
         case 'update':
         case 'sessions':
         case 'setup':
-        case 'live':
         case 'seal':
         case 'doctor':
             return base;
+        case 'live':
+            // spec 064: the fixed `do=start` only (the bridge starts quietly); anything else is the link as it was.
+            if (p.liveDo === undefined) return base;
+            return p.liveDo === 'start' ? `${base}&do=start` : null;
         case 'excerpt': {
             const source = researchSourceRef(p.source);
             const clip = researchClip(p.clip);
@@ -353,6 +1205,11 @@ export function researchSchemeUrl(action: ResearchLinkAction, p: ResearchLinkPar
             return id && p.directionDo && DIRECTION_DOS.includes(p.directionDo) ? `${base}&id=${id}&do=${p.directionDo}` : null;
         }
         case 'finish': {
+            // spec 126 U10: a run by its id, or a session — never both.
+            if (p.run !== undefined) {
+                const run = researchRunRef(p.run);
+                return run && p.session === undefined ? `${base}&run=${run}` : null;
+            }
             const session = researchSessionRef(p.session);
             return session ? `${base}&session=${session}` : null;
         }
@@ -370,6 +1227,24 @@ export function researchSchemeUrl(action: ResearchLinkAction, p: ResearchLinkPar
             const place = typeof p.place === 'string' && /^L\d{1,7}$/.test(p.place) ? p.place : null;
             return place && p.historyDo === 'search' ? `${base}&place=${place}&do=search` : null;
         }
+        case 'house': {
+            // spec 030 §2.8: the fixed `do=import`; part 2 (§4.5): `do=search` for one house by its key, with at most
+            // two more houses (`with`) — keys only, never a name.
+            if (p.houseDo === 'import') return p.house === undefined && p.houseWith === undefined ? `${base}&do=import` : null;
+            // spec 145 T2: a chat is always about one house — no `with`, no text.
+            if (p.houseDo === 'chat') {
+                const one = houseLinkKey(p.house);
+                return one && p.houseWith === undefined ? `${base}&house=${encodeURIComponent(one)}&do=chat` : null;
+            }
+            if (p.houseDo !== 'search') return null;
+            const house = houseLinkKey(p.house);
+            const more = p.houseWith ?? [];
+            if (!house || more.length > HOUSE_REQUEST_WITH_MAX) return null;
+            const keys = more.map(houseLinkKey);
+            if (keys.some(k => !k || k === house) || new Set(keys).size !== keys.length) return null;
+            const withPart = keys.length ? `&with=${keys.map(k => encodeURIComponent(k!)).join(',')}` : '';
+            return `${base}&house=${encodeURIComponent(house)}&do=search${withPart}`;
+        }
         case 'history-kinds': {
             // spec 035: a fixed scope and kinds from the fixed list (or inherit) — nothing else.
             if (p.kindsScope !== 'tree' && p.kindsScope !== 'default') return null;
@@ -377,9 +1252,52 @@ export function researchSchemeUrl(action: ResearchLinkAction, p: ResearchLinkPar
             const kinds = typeof p.kinds === 'string' ? historyKindsLinkValue(p.kinds) : null;
             return kinds ? `${base}&scope=${p.kindsScope}&kinds=${kinds}` : null;
         }
+        case 'hypothesis': {
+            // spec 060, 074: the hypothesis by its id and a `do` of the fixed list; a version only with `decide`.
+            const id = researchHypothesisRef(p.hypothesis);
+            if (!id || !p.hypothesisDo || !(LINK_HYPOTHESIS_DOS as readonly string[]).includes(p.hypothesisDo)) return null;
+            if (p.variant === undefined) return `${base}&id=${id}&do=${p.hypothesisDo}`;
+            return p.hypothesisDo === 'decide' && typeof p.variant === 'string' && /^[A-Z]{1,3}$/.test(p.variant)
+                ? `${base}&id=${id}&do=decide&variant=${p.variant}` : null;
+        }
+        case 'hypotheses': {
+            // spec 074 P2: accept the agent's proposals of 1–50 hypotheses by their ids, nothing else.
+            if (p.hypothesesDo !== undefined) {
+                if (p.hypothesesDo !== 'accept' || p.decide !== undefined || !Array.isArray(p.ids)) return null;
+                const ids = p.ids.map(x => typeof x === 'string' && /^H\d{1,7}$/.test(x) ? x : null);
+                if (ids.length < 1 || ids.length > MAX_HYPOTHESES_ACCEPT || ids.some(x => !x) || new Set(ids).size !== ids.length) return null;
+                return `${base}&do=accept&ids=${ids.join(',')}`;
+            }
+            // spec 060: a fixed value only; the research confirms it in its terminal.
+            return p.decide && HYPOTHESES_DECIDE.includes(p.decide) ? `${base}&decide=${p.decide}` : null;
+        }
         case 'history-align':
             // spec 035: the research's terminal shows the preview and asks; `prune=1` leads to the shared catalogues (only there).
             return p.prune ? `${base}&prune=1` : base;
+        case 'work': {
+            // spec 052 §5: the fixed `do`, and a count 1–100 only with `tasks` — nothing else.
+            // spec 126 U10: a direction's own run (`research`, with `loop` or a count) and its agent (only with `research`).
+            let line = '';
+            if (p.research !== undefined || p.agent !== undefined) {
+                const research = researchDirectionRef(p.research);
+                const agent = p.agent === undefined ? '' : researchAgentRef(p.agent);
+                if (!research || agent === null || p.workTasks !== undefined) return null;
+                line = `&research=${research}${agent ? `&agent=${agent}` : ''}`;
+            }
+            if (p.workDo === 'loop') return p.n === undefined && p.workTasks === undefined ? `${base}&do=loop${line}` : null;
+            if (p.workDo !== 'tasks') return null;
+            if (p.workTasks !== undefined) {
+                const ids = p.n === undefined ? workTaskIds(p.workTasks) : null;
+                return ids ? `${base}&do=tasks&task=${ids.join(',')}` : null;
+            }
+            const n = workTasksCount(p.n);
+            return n !== null ? `${base}&do=tasks&n=${n}${line}` : null;
+        }
+        case 'book': {
+            // spec 105: the book by its id and the fixed `do=folder` (the research's default) — nothing else.
+            const id = researchBookRef(p.book);
+            return id && (p.bookDo === undefined || p.bookDo === 'folder') ? `${base}&id=${id}&do=folder` : null;
+        }
         case 'places': {
             // spec 034: the fixed `do=run`, and one place only by its record id — never a place name.
             if (p.placesDo !== 'run') return null;
@@ -414,8 +1332,14 @@ export function researchSchemeUrl(action: ResearchLinkAction, p: ResearchLinkPar
             return what === 'decide' && CONFLICT_TAKES.includes(p.take) ? `${base}&id=${id}&do=decide&take=${p.take}` : null;
         }
         case 'story': {
-            const person = researchPersonRef(p.person);
             const what = p.storyDo ?? 'final';
+            // A house's story (spec 145 T4): the house by its record (A…), never with a person.
+            if (p.house !== undefined) {
+                const house = typeof p.house === 'string' ? p.house.toUpperCase() : '';
+                return /^A\d{1,9}$/.test(house) && p.person === undefined && p.partner === undefined && STORY_DOS.includes(what)
+                    ? `${base}&house=${house}&do=${what}` : null;
+            }
+            const person = researchPersonRef(p.person);
             if (!person || !STORY_DOS.includes(what)) return null;
             if (p.partner === undefined) return `${base}&person=${person}&do=${what}`;
             const partner = researchPersonRef(p.partner);
@@ -440,6 +1364,122 @@ export function researchSchemeUrl(action: ResearchLinkAction, p: ResearchLinkPar
         }
     }
     return null;
+}
+
+/**
+ * The link that takes one's own research of houses over (spec 030 §2.8,
+ * `strom-research://house?tree=…&do=import`): the research's terminal asks
+ * for the files on the computer and runs `strom house import` (terminal mark,
+ * no agent on the click). Null without a valid tree.
+ */
+export function houseImportLink(tree: string, scheme: string = DEFAULT_RESEARCH_SCHEME): string | null {
+    return researchSchemeUrl('house', { tree, houseDo: 'import' }, scheme);
+}
+
+/** The most houses a request takes besides the house itself (`with`, spec 030 K6.3: at most 3 together). */
+export const HOUSE_REQUEST_WITH_MAX = 2;
+
+/** A house key fit for a link: "town|number", no comma (the list separator), no control characters. */
+function houseLinkKey(v: unknown): string | null {
+    if (typeof v !== 'string' || v.length > 400 || v !== v.trim()) return null;
+    const bar = v.indexOf('|');
+    if (bar <= 0 || bar === v.length - 1 || v.includes(',') || /[\u0000-\u001f\u007f]/.test(v)) return null;
+    return v;
+}
+
+/**
+ * The link that asks the research for a house's history (spec 030 §4.5,
+ * `strom-research://house?tree=…&house=<key>&do=search[&with=k1,k2]`): the
+ * research's terminal says the estimate, on a yes puts the house's task (and
+ * its town's frame) on top of the queue and the agent works at once (AI +
+ * terminal mark). Null without a valid tree, key or with more than two more houses.
+ */
+export function houseSearchLink(tree: string, house: string, more: readonly string[] = [], scheme: string = DEFAULT_RESEARCH_SCHEME): string | null {
+    return researchSchemeUrl('house', { tree, house, houseDo: 'search', ...(more.length ? { houseWith: [...more] } : {}) }, scheme);
+}
+
+/**
+ * The link that talks a house over with the agent (spec 145 T2,
+ * `strom-research://house?tree=…&house=<key>&do=chat`): the research's terminal
+ * says what happens and its cost, on a yes the agent's chat about the house
+ * (AI + terminal mark). Null without a valid tree or key.
+ */
+export function houseChatLink(tree: string, house: string, scheme: string = DEFAULT_RESEARCH_SCHEME): string | null {
+    return researchSchemeUrl('house', { tree, house, houseDo: 'chat' }, scheme);
+}
+
+/** Each action's query words and the parameter of `researchSchemeUrl` each one comes from (`tree` aside). */
+const LINK_QUERY_PARAMS: Partial<Record<ResearchLinkAction, Readonly<Record<string, keyof ResearchLinkParams>>>> = {
+    live: { do: 'liveDo' },
+    excerpt: { source: 'source', clip: 'clip' },
+    chat: { research: 'research', person: 'person' },
+    direction: { id: 'research', do: 'directionDo' },
+    finish: { run: 'run', session: 'session' },
+    archive: { host: 'host' },
+    experiment: { name: 'experiment', do: 'experimentDo' },
+    history: { place: 'place', do: 'historyDo' },
+    house: { house: 'house', do: 'houseDo', with: 'houseWith' },
+    'history-kinds': { scope: 'kindsScope', kinds: 'kinds', inherit: 'inherit' },
+    hypothesis: { id: 'hypothesis', do: 'hypothesisDo', variant: 'variant' },
+    hypotheses: { do: 'hypothesesDo', ids: 'ids', decide: 'decide' },
+    'history-align': { prune: 'prune' },
+    work: { do: 'workDo', n: 'n', task: 'workTasks', research: 'research', agent: 'agent' },
+    book: { id: 'book', do: 'bookDo' },
+    places: { do: 'placesDo', place: 'place' },
+    fixes: { id: 'fix', do: 'fixDo' },
+    media: { sha: 'sha' },
+    task: { task: 'task', do: 'taskDo' },
+    conflict: { id: 'conflict', do: 'conflictDo', take: 'take' },
+    story: { person: 'person', partner: 'partner', house: 'house', do: 'storyDo' },
+    'sync-undo': { intake: 'intake' },
+    review: { person: 'person', scope: 'scope' },
+    research: { person: 'person', direction: 'direction' },
+};
+
+/** Parameters given as a comma-separated list in the link. */
+const LINK_LIST_PARAMS: ReadonlySet<string> = new Set(['ids', 'workTasks', 'houseWith']);
+
+/** A link's query as a set of words (order aside); null when a word comes twice. */
+function linkQueryOf(u: URL): Map<string, string> | null {
+    const out = new Map<string, string>();
+    for (const [k, v] of u.searchParams) {
+        if (out.has(k)) return null;
+        out.set(k, v);
+    }
+    return out;
+}
+
+/**
+ * A research link read back as its action and parameters (`researchSchemeUrl`'s, without the tree): what
+ * another window can build again for its own open tree, never the address itself. Only a link that
+ * `researchSchemeUrl` would build exactly so (same action, same words) is read; null for anything else
+ * (another scheme's page, an unknown or repeated word, a `new` link with its token).
+ */
+export function researchLinkActionOf(url: string): { link: ResearchLinkAction; params: Record<string, string | string[]> } | null {
+    let u: URL;
+    try { u = new URL(url); } catch { return null; }
+    const link = u.host as ResearchLinkAction;
+    if (!(RESEARCH_LINK_ACTIONS as readonly string[]).includes(link) || u.pathname && u.pathname !== '/' || u.hash) return null;
+    const scheme = u.protocol.replace(/:$/, '');
+    const query = linkQueryOf(u);
+    const tree = query?.get('tree');
+    if (!query || !tree) return null;
+    const names = LINK_QUERY_PARAMS[link] ?? {};
+    const params: Record<string, string | string[]> = {};
+    for (const [k, v] of query) {
+        if (k === 'tree') continue;
+        const name = names[k];
+        if (!name) return null;
+        params[name] = LINK_LIST_PARAMS.has(name) ? v.split(',') : v;
+    }
+    // Built again from what was read: the same link (its words in any order), or it is not one of ours.
+    const again = researchSchemeUrl(link, { tree, ...params } as unknown as ResearchLinkParams, scheme);
+    let back: URL;
+    try { back = new URL(again ?? ''); } catch { return null; }
+    const backQuery = linkQueryOf(back);
+    if (back.protocol !== u.protocol || back.host !== u.host || !backQuery || backQuery.size !== query.size) return null;
+    for (const [k, v] of query) if (backQuery.get(k) !== (k === 'tree' ? v.toLowerCase() : v)) return null;
+    return { link, params };
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -473,6 +1513,12 @@ export interface ResearchHeader {
     scheme?: string;
     /** `1 _STROM_MODE archive`: the research works without an agent (missing: with one). */
     mode: 'archive' | null;
+    /**
+     * `1 _STROM_PRIVACY <mode>` (+ `2 _LIVING <n>`): a protected file (spec 151
+     * §13, B6). It is never a source of changes: no research tree, head or
+     * links are read from it, whatever else its header says.
+     */
+    protected?: true;
 }
 
 /** Normalise a research UUID (lower case), or null when it is not one. */
@@ -494,7 +1540,10 @@ export function cleanText(value: unknown, max = MAX_TEXT): string {
     if (typeof value !== 'string') return '';
     // eslint-disable-next-line no-control-regex
     const flat = value.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
-    return flat.length > max ? flat.slice(0, max - 1) + '…' : flat;
+    if (flat.length <= max) return flat;
+    // Never cut between the two halves of a surrogate pair (an emoji, a rare CJK character).
+    const cut = /[\uD800-\uDBFF]/.test(flat[max - 2] ?? '') ? max - 2 : max - 1;
+    return flat.slice(0, cut) + '…';
 }
 
 /**
@@ -522,6 +1571,7 @@ export function readResearchHeader(text: string): ResearchHeader {
     let asOf = '';
     let noteLines: string[] | null = null;
     let inFirstNote = false;
+    let privacyRaw = '';
 
     for (i = i + 1; i < lines.length; i++) {
         const m = /^\s*(\d+)\s+(@[^@]+@\s+)?(\S+)(?: (.*))?$/.exec(lines[i]);
@@ -538,6 +1588,7 @@ export function readResearchHeader(text: string): ResearchHeader {
             else if (tag === STROM_HEAD_TAG) headRaw = value;
             else if (tag === STROM_LINKS_TAG) linksRaw = value;
             else if (tag === '_STROM_MODE') modeRaw = value.trim().toLowerCase();
+            else if (tag === '_STROM_PRIVACY') privacyRaw = value;
             else if (tag === 'DATE') date = value.trim() || null;
             else if (tag === '_STROM_ASOF') asOf = cleanText(value, 64);
             else if (tag === 'NOTE' && noteLines === null) {
@@ -554,6 +1605,10 @@ export function readResearchHeader(text: string): ResearchHeader {
 
     const isStromResearch = source.toUpperCase() === STROM_RESEARCH_SOURCE;
     const firstLine = noteLines?.find(l => l.trim() !== '') ?? '';
+    // A protected file ties to no research (spec 151 §13): its people's details are missing.
+    if (/^(initials|surname|hidden|minimal|anonymous)$/i.test(privacyRaw.trim())) {
+        return { ...none, isStromResearch, name: cleanText(firstLine, MAX_NAME) || null, date, protected: true };
+    }
     return {
         isStromResearch,
         treeId: isStromResearch ? normalizeResearchId(treeRaw) : null,
@@ -598,6 +1653,8 @@ export function parseLoopbackUrl(raw: unknown): URL | null {
  * Any other address comes back as it was.
  */
 export function withAppVersion(raw: string, version: string = APP_VERSION): string {
+    // A showcase's bridge answers in the page (its origin may be 127.0.0.1 while testing): as it is.
+    if (parseShowcaseBridge(raw)) return raw;
     const url = parseLoopbackUrl(raw);
     if (!url || !version) return raw;
     url.searchParams.set('app', version);
@@ -616,10 +1673,13 @@ export interface LiveBridgeUrls {
 
 /** Endpoints of the bridge at `raw` (`http://127.0.0.1:<port>/<token>`), or null. */
 export function parseLiveBridge(raw: unknown): LiveBridgeUrls | null {
-    const url = parseLoopbackUrl(raw);
-    if (!url) return null;
-    const path = url.pathname.replace(/\/+$/, '');
-    const base = `${url.origin}${path}`;
+    // A showcase (spec 143 K4): its research's snapshot answers in the page, first (its origin may be a loopback one).
+    const showcase = parseShowcaseBridge(raw);
+    const url = showcase ? null : parseLoopbackUrl(raw);
+    // A device (spec 094 P3): a tree's bridge through the gateway, at the device's own origin.
+    const device = url || showcase ? null : parseDeviceBridge(raw);
+    if (!url && !device && !showcase) return null;
+    const base = showcase ? showcase.base : device ? device.base : `${url!.origin}${url!.pathname.replace(/\/+$/, '')}`;
     return {
         base,
         status: `${base}/status`,
@@ -630,6 +1690,42 @@ export function parseLiveBridge(raw: unknown): LiveBridgeUrls | null {
 }
 
 // ==================== UPDATE OR ASK ====================
+
+/**
+ * FNV-1a of a string with the two offset bases the fingerprints use
+ * (0x811c9dc5, 0x01000193), in one pass: the same two numbers as fnv1a with
+ * each, for half the work (a phone's browser without JIT spent a second on
+ * the two passes over a large tree).
+ */
+function fnv1aPair(text: string): string {
+    let a = 0x811c9dc5, b = 0x01000193;
+    for (let i = 0; i < text.length; i++) {
+        const c = text.charCodeAt(i);
+        a = Math.imul(a ^ c, 0x01000193);
+        b = Math.imul(b ^ c, 0x01000193);
+    }
+    return `${(a >>> 0).toString(36)}-${(b >>> 0).toString(36)}`;
+}
+
+/** The last fingerprinted texts (at most this many characters) with what they gave. */
+const FINGERPRINT_MEMO_CHARS = 16 * 1024 * 1024;
+const fingerprintMemo: { text: string; out: string }[] = [];
+
+/**
+ * `<length>-<fnv1a>-<fnv1a>` of a fingerprint's text. The same text as one
+ * of the last two gives what it gave without hashing it again: a tree
+ * fingerprinted several times while it does not change (opening a research,
+ * images coming, the status) costs its JSON text and one comparison only.
+ */
+function textFingerprint(text: string): string {
+    for (const m of fingerprintMemo) if (m.text === text) return m.out;
+    const out = `${text.length.toString(36)}-${fnv1aPair(text)}`;
+    if (text.length <= FINGERPRINT_MEMO_CHARS) {
+        fingerprintMemo.unshift({ text, out });
+        if (fingerprintMemo.length > 2) fingerprintMemo.pop();
+    }
+    return out;
+}
 
 /** FNV-1a over a string with a given offset basis (32-bit). */
 function fnv1a(text: string, seed: number): number {
@@ -642,20 +1738,40 @@ function fnv1a(text: string, seed: number): number {
 }
 
 /**
- * People without what the app keeps for itself and never sends (a hidden
- * married surname suggestion): hiding one leaves the tree in step with the
- * research. People without such a field are the same objects, so a tree
- * that has none keeps its fingerprint.
+ * People without what the app keeps for itself and never sends in the file
+ * (a hidden married surname suggestion; the research's verification of facts,
+ * spec 065, which comes with its version; the time of a person's last
+ * change, spec 136, which an edit writes and the research never has): hiding a suggestion leaves the
+ * tree in step with the research. A fact confirmed, or a confirmation of the
+ * research taken back, here does go (`_STROM_CONFIRMED`, which the research
+ * reads against `_STROM_HEAD`): only what differs from the research's own
+ * (confirmationEdits) counts, so a tree with no such edit keeps the
+ * fingerprint it had. People without such a field are the same objects.
  */
 function withoutAppLocal(persons: StromData['persons']): StromData['persons'] {
     let out: StromData['persons'] | null = null;
     for (const [id, p] of Object.entries(persons)) {
-        if (p?.dismissedMarriedSuggestion === undefined) continue;
+        if (p?.dismissedMarriedSuggestion === undefined && p?.confirmed === undefined && p?.researchVerify === undefined
+            && p?.changedAt === undefined) continue;
         out ??= { ...persons };
-        const { dismissedMarriedSuggestion: _local, ...rest } = p;
-        out[id as PersonId] = rest as Person;
+        const { dismissedMarriedSuggestion: _local, confirmed: _confirmed, researchVerify: _verify, changedAt: _changed, ...rest } = p;
+        const edits = confirmationEdits(p);
+        out[id as PersonId] = (Object.keys(edits).length ? { ...rest, confirmed: edits } : rest) as Person;
     }
     return out ?? persons;
+}
+
+/** Couples without the research's verification and their id there, with their confirmation edits (see withoutAppLocal). */
+function couplesWithoutAppLocal(partnerships: StromData['partnerships']): StromData['partnerships'] {
+    let out: StromData['partnerships'] | null = null;
+    for (const [id, ps] of Object.entries(partnerships)) {
+        if (ps?.confirmed === undefined && ps?.researchVerify === undefined && ps?.researchId === undefined) continue;
+        out ??= { ...partnerships };
+        const { confirmed: _confirmed, researchVerify: _verify, researchId: _id, ...rest } = ps;
+        const edits = confirmationEdits(ps);
+        out[id as PartnershipId] = (Object.keys(edits).length ? { ...rest, confirmed: edits } : rest) as Partnership;
+    }
+    return out ?? partnerships;
 }
 
 /** The parts of a tree the user can change (see contentFingerprint). */
@@ -665,7 +1781,7 @@ function fingerprintParts(raw: StromData): unknown[] {
     const data = withoutConvertedStandIns(raw);
     return [
         withoutAppLocal(data.persons ?? {}),
-        data.partnerships ?? {},
+        couplesWithoutAppLocal(data.partnerships ?? {}),
         data.sources ?? null,
         // Without the app's own bookkeeping of a location (who, when, "Keep"):
         // the research never has it, a tree in step stays in step.
@@ -692,6 +1808,7 @@ const FINGERPRINT_V2 = 'v2-';
  * 80 MB of images took seconds on every research update.
  */
 function imageToken(url: string): string {
+    if (isPoolRef(url)) return pooledImageToken(url);
     let h = 0x811c9dc5;
     for (let i = 0; i < url.length; i += 16) {
         h ^= url.charCodeAt(i);
@@ -712,14 +1829,14 @@ function imageToken(url: string): string {
  */
 export function contentFingerprint(data: StromData): string {
     const text = JSON.stringify(fingerprintParts(data), (_key, value) =>
-        typeof value === 'string' && value.length >= 1024 && value.startsWith('data:') ? imageToken(value) : value);
-    return `${FINGERPRINT_V2}${text.length.toString(36)}-${fnv1a(text, 0x811c9dc5).toString(36)}-${fnv1a(text, 0x01000193).toString(36)}`;
+        typeof value === 'string' && ((value.length >= 1024 && value.startsWith('data:')) || isPoolRef(value)) ? imageToken(value) : value);
+    return `${FINGERPRINT_V2}${textFingerprint(text)}`;
 }
 
 /** The fingerprint before images counted by sample (links synced by older versions). */
 function legacyFingerprint(data: StromData): string {
     const text = JSON.stringify(fingerprintParts(data));
-    return `${text.length.toString(36)}-${fnv1a(text, 0x811c9dc5).toString(36)}-${fnv1a(text, 0x01000193).toString(36)}`;
+    return textFingerprint(text);
 }
 
 /**
@@ -728,6 +1845,11 @@ function legacyFingerprint(data: StromData): string {
  */
 export function fingerprintLike(data: StromData, stored: string | undefined): string {
     return stored !== undefined && !stored.startsWith(FINGERPRINT_V2) ? legacyFingerprint(data) : contentFingerprint(data);
+}
+
+/** Whether `stored` is in the current format (fingerprintLike of it is contentFingerprint). */
+export function isCurrentFingerprint(stored: string): boolean {
+    return stored.startsWith(FINGERPRINT_V2);
 }
 
 /** What an open of a research does with the user's trees. */
@@ -776,6 +1898,20 @@ export function unknownSexFromTie(data: StromData, sexU: unknown): StromData | n
 /** The bridge feature of a research that keeps titles apart from the name (NPFX / NSFX; Strom Research 1.13). */
 export const TITLES_FEATURE = 'person.titles';
 
+/**
+ * `/status.features` (Strom Research 1.31, spec 075): the research reads a source's place field by field — the
+ * folio, the image and the call number (`_STROM_FOLIO`, `_STROM_IMAGE`, `_STROM_LOCATOR` beside the composed PAGE;
+ * JSON `folio`, `image`, `callNumber`). Without it a send carries the composed PAGE alone.
+ */
+export const SOURCES_FIELDS_FEATURE = 'sources.fields';
+/** `/status.features` (spec 075 §5): `GET/POST <token>/sources/split` and `/sources/split/undo` — the older locations split. */
+export const SOURCES_SPLIT_FEATURE = 'sources.split';
+
+/** Whether a send to this research carries the sources' place field by field (`sources.fields`); not known: no. */
+export function researchSendsSourceFields(status: { features: readonly string[] | null } | null | undefined): boolean {
+    return !!status?.features?.includes(SOURCES_FIELDS_FEATURE);
+}
+
 /** `/status.features`: the research takes a source sent as an entry of its reading (`_STROM_READING`) in `/sync`. */
 export const READ_SYNC_FEATURE = 'read.sync';
 
@@ -786,6 +1922,107 @@ export const READ_SYNC_FEATURE = 'read.sync';
  */
 export function researchSendsReadings(status: { features: readonly string[] | null } | null | undefined): boolean {
     return !!status?.features?.includes(READ_SYNC_FEATURE);
+}
+
+/**
+ * `/status.features` (Strom Research 1.35, spec 108): the archive keeps the
+ * tree's own files — portraits, couples' photos and attachments — from a
+ * write that says it carries all of them (`POST /sync?media=app`), and gives
+ * them back by reference (`/tree.ged?images=ref&media=app`). Without it a
+ * write carries them as ever and the research passes them by.
+ */
+export const MEDIA_APP_FEATURE = 'media.app';
+/**
+ * `/status.features` (Strom Research 1.35, spec 108 §3): the research keeps
+ * what the app says of a file — its date (`2 _DATE`), and later its title,
+ * kind and places (spec 102) — and takes a couple's original
+ * (`X-Strom-Family`, `accepts.media.family`).
+ */
+export const MATERIAL_LINKS_FEATURE = 'material.links';
+
+/**
+ * `/status.features` (Strom Research 1.37, spec 137 K2.5): material may concern a list of people —
+ * `PUT <token>/lists/<listRef>` with the list's snapshot, then each file with `X-Strom-List-Ref`.
+ */
+export const MEDIA_LIST_FEATURE = 'media.list';
+/** `/status.features` (spec 137 §6.5): `X-Strom-List-Ref` also beside `X-Strom-Source` (material of a source for a list). */
+export const MEDIA_LIST_SOURCE_FEATURE = 'media.list.source';
+
+/** Material may go to this research for a list of people (`media.list`); not known yet: no. Gated by feature, not version. */
+export function researchSendsLists(status: { features: readonly string[] | null } | null | undefined): boolean {
+    return !!status?.features?.includes(MEDIA_LIST_FEATURE);
+}
+
+/** Material of a source may also concern a list (`media.list` and `media.list.source`); not known yet: no. */
+export function researchSendsSourceLists(status: { features: readonly string[] | null } | null | undefined): boolean {
+    return researchSendsLists(status) && !!status?.features?.includes(MEDIA_LIST_SOURCE_FEATURE);
+}
+
+/** The research keeps the app's files from a write (`media.app`); not known: no. */
+export function researchKeepsAppMedia(status: { features: readonly string[] | null } | null | undefined): boolean {
+    return !!status?.features?.includes(MEDIA_APP_FEATURE);
+}
+
+/** How a tree's files go in the file a research's bridge gets (see GedcomExportOptions.appMedia / mediaDates). */
+export interface ResearchMediaOut {
+    /** The couple's photo marked as the family's picture (`2 _PRIM Y`): a research that keeps the app's files. */
+    appMedia: boolean;
+    /** Each file's date (`2 _DATE`): a research that keeps what the app says of a file. */
+    mediaDates: boolean;
+    /** The people's contact (Person.emails as `1 RESI` / `2 EMAIL`): a research that keeps it (CONTACT_FEATURE). */
+    contacts?: boolean;
+}
+
+/** A research that has said nothing: the files go as they always went, no contact. */
+export const NO_MEDIA_FEATURES: ResearchMediaOut = { appMedia: false, mediaDates: false, contacts: false };
+
+/** How a tree's files go to this research, by its `/status.features` (not reached: as ever). */
+export function researchMediaOut(status: { features: readonly string[] | null } | null | undefined): ResearchMediaOut {
+    const features = status?.features ?? [];
+    return { appMedia: features.includes(MEDIA_APP_FEATURE), mediaDates: features.includes(MATERIAL_LINKS_FEATURE),
+        contacts: features.includes(CONTACT_FEATURE) };
+}
+
+/**
+ * Does a write of this tree say it carries every file of the tree
+ * (`POST /sync?media=app`, spec 108 P4)? Then the archive takes off a file
+ * the tree no longer has. Only to a research that keeps the app's files, and
+ * only while the tree holds the research's files too: with images not taken
+ * (the import setting off, or its last load without them) it lacks the ones
+ * the research gave, and a write must never take those off — it only adds.
+ */
+export function researchSendDeclaresMedia(
+    status: { features: readonly string[] | null } | null | undefined,
+    tree: { importImages: boolean; loadedWithoutImages: boolean },
+): boolean {
+    return researchKeepsAppMedia(status) && tree.importImages && !tree.loadedWithoutImages;
+}
+
+/** The address a write goes to: `<base>/sync`, with `?media=app` when it says it carries every file. */
+export function researchSyncUrl(base: string, declaresMedia: boolean): string {
+    return `${base}/sync${declaresMedia ? '?media=app' : ''}`;
+}
+
+/**
+ * The tree's files have not reached the archive yet (spec 108 K2.7): a tree
+ * with portraits, couples' photos or attachments, linked to a research that
+ * keeps them, that has not gone there in a write that said it carries them.
+ * Then one write goes by itself even with nothing else to send — once, the
+ * mark kept by the research it went to (`sentTo`, ResearchAutoState.appMediaSent).
+ */
+export function researchMediaFirstSendDue(o: { declares: boolean; hasMedia: boolean; researchId: string; sentTo: string | undefined }): boolean {
+    return o.declares && o.hasMedia && o.sentTo !== o.researchId;
+}
+
+/**
+ * After a version with the tree's own files was loaded (spec 108 §5): the
+ * research its archive holds every file of the tree for (ResearchAutoState.appMediaSent),
+ * or undefined — files of the tree's own were carried over because the
+ * archive lacks them (`carried`, carryOverMedia), so one write with them is
+ * due again (researchMediaFirstSendDue) and they reach it without an edit.
+ */
+export function researchMediaSentAfterReturn(researchId: string, carried: number): string | undefined {
+    return carried > 0 ? undefined : researchId;
 }
 
 /** How a GEDCOM writes the titles of a name (see GedcomExportOptions.titles in ged-exporter.ts). */
@@ -943,6 +2180,118 @@ export function keepMarriedSurname(next: StromData, previous: StromData, feature
     return keepPrimaryName(keepDismissedMarriedSuggestions(keepMarriedSurnameField(next, previous, features, received), previous), previous, features);
 }
 
+/**
+ * The bridge feature of a research that keeps the order of a person's
+ * marriages (spec 152 K3.2): the order of the person's FAMS lines and
+ * `1 _STROM_FAMS_ORDER MANUAL` both ways.
+ */
+export const MARRIAGE_ORDER_FEATURE = 'person.marriageOrder';
+
+/**
+ * The order of each person's unions (Person.partnerships) and the mark of an
+ * order set by hand (Person.marriageOrderManual) when a research version
+ * comes in. A research without `person.marriageOrder` in its `features` (not
+ * known = an older research) gives the families back in an order of its own
+ * and without the mark: each person of `next` takes the previous state's
+ * order and mark, matched by REFN, its unions matched by the partner's REFN
+ * (`next` has fresh ids before stabilizeIds); a union the previous state did
+ * not have goes after the others in the version's order. With the feature
+ * the research decides and `next` comes back as it is. Returns a new object
+ * when any person changed; neither input is changed.
+ */
+export function keepMarriageOrder(next: StromData, previous: StromData, features: readonly string[] | null | undefined): StromData {
+    if (features?.includes(MARRIAGE_ORDER_FEATURE)) return next;
+    const prevByRefn = uniqueRefns(previous);
+    if (prevByRefn.size === 0) return next;
+    /** The partner's REFN of each of the person's unions, in the person's order (null: a partner without one). */
+    const partnerRefns = (data: StromData, personId: PersonId): Array<{ uid: PartnershipId; refn: string | null }> =>
+        (data.persons[personId]?.partnerships ?? []).map(uid => {
+            const u = data.partnerships?.[uid];
+            const other = u ? (u.person1Id === personId ? u.person2Id : u.person1Id) : undefined;
+            return { uid, refn: (other && data.persons[other]?.refn?.trim()) || null };
+        });
+    let persons: StromData['persons'] | null = null;
+    for (const [refn, id] of uniqueRefns(next)) {
+        const prevId = prevByRefn.get(refn);
+        const was = prevId ? previous.persons[prevId] : undefined;
+        const p = next.persons[id];
+        if (!was || !p) continue;
+        const theirs = partnerRefns(next, id);
+        const taken = new Set<PartnershipId>();
+        const order: PartnershipId[] = [];
+        for (const { refn: partner } of partnerRefns(previous, prevId!)) {
+            if (!partner) continue;
+            const hit = theirs.find(t => t.refn === partner && !taken.has(t.uid));
+            if (hit) { taken.add(hit.uid); order.push(hit.uid); }
+        }
+        for (const t of theirs) if (!taken.has(t.uid)) order.push(t.uid);
+        const manual = was.marriageOrderManual === true && order.length >= 2;
+        const sameOrder = order.every((uid, i) => p.partnerships[i] === uid);
+        if (sameOrder && manual === (p.marriageOrderManual === true)) continue;
+        const changed: Person = { ...p, partnerships: order };
+        if (manual) changed.marriageOrderManual = true;
+        else delete changed.marriageOrderManual;
+        persons ??= { ...next.persons };
+        persons[id] = changed;
+    }
+    return persons ? { ...next, persons } : next;
+}
+
+/** Someone's order of marriages is set by hand (Person.marriageOrderManual, spec 152). */
+export function hasManualMarriageOrder(data: StromData | null | undefined): boolean {
+    return Object.values(data?.persons ?? {}).some(p => p?.marriageOrderManual === true);
+}
+
+/**
+ * `research` (the research's version kept here) with `tree`'s order of
+ * marriages: each person whose only difference is that order — the same
+ * unions in another order, the mark of an order set by hand, the time of the
+ * edit — takes `tree`'s person. What a research without `person.marriageOrder`
+ * holds of a tree whose order it cannot keep. `research` itself when no
+ * person is such.
+ */
+export function withMarriageOrderOf(research: StromData, tree: StromData): StromData {
+    let persons: StromData['persons'] | null = null;
+    for (const [id, here] of Object.entries(tree.persons ?? {})) {
+        const there = research.persons?.[id as PersonId];
+        if (!here || !there || here === there) continue;
+        const a = here.partnerships ?? [], b = there.partnerships ?? [];
+        if (a.length !== b.length || a.every((u, i) => b[i] === u) && (here.marriageOrderManual === true) === (there.marriageOrderManual === true)) continue;
+        const setB = new Set(b);
+        if (!a.every(u => setB.has(u))) continue;
+        const bare = (p: Person): Person => {
+            const { partnerships: _p, marriageOrderManual: _m, changedAt: _c, ...rest } = p;
+            return rest as Person;
+        };
+        if (JSON.stringify(bare(here)) !== JSON.stringify(bare(there))) continue;
+        persons ??= { ...research.persons };
+        persons[id as PersonId] = here;
+    }
+    return persons ? { ...research, persons } : research;
+}
+
+/** Something said of a house that a research without houses does not keep: a name or a location kept hidden. */
+export function hasHouseWords(data: StromData | null | undefined): boolean {
+    return Object.values(data?.houses ?? {}).some(h => !!h?.name?.trim() || h?.hideLocation === true);
+}
+
+/** What of the tree a research does not keep: titles (`person.titles`), houses (`house`), an order of marriages set by hand. */
+export type ResearchLost = 'titles' | 'houses' | 'order';
+
+/**
+ * What the tree holds that a research with these `features` does not keep
+ * (1.12 no titles; 1.37 no houses, no order of marriages set by hand): it
+ * stays in the app only (prod 3.33.0 N3). Features not known: nothing.
+ */
+export function researchLosesOf(data: StromData | null | undefined, features: readonly string[] | null | undefined): ResearchLost[] {
+    if (!features) return [];
+    const lost: ResearchLost[] = [];
+    if (!features.includes(TITLES_FEATURE) && hasTitles(data)) lost.push('titles');
+    if (!features.includes('house') && hasHouseWords(data)) lost.push('houses');
+    if (!features.includes(MARRIAGE_ORDER_FEATURE) && hasManualMarriageOrder(data)) lost.push('order');
+    return lost;
+}
+
 /** The bridge feature of a research that keeps the name a person goes by (`2 _STROM_PRIMARY Y` under a NAME). */
 export const PRIMARY_NAME_FEATURE = 'person.primary';
 
@@ -994,6 +2343,7 @@ function keepMarriedSurnameField(next: StromData, previous: StromData, features:
         // A research that keeps the kind and has no such spelling took it off.
         if (knows && kept.length === variants.length) continue;
         const changed: Person = { ...p, marriedSurname: was.marriedSurname };
+        if (was.marriedFirstName) changed.marriedFirstName = was.marriedFirstName;
         if (kept.length > 0) changed.nameVariants = kept;
         else delete changed.nameVariants;
         persons ??= { ...next.persons };
@@ -1029,6 +2379,52 @@ export function keepDismissedMarriedSuggestions(next: StromData, previous: Strom
         if (!nextId || !p || p.dismissedMarriedSuggestion) continue;
         persons ??= { ...next.persons };
         persons[nextId] = { ...p, dismissedMarriedSuggestion: was.dismissedMarriedSuggestion };
+    }
+    return persons ? { ...next, persons } : next;
+}
+
+/**
+ * The research reads and writes the people's contact (Person.emails, spec 134
+ * K0.10): `1 RESI` / `2 EMAIL` both ways. Without it (an older research) the
+ * app sends no contact (it would come back as a residence with no place) and
+ * keeps the contact itself (keepContacts).
+ */
+export const CONTACT_FEATURE = 'person.contact';
+
+/**
+ * The people's contact (Person.emails) when a research version comes in. A
+ * research without `person.contact` in its `features` (not known = an older
+ * research) never had it: each person of `next` takes the previous state's
+ * contact (none included: one taken off in the app stays off), matched by
+ * REFN, else by the same id, else (no REFN yet) by matchUnlinkedPersons; a
+ * person new from the research keeps what its version gave. With the feature
+ * the research decides and `next` comes back as it is. Returns a new object
+ * when any person changed; neither input is changed.
+ */
+export function keepContacts(next: StromData, previous: StromData, features: readonly string[] | null | undefined): StromData {
+    if (features?.includes(CONTACT_FEATURE)) return next;
+    const prevToNext = new Map<string, string>();
+    const nextByRefn = uniqueRefns(next);
+    for (const [refn, prevId] of uniqueRefns(previous)) {
+        const nextId = nextByRefn.get(refn);
+        if (nextId) prevToNext.set(prevId, nextId);
+    }
+    let unlinked: Map<string, string> | null = null;
+    let persons: StromData['persons'] | null = null;
+    const taken = new Set<string>();
+    for (const [prevId, was] of Object.entries(previous.persons ?? {})) {
+        if (!was) continue;
+        const sameId = next.persons?.[prevId as PersonId] && (!was.refn?.trim() || next.persons[prevId as PersonId].refn?.trim() === was.refn.trim());
+        let nextId = prevToNext.get(prevId) ?? (sameId ? prevId : undefined);
+        if (!nextId) nextId = (unlinked ??= matchUnlinkedPersons(next, previous)).get(prevId);
+        const p = nextId ? next.persons[nextId as PersonId] : undefined;
+        if (!nextId || !p || taken.has(nextId)) continue;
+        taken.add(nextId);
+        if ((p.emails ?? []).join('\n') === (was.emails ?? []).join('\n')) continue;
+        persons ??= { ...next.persons };
+        const changed: Person = { ...p };
+        if (was.emails?.length) changed.emails = [...was.emails]; else delete changed.emails;
+        persons[nextId as PersonId] = changed;
     }
     return persons ? { ...next, persons } : next;
 }
@@ -1135,6 +2531,40 @@ export function stabilizeIds(next: StromData, previous: StromData): StromData {
         if (nextIds.has(oldId)) continue;
         map.set(newId, oldId);
     }
+    // A person without a number (a placeholder for an unknown partner, a
+    // person the importer made up) is the same person when the numbered
+    // people around them are the same: their name and their numbered
+    // parents, children and partners (the unnumbered ones get new ids too).
+    const noRefnKeys = (data: StromData, remap: boolean): Map<string, string> => {
+        const numbered = (x: string) => !!data.persons?.[x as PersonId]?.refn?.trim();
+        const id = (x: string) => (remap ? (map.get(x) ?? x) : x);
+        const partners = new Map<string, string[]>();
+        for (const ps of Object.values(data.partnerships ?? {})) {
+            if (!ps?.person1Id || !ps?.person2Id) continue;
+            (partners.get(ps.person1Id) ?? partners.set(ps.person1Id, []).get(ps.person1Id)!).push(ps.person2Id);
+            (partners.get(ps.person2Id) ?? partners.set(ps.person2Id, []).get(ps.person2Id)!).push(ps.person1Id);
+        }
+        const seen = new Map<string, string | null>();
+        for (const [pid, p] of Object.entries(data.persons ?? {})) {
+            if (!p || p.refn?.trim()) continue;
+            const ids = (v: readonly string[] | undefined) => (v ?? []).filter(numbered).map(id).sort().join(',');
+            const near = [ids(p.parentIds), ids(p.childIds), ids(partners.get(pid))];
+            if (near.every(n => !n)) continue;
+            const key = [p.isPlaceholder ? 1 : 0, p.gender, p.firstName ?? '', p.lastName ?? '', ...near].join('\u0000');
+            seen.set(key, seen.has(key) ? null : pid);
+        }
+        const out = new Map<string, string>();
+        for (const [k, pid] of seen) if (pid) out.set(k, pid);
+        return out;
+    };
+    const prevNoRefn = noRefnKeys(previous, false);
+    const takenPersons = new Set(map.values());
+    for (const [key, newId] of noRefnKeys(next, true)) {
+        const oldId = prevNoRefn.get(key);
+        if (!oldId || oldId === newId || nextIds.has(oldId) || takenPersons.has(oldId)) continue;
+        map.set(newId, oldId);
+        takenPersons.add(oldId);
+    }
 
     const pairKey = (a: string | null | undefined, b: string | null | undefined, remap: boolean): string | null => {
         if (!a || !b) return null;
@@ -1172,9 +2602,11 @@ export function stabilizeIds(next: StromData, previous: StromData): StromData {
         map.set(newId, oldId);
     }
     // An entry the user made in the app comes back with the research's number:
-    // the same title, archive, page and wording is the same entry.
+    // the same title, archive, page and wording is the same entry. The page is
+    // the composed PAGE (spec 075): the same whether the research gave the
+    // folio and image back as fields or, an older one, as words of the location.
     const entryKey = (src: Source): string =>
-        [src.title, src.repository, src.reference, src.transcript].map(v => (v ?? '').trim().toLowerCase()).join('\u0000');
+        [src.title, src.repository, sourcePlaceKey(src), src.transcript].map(v => (v ?? '').trim().toLowerCase()).join('\u0000');
     const prevUnnumbered = new Map<string, string | null>();
     for (const [id, src] of Object.entries(previous.sources ?? {})) {
         if (!src || src.refn) continue;
@@ -1189,6 +2621,34 @@ export function stabilizeIds(next: StromData, previous: StromData): StromData {
         map.set(newId, oldId);
         taken.add(oldId);
     }
+    // A source without a number on both sides — the source of its own a
+    // citation of another page or date gets at every reading (the file
+    // has no id for it), or an entry made in the app the research has not
+    // numbered — is the same entry when all it says is the same. Only where
+    // that is unique on both sides: two such entries are never joined.
+    const unnumberedKey = (src: Source): string => {
+        const text = [src.title, src.repository, src.callNumber, sourcePlaceKey(src), src.url, src.note, src.recordDate, src.transcript]
+            .map(v => (v ?? '').trim());
+        return [...text, src.quality ?? '', JSON.stringify(src.gedcomExtra ?? [])].join('\u0000');
+    };
+    const uniqueUnnumbered = (data: StromData, keep: (id: string) => boolean): Map<string, string> => {
+        const seen = new Map<string, string | null>();
+        for (const [id, src] of Object.entries(data.sources ?? {})) {
+            if (!src || src.refn || !keep(id)) continue;
+            const key = unnumberedKey(src);
+            seen.set(key, seen.has(key) ? null : id);
+        }
+        const out = new Map<string, string>();
+        for (const [k, id] of seen) if (id) out.set(k, id);
+        return out;
+    };
+    const prevPlain = uniqueUnnumbered(previous, id => !taken.has(id) && !nextIds.has(id));
+    for (const [key, newId] of uniqueUnnumbered(next, id => !map.has(id) && !previous.sources?.[id])) {
+        const oldId = prevPlain.get(key);
+        if (!oldId || taken.has(oldId)) continue;
+        map.set(newId, oldId);
+        taken.add(oldId);
+    }
 
     const prevPairs = uniquePairs(previous, false);
     for (const [key, newId] of uniquePairs(next, true)) {
@@ -1197,7 +2657,239 @@ export function stabilizeIds(next: StromData, previous: StromData): StromData {
         map.set(newId, oldId);
     }
 
+    // An event read from a GEDCOM gets a new id at every reading (the file
+    // has none of its own), and so do its participants and a couple's own
+    // (the wedding's witnesses): one that says exactly the same as one of
+    // the same person or couple before keeps that one's id (identical ones in
+    // their order). A changed one keeps its new id; its facts (`event:<id>`
+    // keys) follow the id (remapId).
+    type Item = { id?: string; participants?: readonly Item[] };
+    type Holder = { events?: readonly Item[]; participants?: readonly Item[] };
+    const holders = (data: StromData): [string, Holder | undefined][] =>
+        [...Object.entries(data.persons ?? {}), ...Object.entries(data.partnerships ?? {})];
+    /** Ids inside `next` an old id must not take over. */
+    const innerIds = new Set<string>();
+    const collect = (items: readonly Item[] | undefined): void => {
+        for (const x of items ?? []) {
+            if (x?.id) innerIds.add(x.id);
+            collect(x?.participants);
+        }
+    };
+    for (const [, h] of holders(next)) { collect(h?.events); collect(h?.participants); }
+    /** What an item says: all but its id and its participants' ids. */
+    const said = (x: Item, remap: boolean): string => {
+        const { id: _id, participants, ...rest } = x;
+        // The baptism or wedding a godparent's own event points at is found again at each reading
+        // (by its type, with a new id): the event is the same whatever id that one has now.
+        const roleAt = (rest as { roleAt?: EventRoleAt }).roleAt;
+        if (roleAt) {
+            (rest as { roleAt?: unknown }).roleAt = [roleAt.role, roleAt.personId ?? '', roleAt.partnershipId ?? '', roleAt.eventType];
+        }
+        const out = { ...rest, ...(participants ? { participants: participants.map(({ id: _p, ...y }) => y) } : {}) };
+        return JSON.stringify(remap ? remapIds(out, map) : out);
+    };
+    const inner = new Map<string, string>();
+    const pair = (old: readonly Item[] | undefined, theirs: readonly Item[] | undefined): void => {
+        if (!old?.length || !theirs?.length) return;
+        const byKey = new Map<string, Item[]>();
+        for (const x of old) {
+            if (!x?.id || innerIds.has(x.id)) continue;
+            const k = said(x, false);
+            byKey.set(k, [...(byKey.get(k) ?? []), x]);
+        }
+        for (const x of theirs) {
+            const was = x?.id ? byKey.get(said(x, true))?.shift() : undefined;
+            if (!was?.id || !x.id) continue;
+            if (was.id !== x.id) inner.set(x.id, was.id);
+            // Its participants, in the same order (the same key says so).
+            (x.participants ?? []).forEach((y, i) => {
+                const w = was.participants?.[i]?.id;
+                if (y.id && w && w !== y.id && !innerIds.has(w)) inner.set(y.id, w);
+            });
+        }
+    };
+    const prevHolders = new Map(holders(previous));
+    for (const [id, h] of holders(next)) {
+        const was = prevHolders.get(map.get(id) ?? id);
+        pair(was?.events, h?.events);
+        pair(was?.participants, h?.participants);
+    }
+    for (const [k, v] of inner) map.set(k, v);
+
     return remapIds(next, map) as StromData;
+}
+
+// ==================== SHARED EVENTS ACROSS UPDATES ====================
+
+/** The bridge feature of a research that reads, keeps and gives back `_STROM_SHARE` and `_STROM_ROLE` (spec 085). */
+export const EVENT_SHARE_FEATURE = 'event.share';
+
+/** Types of a person's own event at another's that an older research gives back as a custom event with its name. */
+const ROLE_AT_TYPES: ReadonlySet<string> = new Set(['godparent', 'weddingWitness']);
+
+/** An event's type, date, place and the value on its line, as an update is matched by them. */
+function eventMatchKey(ev: LifeEvent, type: string = ev.type, label: string = ev.type === 'custom' ? ev.customLabel ?? '' : ''): string {
+    const text = (v: string | undefined): string => (v ?? '').normalize('NFC').replace(/\s+/g, ' ').trim().toLocaleLowerCase();
+    const value = eventValueIsOnTag(ev.type) ? (ev.note ?? '').split('\n')[0] : '';
+    return [type, text(label), text(ev.date), text(ev.place), text(value)].join('\u0000');
+}
+
+/** The names a godparent / wedding witness event goes out with as `2 TYPE` (every language of the app). */
+function roleAtTypeLabels(type: string): string[] {
+    return SUPPORTED_LANGUAGES
+        .map(l => (getStringsForLang(l.code).events.types as Record<string, string | undefined>)[type] ?? '')
+        .filter(Boolean);
+}
+
+/** The keys of a previous event an event of the update may have: its own, and a custom event's of its name. */
+function previousEventKeys(ev: LifeEvent): string[] {
+    const keys = [eventMatchKey(ev)];
+    if (ROLE_AT_TYPES.has(ev.type)) for (const label of roleAtTypeLabels(ev.type)) keys.push(eventMatchKey(ev, 'custom', label));
+    return keys;
+}
+
+/**
+ * The share marks (LifeEvent.shareId with the copy's own shareRole) and a
+ * person's part at another's event (roleAt, with the godparent / wedding
+ * witness type it gives) that a research version lacks. A research without
+ * `event.share` in its `features` (not known = an older research) drops
+ * `_STROM_SHARE` and `_STROM_ROLE` under an event and gives the events back
+ * without them: each event of the update takes them from the previous state
+ * — the person matched by REFN (or the same id), the event by its type,
+ * date, place and the value on its line, only where that is unique on both
+ * sides. A copy the research changed (another date) does not match and is an
+ * ordinary event of its person; the other copies stay joined, and a share
+ * left with one copy is none. A godparent's own event comes back as a custom
+ * event with the type's name: it is the godparent event again, pointing at
+ * the person or couple it pointed at (as they are in the update) and at the
+ * same baptism or wedding when that one matches too. A mark the update has
+ * stays as it is.
+ *
+ * With the feature the research decides — unless its version has no mark at
+ * all while the previous state has some: it never got them (the tree went
+ * there while the research was older), so they stay as with an older one.
+ * Returns a new object when any event changed; neither input is changed.
+ */
+export function keepEventShares(next: StromData, previous: StromData, features: readonly string[] | null | undefined): StromData {
+    const marked = (data: StromData): boolean => Object.values(data.persons ?? {})
+        .some(p => (p?.events ?? []).some(e => !!e?.shareId || !!e?.roleAt));
+    if (!marked(previous)) return next;
+    if (features?.includes(EVENT_SHARE_FEATURE) && marked(next)) return next;
+
+    // Persons: previous id → id in the update.
+    const personMap = new Map<PersonId, PersonId>();
+    const prevByRefn = uniqueRefns(previous);
+    for (const [refn, id] of uniqueRefns(next)) {
+        const prevId = prevByRefn.get(refn);
+        if (prevId) personMap.set(prevId, id);
+    }
+    const targeted = new Set(personMap.values());
+    for (const [id, was] of Object.entries(previous.persons ?? {}) as [PersonId, Person][]) {
+        const now = next.persons?.[id];
+        if (!was || !now || personMap.has(id) || targeted.has(id)) continue;
+        if ((was.refn?.trim() ?? '') !== (now.refn?.trim() ?? '')) continue;
+        personMap.set(id, id);
+        targeted.add(id);
+    }
+
+    const partnershipIn = (prevId: PartnershipId | undefined): PartnershipId | undefined => {
+        const was = prevId ? previous.partnerships?.[prevId] : undefined;
+        const a = was ? personMap.get(was.person1Id) : undefined;
+        const b = was ? personMap.get(was.person2Id) : undefined;
+        if (!a || !b) return undefined;
+        const found = Object.values(next.partnerships ?? {}).filter(u => u
+            && ((u.person1Id === a && u.person2Id === b) || (u.person1Id === b && u.person2Id === a)));
+        return found.length === 1 ? found[0].id : undefined;
+    };
+    /** The event of the update that a previous event is, when that is unique on both sides. */
+    const counterpart = (prevEvents: readonly LifeEvent[], nextEvents: readonly LifeEvent[], ev: LifeEvent): LifeEvent | undefined => {
+        const keys = previousEventKeys(ev);
+        const own = eventMatchKey(ev);
+        if (prevEvents.filter(e => e && eventMatchKey(e) === own).length !== 1) return undefined;
+        const found = nextEvents.filter(e => e && keys.includes(eventMatchKey(e)));
+        return found.length === 1 ? found[0] : undefined;
+    };
+    /** roleAt of a previous event as it points into the update (null: whose event it was is not there). */
+    const roleAtIn = (at: EventRoleAt): EventRoleAt => {
+        const out: EventRoleAt = { role: at.role, eventType: at.eventType };
+        const personId = at.personId ? personMap.get(at.personId) : undefined;
+        const partnershipId = at.partnershipId ? partnershipIn(at.partnershipId) : undefined;
+        if (personId) out.personId = personId;
+        if (partnershipId) out.partnershipId = partnershipId;
+        if (at.eventId && personId) {
+            const wasEvent = previous.persons[at.personId!]?.events?.find(e => e.id === at.eventId);
+            const nowEvent = wasEvent
+                ? counterpart(previous.persons[at.personId!]?.events ?? [], next.persons[personId]?.events ?? [], wasEvent)
+                : undefined;
+            if (nowEvent) out.eventId = nowEvent.id;
+        } else if (at.eventId && partnershipId) {
+            if (at.eventId === 'marriage') out.eventId = at.eventId;
+            else {
+                const prevEvents = (previous.partnerships[at.partnershipId!]?.events ?? []) as unknown as LifeEvent[];
+                const nextEvents = (next.partnerships[partnershipId]?.events ?? []) as unknown as LifeEvent[];
+                const wasEvent = prevEvents.find(e => e.id === at.eventId);
+                const nowEvent = wasEvent ? counterpart(prevEvents, nextEvents, wasEvent) : undefined;
+                if (nowEvent) out.eventId = nowEvent.id;
+            }
+        }
+        return out;
+    };
+
+    let persons: StromData['persons'] | null = null;
+    const restored = new Set<string>();
+    for (const [prevId, was] of Object.entries(previous.persons ?? {}) as [PersonId, Person][]) {
+        const prevEvents = was?.events ?? [];
+        if (!prevEvents.some(e => e?.shareId || e?.roleAt)) continue;
+        const id = personMap.get(prevId);
+        const now = id ? (persons ?? next.persons)[id] : undefined;
+        if (!id || !now?.events?.length) continue;
+        let events: LifeEvent[] | null = null;
+        for (const ev of prevEvents) {
+            if (!ev?.shareId && !ev?.roleAt) continue;
+            const match = counterpart(prevEvents, now.events, ev);
+            if (!match) continue;
+            const at = (events ?? now.events).indexOf(match);
+            const copy: LifeEvent = { ...match };
+            let changed = false;
+            if (ev.shareId && !copy.shareId && eventIsShareable(copy.type)) {
+                copy.shareId = ev.shareId;
+                if (ev.shareRole?.trim()) copy.shareRole = ev.shareRole;
+                restored.add(ev.shareId);
+                changed = true;
+            }
+            if (ev.roleAt && !copy.roleAt) {
+                if (ROLE_AT_TYPES.has(ev.type) && copy.type === 'custom') {
+                    copy.type = ev.type;
+                    delete copy.customLabel;
+                }
+                copy.roleAt = roleAtIn(ev.roleAt);
+                changed = true;
+            }
+            if (!changed) continue;
+            events ??= [...now.events];
+            events[at] = copy;
+        }
+        if (!events) continue;
+        persons ??= { ...next.persons };
+        persons[id] = { ...now, events };
+    }
+    if (!persons) return next;
+
+    // A share that only one copy came back to is no share (the others changed there).
+    const counts = new Map<string, number>();
+    for (const p of Object.values(persons)) for (const e of p?.events ?? []) if (e.shareId) counts.set(e.shareId, (counts.get(e.shareId) ?? 0) + 1);
+    for (const [pid, p] of Object.entries(persons) as [PersonId, Person][]) {
+        if (!p?.events?.some(e => e.shareId && restored.has(e.shareId) && (counts.get(e.shareId) ?? 0) < 2)) continue;
+        persons[pid] = {
+            ...p,
+            events: p.events.map(e => {
+                if (!e.shareId || !restored.has(e.shareId) || (counts.get(e.shareId) ?? 0) >= 2) return e;
+                const { shareId: _s, shareRole: _r, ...rest } = e;
+                return rest as LifeEvent;
+            }),
+        };
+    }
+    return { ...next, persons };
 }
 
 // ==================== MEDIA ACROSS UPDATES ====================
@@ -1239,6 +2931,61 @@ export interface MediaCarryOver {
     data: StromData;
     /** Photos, attachments and excerpts of people / sources the update no longer has. */
     lost: number;
+    /**
+     * The tree's own portraits, couples' photos and attachments carried over
+     * because the update lacked them (excerpts and originals of a portrait
+     * not counted): a version with the tree's files (`media=app`) that still
+     * needs a write to hold them.
+     */
+    carried: number;
+}
+
+/** Most places of files the base of a tree keeps (a larger tree keeps only the first: the rest carried as ever). */
+export const MEDIA_BASE_MAX = 20000;
+
+/** One place of a file in the base (researchMediaKeys): its owner in the research, what it is there, its content. */
+function mediaPlaceKey(owner: string | null, kind: 'p' | 'c' | 'a', content: string | null | undefined): string | null {
+    if (!owner || !content) return null;
+    const text = `${owner}|${kind}|${isImageValue(content) ? imageToken(content) : content}`;
+    return `${fnv1a(text, 0x811c9dc5).toString(36)}.${fnv1a(text, 0x01000193).toString(36)}`;
+}
+
+/**
+ * An attachment's content for its key: the file it stands for by its hash
+ * (its original's — the archive's copy of it may be another picture of the
+ * same file), else its data. An original only carries no data of its own.
+ */
+function attachmentContent(a: { dataUrl?: string; originalOnly?: boolean; original?: { sha256?: string } }): string | null {
+    if (a.original?.sha256) return `sha:${a.original.sha256.toLowerCase()}`;
+    return a.originalOnly ? null : a.dataUrl || null;
+}
+
+/**
+ * The places of the tree's own files in a version of the research that
+ * came with them (`tree.ged?…&media=app`, spec 108 §5): each portrait,
+ * couple's photo and attachment as its owner in the research (P…, F…), what
+ * it is there and a sample of its content — the base a later version is read
+ * against (carryOverMedia `base`): a file at a place of the base that the
+ * archive no longer gives there was taken off (another window removed it),
+ * one not in the base was added here since and is kept. Small: no data.
+ */
+export function researchMediaKeys(data: StromData): string[] {
+    const out = new Set<string>();
+    const add = (key: string | null): void => {
+        if (key && out.size < MEDIA_BASE_MAX) out.add(key);
+    };
+    const files = personMediaIndex(data);
+    for (const p of Object.values(data.persons ?? {})) {
+        if (!p) continue;
+        const owner = researchPersonRef(p.refn);
+        if (!owner) continue;
+        add(mediaPlaceKey(owner, 'p', p.photo));
+        for (const a of files.get(p.id) ?? []) add(mediaPlaceKey(owner, 'a', attachmentContent(a)));
+    }
+    for (const u of Object.values(data.partnerships ?? {})) {
+        if (u?.photo) add(mediaPlaceKey(researchFamilyRef(u.researchId), 'c', u.photo));
+    }
+    return [...out];
 }
 
 /**
@@ -1246,7 +2993,10 @@ export interface MediaCarryOver {
  * cut in the app), so an update would drop them. Carry them over from the
  * previous state onto `next` (already through stabilizeIds, so ids match;
  * people without a REFN yet are paired by matchUnlinkedPersons):
- * - a person's photo when the research has none for them;
+ * - a person's photo when the research has none for them, and the original
+ *   it was cut from (photoSource, spec 107) while that original is still there;
+ * - a couple's photo when the research has none for that couple (same id,
+ *   else the same two people);
  * - attachments the research does not have (by id or content); a link to a
  *   source the update no longer has is dropped;
  * - excerpts without a `clip` (clipped ones belong to the research) to the
@@ -1257,49 +3007,211 @@ export interface MediaCarryOver {
  * - the tree's decisions on its data quality (carryOverTreeDecisions);
  * - the app's own fields of locations that did not move (keepPlaceOrigins).
  * What belongs to a person or source missing from `next` is counted as lost.
+ * `base` (spec 108 K2.3): `next` came with the tree's own files from a
+ * research that keeps them; the places its last such version gave
+ * (researchMediaKeys). A portrait, couple's photo or attachment at one of
+ * them is the archive's: never carried over, never lost. Null: no such
+ * version came yet (the first write with the files not gone) — all kept.
+ * With the files (a base or null), a file the archive names by its name
+ * alone (an original only) whose picture the previous state holds (an
+ * attachment with that original) keeps that picture in its place. Left out
+ * (undefined): a version without them, all as ever.
  * Returns a new object; neither input is changed.
  */
-export function carryOverMedia(next: StromData, previous: StromData): MediaCarryOver {
+export function carryOverMedia(next: StromData, previous: StromData, base?: ReadonlySet<string> | null): MediaCarryOver {
     let lost = 0;
+    let carried = 0;
+    /**
+     * A research that keeps the tree's own files, `next` a version with them
+     * (`base`: the places its last such version gave, researchMediaKeys):
+     * the archive is the truth for what it gave — a file at a place of the
+     * base is never carried over (the archive took it off) nor lost (it keeps
+     * it). Only files added here since are kept. Without a base all as ever.
+     */
+    const fromArchive = (owner: string | null, kind: 'p' | 'c' | 'a', content: string | null | undefined): boolean => {
+        if (!base) return false;
+        const key = mediaPlaceKey(owner, kind, content);
+        return !!key && base.has(key);
+    };
     const persons = { ...(next.persons ?? {}) };
     const unlinked = matchUnlinkedPersons(next, previous);
     const sources = next.sources ? { ...next.sources } : undefined;
     const sourceExists = (id: string | undefined): boolean => !!id && !!sources?.[id];
+    const currentId = (id: PersonId): PersonId | undefined => (persons[id] ? id : unlinked.get(id)) as PersonId | undefined;
+
+    // The couples' photos (spec 107), before the people: a portrait cut from
+    // one needs it in place. The research's own photo of the couple wins.
+    const partnerships = { ...(next.partnerships ?? {}) };
+    let unionsChanged = false;
+    /** Where each previous union with a photo is now (same id, else the same couple). */
+    const unionNow = new Map<PartnershipId, PartnershipId>();
+    for (const [uid, old] of Object.entries(previous.partnerships ?? {}) as [PartnershipId, Partnership][]) {
+        if (!old?.photo) continue;
+        const archived = fromArchive(researchFamilyRef(old.researchId), 'c', old.photo);
+        let cur: Partnership | undefined = partnerships[uid];
+        if (!cur) {
+            const a = currentId(old.person1Id), b = currentId(old.person2Id);
+            cur = a && b ? Object.values(partnerships).find(u =>
+                (u.person1Id === a && u.person2Id === b) || (u.person1Id === b && u.person2Id === a)) : undefined;
+        }
+        if (!cur) {
+            if (!archived) lost++;
+            continue;
+        }
+        unionNow.set(uid, cur.id);
+        // The same photo back without its original's hash (a research that does not keep it): the original stays named.
+        if (sameImageSync(cur.photo, old.photo) && old.photoOriginal && !cur.photoOriginal) {
+            partnerships[cur.id] = { ...cur, photoOriginal: old.photoOriginal };
+            unionsChanged = true;
+            continue;
+        }
+        if (cur.photo || archived) continue;
+        carried++;
+        partnerships[cur.id] = {
+            ...cur, photo: old.photo,
+            ...(old.photoOriginalName ? { photoOriginalName: old.photoOriginalName } : {}),
+            ...(old.photoDate ? { photoDate: old.photoDate } : {}),
+            ...(old.photoOriginal ? { photoOriginal: old.photoOriginal } : {}),
+        };
+        unionsChanged = true;
+    }
+
+    // The tree's files (data v24: StromData.media), by record: a record is
+    // replaced (never changed in place) when it takes a picture or a place.
+    const media: Record<string, Attachment> = { ...(next.media ?? {}) };
+    let mediaChanged = false;
+    const view = { media };
+    const previousFiles = personMediaIndex(previous);
+    /** The same file as `a` among `have`: by id, the same picture or (an original only, or with the files) the same original. */
+    const sameFileIn = (have: readonly Attachment[], a: Attachment): Attachment | undefined => {
+        const sha = a.original?.sha256?.toLowerCase();
+        return have.find(h => h.id === a.id
+            || (!!a.dataUrl && !a.originalOnly && !h.originalOnly && sameImageSync(h.dataUrl, a.dataUrl))
+            || (!!sha && (a.originalOnly || base !== undefined) && h.original?.sha256?.toLowerCase() === sha));
+    };
+    const addPlaces = (rec: Attachment, places: readonly MediaPlace[]): void => {
+        const add = places.filter(pl => !rec.places.some(o => samePlace(o, pl)));
+        if (!add.length) return;
+        media[rec.id] = { ...rec, places: [...rec.places, ...add] };
+        mediaChanged = true;
+    };
 
     for (const [id, old] of Object.entries(previous.persons ?? {})) {
         if (!old) continue;
-        const media = (old.photo ? 1 : 0) + (old.attachments?.length ?? 0);
-        if (!media) continue;
-        const curId = (persons[id as PersonId] ? id : unlinked.get(id)) as PersonId | undefined;
+        const owner = researchPersonRef(old.refn);
+        const photoArchived = !!old.photo && fromArchive(owner, 'p', old.photo);
+        const oldFiles = previousFiles.get(id as PersonId) ?? [];
+        const ownAttachments = oldFiles.filter(a => !fromArchive(owner, 'a', attachmentContent(a)));
+        const count = (old.photo && !photoArchived ? 1 : 0) + ownAttachments.length;
+        /** With the tree's files: a picture held here of a file the archive may name by its name alone. */
+        const shows = base !== undefined && oldFiles.some(a => !a.originalOnly && a.original?.sha256);
+        if (!count && !shows) continue;
+        const curId = currentId(id as PersonId);
         const cur = curId ? persons[curId] : undefined;
         if (!curId || !cur) {
-            lost += media;
+            lost += count;
             continue;
         }
         const out = { ...cur };
         let changed = false;
-        if (old.photo && !cur.photo) {
+        if (old.photo && !cur.photo && !photoArchived) {
+            carried++;
             out.photo = old.photo;
             if (old.photoOriginalName) out.photoOriginalName = old.photoOriginalName;
+            if (old.photoDate) out.photoDate = old.photoDate;
             changed = true;
         }
-        const have = cur.attachments ?? [];
-        const ids = new Set(have.map(a => a.id));
-        // An original only carries the shared page icon as its data: found by its hash, never by that.
-        const urls = new Set(have.filter(a => !a.originalOnly).map(a => a.dataUrl).filter(Boolean));
-        const shas = new Set(have.map(a => a.original?.sha256).filter(Boolean));
-        const extra = (old.attachments ?? [])
-            .filter(a => !ids.has(a.id) && !(a.dataUrl && !a.originalOnly && urls.has(a.dataUrl)) && !(a.originalOnly && shas.has(a.original?.sha256)))
-            .map(a => {
-                if (a.sourceId === undefined || sourceExists(a.sourceId)) return a;
-                const { sourceId: _gone, ...rest } = a;
-                return rest;
-            });
-        if (extra.length) {
-            out.attachments = [...have, ...extra];
+        // With the tree's files: one the archive names by its name alone keeps the picture held here of it.
+        if (base !== undefined) {
+            const shown = new Map(oldFiles.filter(a => !a.originalOnly && a.original?.sha256)
+                .map(a => [a.original!.sha256.toLowerCase(), a] as const));
+            for (const a of personMedia(view, curId)) {
+                const was = a.originalOnly && a.original?.sha256 ? shown.get(a.original.sha256.toLowerCase()) : undefined;
+                if (!was) continue;
+                const { originalOnly: _only, ...rest } = a;
+                media[a.id] = { ...rest, dataUrl: was.dataUrl, mimeType: was.mimeType, sizeBytes: was.sizeBytes, original: { ...a.original!, ...was.original! } };
+                mediaChanged = true;
+            }
+        }
+        const have = personMedia(view, curId);
+        for (const a of ownAttachments) {
+            if (sameFileIn(have, a)) continue;
+            // At this person as the file was (a fact, an event), at its sources still there.
+            const places: MediaPlace[] = [
+                ...a.places.filter(pl => placePersonId(pl) === id).map(pl => ({ ...pl, personId: curId } as MediaPlace)),
+                ...a.places.filter(pl => 'sourceId' in pl && sourceExists(pl.sourceId)),
+            ];
+            const there = media[a.id];
+            if (there) addPlaces(there, places);
+            else {
+                const { removed: _removed, ...rest } = a;
+                media[a.id] = { ...rest, places };
+                mediaChanged = true;
+            }
+            carried++;
             changed = true;
+        }
+        // The original the portrait was cut from (spec 107): the research
+        // keeps no such link, so it comes along with the portrait it belongs
+        // to while its original is still there.
+        const src = old.photoSource;
+        if (src && old.photo && sameImageSync(out.photo, old.photo) && !cur.photoSource) {
+            let carriedSource: PortraitSource | undefined;
+            if (src.attachmentId) {
+                const att = oldFiles.find(a => a.id === src.attachmentId);
+                const now = att && personMedia(view, curId).find(a => a.id === att.id || (!a.originalOnly && !!att.dataUrl && sameImageSync(a.dataUrl, att.dataUrl)));
+                if (now) carriedSource = { ...src, attachmentId: now.id };
+            } else if (src.partnershipId) {
+                const uid = unionNow.get(src.partnershipId);
+                const union = uid ? partnerships[uid] : undefined;
+                if (union && sameImageSync(union.photo, previous.partnerships[src.partnershipId]?.photo)
+                    && (union.person1Id === curId || union.person2Id === curId)) carriedSource = { ...src, partnershipId: union.id };
+            }
+            if (carriedSource) {
+                out.photoSource = carriedSource;
+                changed = true;
+            }
         }
         if (changed) persons[curId] = out;
+    }
+
+    // Files at couples and files of a source alone: the research's file does
+    // not carry them, so they come along to the couple (same id, else the
+    // same two people) and the source still there.
+    const unionOf = (uid: PartnershipId): PartnershipId | undefined => {
+        if (partnerships[uid]) return uid;
+        const old = previous.partnerships?.[uid];
+        if (!old) return undefined;
+        const a = currentId(old.person1Id), b = currentId(old.person2Id);
+        return a && b ? Object.values(partnerships).find(u =>
+            (u.person1Id === a && u.person2Id === b) || (u.person1Id === b && u.person2Id === a))?.id : undefined;
+    };
+    for (const a of allMedia(previous)) {
+        const atPerson = a.places.some(pl => isPersonPlace(pl));
+        const places: MediaPlace[] = [];
+        let gone = false;
+        for (const pl of a.places) {
+            if ('partnershipId' in pl) {
+                const uid = unionOf(pl.partnershipId);
+                if (uid) places.push({ ...pl, partnershipId: uid });
+                else gone = true;
+            } else if (!atPerson && 'sourceId' in pl) {
+                if (sourceExists(pl.sourceId)) places.push(pl);
+                else gone = true;
+            }
+        }
+        if (!places.length) {
+            if (gone && !atPerson) lost++;
+            continue;
+        }
+        const there = media[a.id] ?? sameFileIn(Object.values(media), a);
+        if (there) addPlaces(there, places);
+        else {
+            const { removed: _removed, ...rest } = a;
+            media[a.id] = { ...rest, places };
+            mediaChanged = true;
+            carried++;
+        }
     }
 
     for (const [id, old] of Object.entries(previous.sources ?? {})) {
@@ -1323,11 +3235,12 @@ export function carryOverMedia(next: StromData, previous: StromData): MediaCarry
         }
         const have = cur.excerpts ?? [];
         const ids = new Set(have.map(e => e.id));
-        const urls = new Set(have.map(e => e.dataUrl));
+        // The same crop in either form (the tree's pooled reference, the research's data URL).
+        const sameCrop = imageFinder(have.map(e => [e.dataUrl, true] as const));
         // A research file need not mark its crops (clip): when the research
         // brings crops of its own, only those cut here from an attachment are
         // surely the app's — anything else could duplicate a newer crop.
-        const extra = own.filter(e => !ids.has(e.id) && !urls.has(e.dataUrl) && (!have.length || e.fromAttachmentId));
+        const extra = own.filter(e => !ids.has(e.id) && !sameCrop(e.dataUrl) && (!have.length || e.fromAttachmentId));
         if (extra.length) sources[id] = { ...cur, excerpts: [...have, ...extra] };
     }
 
@@ -1336,8 +3249,12 @@ export function carryOverMedia(next: StromData, previous: StromData): MediaCarry
     // of them) — the research's GEDCOM does not carry the marks.
     // The app's own fields of a location (who put it there, "Keep") — the
     // research's GEDCOM carries the coordinates only (spec 034).
-    const data = keepPlaceOrigins(carryOverTreeDecisions({ ...next, persons, ...(sources ? { sources } : {}) }, previous), previous);
-    return { data, lost };
+    // The lists of people and the date each person came into the tree are the
+    // tree's own (spec 084 §8): a person new here gets the research's date or now.
+    const data = keepPersonListData(
+        keepPlaceOrigins(carryOverTreeDecisions({ ...next, persons, ...(unionsChanged ? { partnerships } : {}), ...(sources ? { sources } : {}), ...(mediaChanged ? { media } : {}) }, previous), previous),
+        previous, new Date().toISOString());
+    return { data, lost, carried };
 }
 
 /**
@@ -1386,15 +3303,26 @@ export function carryOverUnknownPartners(next: StromData, previous: StromData): 
  * never text. Long strings (images, transcripts) are never ids.
  */
 function remapIds(value: unknown, map: Map<string, string>): unknown {
-    if (typeof value === 'string') return value.length <= 256 ? map.get(value) ?? value : value;
+    if (typeof value === 'string') return value.length <= 256 ? remapId(value, map) : value;
     if (value === null || typeof value !== 'object') return value;
     if (Array.isArray(value)) return value.map(v => (v === undefined ? null : remapIds(v, map)));
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
         if (v === undefined || typeof v === 'function') continue;
-        out[map.get(k) ?? k] = remapIds(v, map);
+        out[remapId(k, map)] = remapIds(v, map);
     }
     return out;
+}
+
+/** An id, or a fact of an event named by its id (`event:<id>`, `event:<id>.date`), mapped. */
+function remapId(s: string, map: Map<string, string>): string {
+    const direct = map.get(s);
+    if (direct !== undefined) return direct;
+    if (!s.startsWith('event:')) return s;
+    const dot = s.indexOf('.', 6);
+    const id = dot < 0 ? s.slice(6) : s.slice(6, dot);
+    const to = map.get(id);
+    return to === undefined ? s : `event:${to}${dot < 0 ? '' : s.slice(dot)}`;
 }
 
 // ==================== LIVE BRIDGE MESSAGES ====================
@@ -1406,12 +3334,166 @@ export interface LiveWorker {
     task: string;
     /** The person the work is about (REFN "P12"), when the research says. */
     person?: string;
+    /** The couple the work is about (the research's family "F0054"), when it names a family instead of a person. */
+    family?: string;
     /** The run waits between sessions (its gate said wait, e.g. the usage limit). */
     paused?: { until: string; reason: string };
     /** The research direction of the task ("G0002"; a newer research). */
     research?: string;
     /** The agent's session ("N0132"; a newer research): it can be finished. */
     session?: string;
+    /** The place record the work is about ("L0001"; with the feature `working.place`). */
+    place?: string;
+    /**
+     * The task is not of the line in `research` but helps it, and how (as `queue[].why.by`; with the feature
+     * `working.helps`). Absent with `research`: a task of the line.
+     */
+    helps?: QueueHelpsBy;
+    /** The branch of the task ("B-P0208"): outside the lines, or added to the line (with the feature `working.helps`). */
+    branch?: string;
+    /** The run the row belongs to (`/status.runs[].id`, spec 126 U10); absent: not said (matched by `session`). */
+    run?: string;
+    /** The session holds its task, kept alive by its signs (`task.holds`, spec 127). */
+    hold?: WorkHold;
+    /** The run waits for an archive another session uses (`archive.holds`, spec 127); `paused` says it too. */
+    waits?: { archive: string; since: string; until: string };
+    /** The agent's own browser saves a book's images for the task (`working.saving`). */
+    saving?: WorkSaving;
+}
+
+/**
+ * `working[].saving`: the book (`recordset`, "B0007") whose images the agent's browser saves, `saved` of the `of`
+ * handed to the browser in this session. `of` grows (one image is handed at a time): not a known total.
+ */
+export interface WorkSaving { recordset: string; saved: number; of: number }
+
+/** The bridge says who holds a task and till when (`working[].hold`, `queue[].heldBy`; spec 127). */
+export const TASK_HOLDS_FEATURE = 'task.holds';
+/** The bridge says which archive a run waits for and who uses it now (`working[].waits`, `queue[].archiveHeld`; spec 127). */
+export const ARCHIVE_HOLDS_FEATURE = 'archive.holds';
+/** Which of the two the research says (both false: an older research, nothing shown). */
+export interface HoldsSaid { task: boolean; archive: boolean }
+const NO_HOLDS: HoldsSaid = { task: false, archive: false };
+/** The holds a research's features let through. */
+export function holdsSaid(features: readonly string[] | null | undefined): HoldsSaid {
+    return { task: !!features?.includes(TASK_HOLDS_FEATURE), archive: !!features?.includes(ARCHIVE_HOLDS_FEATURE) };
+}
+
+/** Who started the holding session: a run, a conversation from the app, an agent working directly. */
+export type HoldBy = 'run' | 'chat' | 'agent';
+/** A session's hold of its task. */
+export interface WorkHold {
+    by: HoldBy;
+    since: string;
+    /** The last sign of life (a strom command, a run's beat). */
+    beat: string;
+    /** Free by then at the latest without another sign; absent: a live process on the research's computer holds it (free when it ends). */
+    until?: string;
+}
+/** A queued task another live session holds (`queue[].heldBy`). */
+export interface QueueHeldBy extends WorkHold {
+    session: string;
+    /** The agent's name ("Claude Code"; "Agent" in the research's language when unknown). */
+    who: string;
+}
+/** A queued task's archive with limited access, used by another session now (`queue[].archiveHeld`). */
+export interface QueueArchiveHeld {
+    site: string;
+    until: string;
+    /** True: a session of this research holds it; false: another research sharing the folder, or a bulk download. */
+    own: boolean;
+    /** `waiting`: nobody holds it, but other work has waited for it longer and goes first. */
+    by: HoldBy | 'fetch' | 'waiting';
+    session?: string;
+    since?: string;
+    beat?: string;
+}
+
+/** The bridge names the place record of a row of `working` (`working[].place`, research 1.28). */
+export const WORKING_PLACE_FEATURE = 'working.place';
+/** The bridge says how a row of `working` helps its line, and its branch (`working[].helps`, `branch`; spec 036 K1.8). */
+export const WORKING_HELPS_FEATURE = 'working.helps';
+/** The bridge says how many images the agent's browser saved for a row of `working` (`working[].saving`). */
+export const WORKING_SAVING_FEATURE = 'working.saving';
+
+// ==================== RUNS (spec 126 U10) ====================
+// The words of `features` for the runs of the directions, in ONE place: named as the app asked the research
+// (docs: the bridge's shape); a different answer of the research changes only these.
+
+/** `/status.runs`, `/status.limits`, `researches[].run/canStart/why/agent`, `queue[].run`, the `work` link with `research=`. */
+export const RUN_LINES_FEATURE = 'run.lines';
+/** `/status.agents` and `agent=` in the `work` link (the agent of a direction's run). */
+export const RUN_AGENTS_FEATURE = 'run.agents';
+/** `POST <token>/runs/stop {run}`: stop one run without its terminal. */
+export const RUN_STOP_FEATURE = 'run.stop';
+/** `POST <token>/runs/stop {run, finish: true}` (end at once) and `runs[].stop`/`taskText` (spec 157 K3.3). */
+export const RUN_FINISH_FEATURE = 'run.finish';
+/** `POST <token>/settings/runs {max}`: the most runs at once, written from the app. */
+export const RUN_LIMIT_FEATURE = 'run.limit';
+/** `POST <token>/directions/preview` and `moveTasks` of `POST <token>/directions`: tasks moved into a narrower direction. */
+export const DIRECTIONS_MOVE_FEATURE = 'directions.move';
+
+/** A run's state as the bridge says it: starting, at work, between two sessions, waiting (`paused`), finishing. */
+export type LiveRunWireState = 'working' | 'between' | 'paused' | 'finishing';
+
+/** Why a run ended (`runsEnded[].why`): its work done, stopped, the usage limit, a gate, its time, an archive, an error. */
+export type RunEndedWhy = 'done' | 'stopped' | 'limit' | 'gate' | 'time' | 'archive' | 'error';
+
+/** One run of `/status.runsEnded` (ended in the research's last 10 minutes), checked. */
+export interface LiveRunEnded {
+    id: string;
+    /** The direction of its own run ("G0001"); null: the general run. */
+    research: string | null;
+    agent: string;
+    /** Since when it ran ('' = not said) and when it ended (ISO, always valid). */
+    since: string;
+    ended: string;
+    /** Why it ended; null: a word not known here (shown without a reason). */
+    why: RunEndedWhy | null;
+}
+
+/** One run of `/status.runs` (a `strom run` worker: the general one or a direction's own), checked. */
+export interface LiveRunWire {
+    /** The worker's id, the same through its sessions and pauses ("run-1a07"). */
+    id: string;
+    /** The direction of its own run ("G0001"); null: the general run (the whole queue). */
+    research: string | null;
+    /** The agent's id (`agents[].id`) and the name shown. */
+    agent: string;
+    agentName: string;
+    model?: string;
+    /** Since when it runs (ISO; '' = not said). */
+    since: string;
+    state: LiveRunWireState;
+    /** `paused`: until when (ISO; '' = not said), why (`limit`, `browser`, `download`, `archive`, or another text) and since when. */
+    paused?: { until: string; reason: string; since?: string };
+    /** The session working now ("N0141"), the task ("T0388") and its last step (at most 200 characters). */
+    session?: string;
+    task?: string;
+    lastStep?: string;
+    /** How many sessions it has had. */
+    sessions?: number;
+    /**
+     * Asked to end (`run.finish`, spec 157 K3.3; state `finishing`): `stop` after the task it works on, `finish` at
+     * once (the agent writes what it found and the run ends; the task stays queued). Absent: not asked.
+     */
+    stop?: 'stop' | 'finish';
+    /** The task it works on in words (at most 200 characters), beside `task`. */
+    taskText?: string;
+}
+
+/** `/status.limits`: the most runs at once (`run.parallel`), how many run now, the highest value the research takes. */
+export interface LiveRunLimits {
+    maxRuns: number;
+    running: number;
+    cap?: number;
+}
+
+/** One agent of `/status.agents`: its id, its name, and whether it is the research's own. */
+export interface LiveAgent {
+    id: string;
+    name: string;
+    default?: true;
 }
 
 /** Something the research waits for from the user. */
@@ -1438,11 +3520,43 @@ export interface LiveWaiting {
     /** The research direction of the task ("G0002"; a newer research). */
     research?: string;
     /**
+     * Everyone a task is about (`persons`, spec 150 K2.1, `waiting.persons`): REFNs in the task's order, no
+     * duplicates, `person` among them when it names one. Absent from an older research (only `person` counts then).
+     * (Not `persons`: a branch's `persons` is its count of people.)
+     */
+    personIds?: string[];
+    /**
      * 'story': a new version of an approved story (the person's, or with `partner` the couple's), not a task.
      * 'permission': the research asks how it may download from an archive (`host`); `on` carries its terms.
+     * 'houseStory' (spec 145 T4): a house's story (or its new version) waits for approval — the research's `story`
+     * without a person, its id the house's record (A…), the house's key in `house`; never a person's story.
+     * 'import' (`waiting.import`, 1127): one send of the app added many people the research holds as written by a
+     * person; it asks whether they came from a family tree (import, merge). Its id `W-S-I…`, its send in `importAsk`.
      * The rest only from a research with `waiting.groups` in its features (see below).
      */
-    kind?: 'story' | 'permission' | 'place' | WaitingTaskKind;
+    kind?: 'story' | 'houseStory' | 'permission' | 'place' | 'branch' | 'hypothesis' | 'aside' | 'import' | WaitingTaskKind;
+    /** 'import': the send it asks about (its input, day, how many people it added, up to 3 of them). */
+    importAsk?: WaitingImportAsk;
+    /**
+     * 'aside' (`inbox.aside`): a file of a book's inbox folder the research set aside (`/status.books.aside`), made
+     * an item here (asideWaiting): its id `aside:<book>/<file>`, its book in `book`, a decision (section 'decide').
+     */
+    aside?: LiveBookAside;
+    /**
+     * 'hypothesis' (spec 074, V13; a research that decides hypotheses from the app): the item's id is the
+     * hypothesis ("H0022"), `person` the first person of its question; the agent's proposal (a version's
+     * letter, or 'none': no version holds) and whether it can be decided by a version from the app (`pick`).
+     * Its question, versions and proposal's sentence come from the research's tree (GEDCOM), by its id.
+     */
+    proposal?: string;
+    pick?: true;
+    /**
+     * 'branch' (`offLine.branches`): a branch outside the directions grew; the research asks once what to do with it.
+     * The branch, its tasks and people (the line it is near is `research`).
+     */
+    branch?: string;
+    tasks?: number;
+    persons?: number;
     /**
      * 'place' (spec 034 §9, `places.answer`): the research asks where a place
      * is. Its record id (the item's id is the same "L…"), the texts of the
@@ -1458,6 +3572,8 @@ export interface LiveWaiting {
     by?: PlaceRecordBy;
     /** form: the change of the facts' place text the research proposes. */
     change?: WaitingPlaceChange;
+    /** 'houseStory': the house's key ("belokamen|16"). */
+    house?: string;
     /** A couple's story: the other partner (REFN). */
     partner?: string;
     /** A permission: the archive's host name. */
@@ -1472,6 +3588,8 @@ export interface LiveWaiting {
     phase?: 'sent';
     /** When it was sent (ISO; only with phase 'sent'). */
     sentAt?: string;
+    /** The day it was sent ("2026-11-24"; only with phase 'sent', from a research with `waiting.sentDay`): shown as it is (spec 149). */
+    sentDay?: string;
     /** The research's order (the list comes sorted; kept for after a filter). */
     order?: number;
     /** A task's priority, 1–5. */
@@ -1482,10 +3600,148 @@ export interface LiveWaiting {
     note?: string;
     /** Whom a letter goes to. */
     to?: string;
-    /** Images: the folder for them, how many are saved there and how many the task wants. */
-    inbox?: { dir: string; have: number; want: number };
+    /**
+     * Images of a book (kind 'images', or 'web' with one book): how many of
+     * those asked for are there and how many it wants (absent: not known), the
+     * missing numbers, the book (spec 048, research 1.27); an older research
+     * sends only the folder, have and want.
+     */
+    inbox?: WaitingInbox;
     /** The task link's actions the research offers at it (only those are ever offered). */
     actions?: WaitingAction[];
+    /** The one book the task waits for or works in ("B0002", spec 105); absent: none or several. */
+    book?: string;
+    /** What the research found wrong in how the task's waiting is recorded (spec 109; only with `tasks.audit`). */
+    audit?: WaitingAudit;
+    /** What doing it gains the research (spec 105 K4.1; only with `waiting.gain`): the order "Most helpful". */
+    gain?: WaitingGain;
+    /** The task can go back to the agent from the app (spec 089; only with `waiting.retry`, only at a task). */
+    retry?: WaitingRetry;
+}
+
+/** `/status.features`: a waiting task can go back to the agent from the app (`retry` of its item, `{do: "retry"}`; spec 089). */
+export const WAITING_RETRY_FEATURE = 'waiting.retry';
+/**
+ * `/status.features` (1127): the research asks in Awaiting action whether a big send of the app came from a family
+ * tree (`kind: import`, `W-S-I…`), its preview (`GET waiting/W-S-I…/preview`) and its answer (`POST waiting/W-S-I…`
+ * `{do: import | own}`). Without it no such item is taken.
+ */
+export const WAITING_IMPORT_FEATURE = 'waiting.import';
+
+/** One person of an import question: the research's REFN and name. */
+export interface WaitingImportSample {
+    id: string;
+    name: string;
+}
+
+/** The send an import question asks about (`kind: import`). */
+export interface WaitingImportAsk {
+    /** The research's input of the send ("I0042"). */
+    input: string;
+    /** The day of the send (YYYY-MM-DD). */
+    day: string;
+    /** How many people the send added. */
+    persons: number;
+    /** Up to 3 of them still unedited, in the send's order. */
+    samples: WaitingImportSample[];
+}
+/**
+ * Why a task that can go back to the agent waits now: the agent's browser held
+ * its downloads back, the agent's session stopped midway, the archive's viewer
+ * only lets the agent read the images on screen, the agent's browser is ready
+ * now, the browser extension is not connected, the agent has no browser.
+ */
+export type WaitingRetryWhy = 'held' | 'stopped' | 'screen' | 'ready' | 'no-extension' | 'agent-without-browser';
+export const WAITING_RETRY_WHYS: readonly WaitingRetryWhy[] = ['held', 'stopped', 'screen', 'ready', 'no-extension', 'agent-without-browser'];
+/**
+ * An item's `retry` (spec 089): why it waits (an unknown `why` is told by
+ * `says`, in the research's language), whether the agent only reads it on
+ * screen, the archive's host, how many images it still misses (absent: not
+ * known), when it went back last and waits again, and whether it can go back
+ * now (false: three times in 24 hours, again from `until`). Nothing of it is
+ * worked out in the app.
+ */
+export interface WaitingRetry {
+    why: WaitingRetryWhy | string;
+    screen?: boolean;
+    host?: string;
+    images?: number;
+    says?: string;
+    again?: { at: string };
+    can: boolean;
+    until?: string;
+}
+
+/** Most missing images taken from a `retry`. */
+const MAX_RETRY_IMAGES = 100_000;
+
+/** A valid ISO-like time (Date.parse takes it), or ''. */
+function retryTime(value: unknown): string {
+    const t = cleanText(value, 40);
+    return t && Number.isFinite(Date.parse(t)) ? t : '';
+}
+
+/** An item's `retry`, or null: without a boolean `can` or a word of `why` it is not one. Invalid fields are dropped. */
+export function sanitizeWaitingRetry(value: unknown): WaitingRetry | null {
+    const r = asRecord(value);
+    if (!r || typeof r.can !== 'boolean') return null;
+    const why = typeof r.why === 'string' && /^[a-z][a-z0-9-]{0,40}$/.test(r.why.trim()) ? r.why.trim() : '';
+    if (!why) return null;
+    const host = researchArchiveHost(r.host);
+    const images = typeof r.images === 'number' && Number.isInteger(r.images) && r.images >= 0 && r.images <= MAX_RETRY_IMAGES ? r.images : null;
+    const says = cleanText(r.says, MAX_WAITING_ON);
+    const again = asRecord(r.again) ? retryTime(asRecord(r.again)!.at) : '';
+    const until = r.can ? '' : retryTime(r.until);
+    return {
+        why, ...(r.screen === true ? { screen: true } : {}), ...(host ? { host } : {}), ...(images !== null ? { images } : {}),
+        ...(says ? { says } : {}), ...(again ? { again: { at: again } } : {}), can: r.can, ...(until ? { until } : {}),
+    };
+}
+
+/** `/status.features`: the items of `waiting` say what doing them gains (`gain`; spec 105 K4.1, Strom Research 1.37). */
+export const WAITING_GAIN_FEATURE = 'waiting.gain';
+/** The order "Most helpful" is offered: the research says its items' gains (`waiting.gain`). */
+export function waitingGainOn(s: { features?: readonly string[] | null } | null | undefined): boolean {
+    return !!s?.features?.includes(WAITING_GAIN_FEATURE);
+}
+/** The parts of a gain: a new generation (whose parents are missing), the direct line, the tasks it unblocks. */
+export type WaitingGainPart =
+    | { kind: 'generation'; person?: string; name?: string; missing: 'parents' | 'father' | 'mother' }
+    | { kind: 'line' }
+    | { kind: 'unblocks'; n: number };
+/**
+ * What doing an item gains: its score (only for the order, never shown as a
+ * number), the reason as the research says it (in its language; may be
+ * empty) and the reason's parts.
+ */
+export interface WaitingGain { score: number; says: string; parts: WaitingGainPart[] }
+/** Most parts of a gain kept (the research sends three kinds, one each). */
+const MAX_GAIN_PARTS = 6;
+/** The highest score taken (the research's is at most 180). */
+const MAX_GAIN_SCORE = 1_000_000;
+const GAIN_MISSING: readonly string[] = ['parents', 'father', 'mother'];
+
+/** An item's `gain`, or null: no positive score (an item without a gain goes last, as one with none). Unknown parts are dropped. */
+export function sanitizeWaitingGain(value: unknown): WaitingGain | null {
+    const r = asRecord(value);
+    if (!r || typeof r.score !== 'number' || !Number.isFinite(r.score) || r.score <= 0) return null;
+    const parts: WaitingGainPart[] = [];
+    for (const raw of Array.isArray(r.parts) ? r.parts.slice(0, 20) : []) {
+        const p = asRecord(raw);
+        if (!p) continue;
+        if (p.kind === 'generation' && typeof p.missing === 'string' && GAIN_MISSING.includes(p.missing)) {
+            const person = researchPersonRef(p.person);
+            const name = cleanText(p.name, MAX_NAME);
+            parts.push({ kind: 'generation', ...(person ? { person } : {}), ...(name ? { name } : {}), missing: p.missing as 'parents' | 'father' | 'mother' });
+        } else if (p.kind === 'line') {
+            parts.push({ kind: 'line' });
+        } else if (p.kind === 'unblocks') {
+            const n = asCount(p.n);
+            if (n !== null && n > 0) parts.push({ kind: 'unblocks', n });
+        }
+        if (parts.length >= MAX_GAIN_PARTS) break;
+    }
+    return { score: Math.min(r.score, MAX_GAIN_SCORE), says: cleanText(r.says, 300), parts };
 }
 
 /** What a place question asks: pick a candidate, a location against another, a change of the written place. */
@@ -1518,14 +3774,53 @@ export type WaitingSection = typeof WAITING_SECTIONS[number];
 /** Kinds of places a waiting item is done at. */
 export const WAITING_GROUP_KINDS = ['archive', 'office', 'family', 'web', 'other'] as const;
 export type WaitingGroupKind = typeof WAITING_GROUP_KINDS[number];
-export interface WaitingGroup { key: string; name: string; kind: WaitingGroupKind }
-/** The task link's actions a waiting item may offer (answer: the link without `do`). */
-export const WAITING_ACTIONS = ['answer', 'file', 'note', 'folder', 'sent', 'chat'] as const;
+/** A place items are done at; an archive's group names its website (`url`, research 1.27). */
+export interface WaitingGroup { key: string; name: string; kind: WaitingGroupKind; url?: string }
+/**
+ * The actions a waiting item may offer: the task link's (answer: the link
+ * without `do`), and `images` — images of its book sent from the app through
+ * the bridge (`accepts.media.taskImages`, spec 048).
+ */
+export const WAITING_ACTIONS = ['answer', 'file', 'note', 'folder', 'images', 'sent', 'chat'] as const;
 export type WaitingAction = typeof WAITING_ACTIONS[number];
+/** The actions that go by the task link (all but `images`, which goes through the bridge). */
+export type WaitingLinkAction = Exclude<WaitingAction, 'images'>;
+
+/** Most missing image numbers kept (the research sends at most 50). */
+export const MAX_INBOX_MISSING = 50;
+/** The highest image number taken (`X-Strom-Image`: 1–6 digits). */
+export const MAX_IMAGE_NUMBER = 999_999;
+
+/** A task's images of a book as the research counts them (`inbox` of a waiting item, of a task image's answer). */
+export interface WaitingInbox {
+    /** Of the images asked for, how many are there (registered or lying in the folder). */
+    have: number;
+    /** How many it asks for; absent: not known (a website looked at for one book). */
+    want?: number;
+    /** The numbers still missing, ascending (at most 50); absent: an older research. */
+    missing?: number[];
+    /** The book's title, for the eye (at most 120 characters). */
+    book?: string;
+    /** The images asked for as the research says them ("57–58"). */
+    images?: string;
+    /** The book's record set ("B0012"). */
+    recordset?: string;
+    /** Its folder in the shared inbox (the name alone), and the whole path ('' = not said). */
+    folder?: string;
+    dir: string;
+    /** Files lying in the folder, not taken yet. */
+    lying?: number;
+    /**
+     * The book's next free image number — only at a task that does not know
+     * how many it wants (K044). Its presence says the research numbers a file
+     * without a number itself; an older research leaves it out.
+     */
+    next?: number;
+}
 /** Each kind's chip. */
 const KIND_SECTION: Record<string, WaitingSection> = {
-    story: 'decide', permission: 'decide', place: 'decide', takeover: 'decide', check: 'decide',
-    images: 'images', letter: 'letter', family: 'family', web: 'web', other: 'other',
+    story: 'decide', permission: 'decide', place: 'decide', branch: 'decide', hypothesis: 'decide', takeover: 'decide', check: 'decide',
+    import: 'decide', images: 'images', letter: 'letter', family: 'family', web: 'web', other: 'other',
 };
 
 /** A research direction ("research" in the research, id G…): kinds, state, counts. */
@@ -1552,6 +3847,67 @@ export interface LiveDirection {
     generations?: number[];
     /** What its last session did. */
     last?: { at: string; text: string };
+    /** Its place in the order of work (1 = first; with `caps.directionsOrder`). */
+    order?: number;
+    /** How far it reaches: generations at most, only before a year (absent: no limit). */
+    limits?: DirectionLimits;
+    /** A question direction: the question. */
+    question?: string;
+    /** A review: how far it reaches. */
+    review?: { scope: ResearchReviewScope };
+    /** When it was created (ISO). */
+    created?: string;
+    /** The direction it came from ("G0001"). */
+    parent?: string;
+    /** What it found in its last days (`directions.found`; absent: nothing in them). */
+    found?: DirectionFound;
+    /** The fields below only with `run.lines` in `features` (spec 126 U10). The run that holds the direction (`/status.runs[].id`); absent: none. */
+    run?: string;
+    /** A run of the direction can start now (absent: not said; the app reckons it itself). */
+    canStart?: boolean;
+    /** Why it cannot (with `canStart: false`): one of the fixed words; a word not known here is `unknown`. */
+    why?: DirectionRunWhy;
+    /** The agent the research keeps for the direction's run (`/status.agents[].id`); absent: none kept. */
+    agent?: string;
+}
+
+/**
+ * Why a direction's run cannot start (`researches[].why`, spec 126 U10): it has a run, it is paused or
+ * ended, nothing in its queue, the most runs work, no agent's command line, an archive, a research
+ * waiting for its agent, an older run of the tree (before 1.25); `unknown`: a word not known here.
+ */
+export type DirectionRunWhy = 'running' | 'paused' | 'done' | 'empty' | 'limit' | 'noAgent' | 'archive' | 'waitingAgent' | 'oldRun' | 'unknown';
+const DIRECTION_RUN_WHYS: readonly string[] = ['running', 'paused', 'done', 'empty', 'limit', 'noAgent', 'archive', 'waitingAgent', 'oldRun'];
+
+/** A direction's limits (each absent: no limit of that kind). */
+export interface DirectionLimits {
+    generations?: number;
+    before?: number;
+}
+
+/** What a direction found in its last `days` days: sessions, persons, sources, and (some of) those persons' REFNs. */
+export interface DirectionFound {
+    days: number;
+    sessions: number;
+    persons: number;
+    sources: number;
+    people: string[];
+}
+
+/** What the research's bridge can do with the directions (`/status.caps`, Strom Research 1.26). */
+export interface ResearchCaps {
+    /** Create, edit, set the state and the order through the bridge (`POST /directions…`). */
+    directionsWrite: boolean;
+    /** `researches[]` comes in the order of work, each with `order`; `POST /directions/order`. */
+    directionsOrder: boolean;
+    /** What the order means for the queue: more time on the top ones, or one after another (absent: not said). */
+    orderMode?: 'weight' | 'strict';
+    /** The kinds the bridge creates. */
+    directionKinds: LiveDirectionKind[];
+    /** A second direction of the same person and kind is created. */
+    duplicateDirections: boolean;
+    /** Branches outside the directions, their choices and the reason of a task's place. */
+    offLineBranches: boolean;
 }
 
 /** The bridge's /status (and the `hello` event), checked and cleaned. */
@@ -1605,10 +3961,22 @@ export interface LiveStatus {
     treeKind?: ResearchTreeKind;
     /** `tree.state` (with `tree.state` in `features`): a research, one waiting for its agent, or an archive. */
     treeState?: ResearchTreeState;
+    /**
+     * `tree.demo: true`: the research is the showcase `strom demo` made (spec 143 K2): read like a research,
+     * with nothing of the agent's offered; absent: any other research.
+     */
+    treeDemo?: true;
+    /** `verify` (with `verify` in `features`, not for an archive or a waiting tree): facts by their re-verification state (spec 065). */
+    verify?: LiveVerifyStatus;
     /** `seal` (with `seal.foreign` in `features`): the tree's key is on this computer, or it was sealed on another one. */
     seal?: 'here' | 'elsewhere';
     /** `notDownloaded` (with `tree.notDownloaded` in `features`): files of the tree a cloud folder has not brought down yet. */
     notDownloaded?: number;
+    /**
+     * `treesRoot` (Strom Research 1.37): the folder this computer's research makes new researches in, an absolute
+     * path for display only (the folder of a copy's new research, spec 139 §11.4); absent: not said.
+     */
+    treesRoot?: string;
     /**
      * `experiments` (with `experiments` in `features`): `history` = the research looks for events of the time for this tree;
      * with `experiments.split` also each search alone: `regions` (history of regions) and `places` (history of places).
@@ -1625,15 +3993,134 @@ export interface LiveStatus {
     historyRev?: string;
     /** `quality.rev` (with `quality.read` in `features`): a print of what `GET /quality` returns (spec 021 §D). */
     qualityRev?: string;
+    /** `directions.rev` (with `directions.places` in `features`): a print of who stands where in the lines; read `GET /directions/people` again when it changes. */
+    directionsRev?: string;
     /** `experiments.historyPace` (with `experiments.pace` in `features`): how often the research looks for history. */
     historyPace?: HistoryPace;
     /** `history.placeEstimate` (with `history.place` in `features`): one place's own history, minutes and (measured) USD. */
     historyPlaceEstimate?: { minutes: [number, number]; usd?: [number, number] };
     /** `stories.history` (with `stories.history` in `features`): the research may use the history of places in stories. */
     storiesHistory?: boolean;
+    /**
+     * `census` (with `census` in `features`, spec 106): census records as a source for this research and how many
+     * census tasks are set aside while it is off. Null: the research has the feature but did not say a valid state
+     * (not known); absent: a research without the feature.
+     */
+    census?: LiveCensus | null;
+    /**
+     * `houses` (with `house` in `features`, spec 030): the house histories of this research — the setting, the
+     * revision of all houses (a new one = read `GET /houses` again) and the houses by state. Null: the feature
+     * but no valid state said; absent: a research without the feature.
+     */
+    houses?: LiveHouses | null;
+    /**
+     * `intake` (with `intake.auto` in `features`, spec 130): whether the research sorts a closed batch by itself
+     * (tasks of sorting for the agent). Absent: not said (an archive, a research waiting for its agent, an older
+     * research) — then no switch is offered.
+     */
+    intake?: LiveIntakeSetting;
+    /**
+     * `sort` (with `sort.confirm` in `features`, spec 102 U8): whether Sort with the agent asks for the cost each
+     * time (`ask`) or not (`no`, set only by a person in the research's terminal). Absent: not said (an archive, a
+     * research waiting for its agent, an older research) — then no switch is offered and the dialog asks.
+     */
+    sort?: LiveSortSetting;
+    /**
+     * `hypotheses.decide` (with `hypotheses.decide` in `features`, spec 060): who decides the research's
+     * hypotheses; a value the app does not know reads as `person`. Absent: not said (an archive, a research
+     * waiting for its agent, an older research).
+     */
+    hypothesesDecide?: ResearchHypothesesDecide;
+    /**
+     * `readAgain` (with `read.sourceTask` in `features`, spec 059): the state of each source whose newest reading
+     * differs from its transcript, by source id (S…). Absent: not said (an archive, a research waiting for its agent, an older research).
+     */
+    readAgain?: Record<string, ReadSourceState>;
+    /**
+     * The agent's proposals for confirmed transcripts (`waiting` items of kind `transcript`, with `read.sourceTask` in
+     * `features`), by source id (S…): also for a source with no differing newer reading. Absent: none.
+     */
+    sourceProposals?: Record<string, ReadSourceProposal>;
     /** `busy` (with `status.busy` in `features`): sessions and runs working now; absent: not said (an archive, an older research). */
     busy?: LiveBusy;
+    /**
+     * `handoffs` (with `handoffs` in `features`, Strom Research 1.35): the ids of the links (`&handoff=<uuid>`) the
+     * research took in the last 60 s, lowercase, newest first; absent: not said (an older research).
+     */
+    handoffs?: string[];
+    /** `work` (with `work.link` in `features`, spec 052 §5): the gate and a session's length; absent: not said (an archive, an older research). */
+    work?: LiveWork;
+    /** `caps`: what the bridge does with the directions; absent: an older research, an archive, a research waiting for its agent. */
+    caps?: ResearchCaps;
+    /** `offLine` (with `offLine.branches` in `features`): work outside the directions by branches; absent: not said. */
+    offLine?: LiveOffLine;
+    /** `books` (with `books` in `features`, spec 105): the books of the tasks; absent: not said (an archive, a research waiting for its agent, an older one). */
+    books?: LiveBooks;
+    /** `queueCounts` (with `queue.page` in `features`): the queue's counts for the filters; absent: not said. */
+    queueCounts?: LiveQueueCounts;
+    /** `health` (with `health` in `features`, spec 091): the tree check's print and its last report; absent: not said. */
+    health?: HealthStatus;
+    /** `runs` (with `run.lines` in `features`, spec 126 U10): the runs working now, at most 20; absent: not said. */
+    runs?: LiveRunWire[];
+    /** `runsEnded` (with `run.lines` in `features`): the runs ended in the last 10 minutes and why; absent: not said. */
+    runsEnded?: LiveRunEnded[];
+    /** `limits` (with `run.lines` in `features`): the most runs at once, how many run, the highest value taken; absent: not said. */
+    limits?: LiveRunLimits;
+    /** `agents` (with `run.agents` in `features`): the agents the research can start here; absent: not said. */
+    agents?: LiveAgent[];
+    /** The agent's name (`agent.name`, or a bare name); absent: none said (an archive has none). */
+    agentName?: string;
+    /** `browser` (with `browser.state` in `features`, not for an archive): the agent's browser and its archives; absent: not said. */
+    browser?: BrowserInfo;
+    /**
+     * `live` (with `live.idle` in `features`, spec 064): how long the bridge stays on without work
+     * (`idleMinutes`, 0 = until the computer shuts down or it is switched off) and the choices offered.
+     */
+    live?: LiveIdle;
 }
+
+/** `/status.features` (spec 064): `/status.live` and `POST /live {"idleMinutes"}`. */
+export const LIVE_IDLE_FEATURE = 'live.idle';
+/** `/status.features` (spec 064): `POST /live {"do": "stop"}` switches the bridge off as `strom live stop`. */
+export const LIVE_STOP_FEATURE = 'live.stop';
+/** `/status.features` (spec 064): the link `live?tree=…&do=start` starts the bridge quietly at its last address. */
+export const LIVE_START_FEATURE = 'live.start';
+/** The longest time without work the bridge takes (a week, in minutes). */
+export const LIVE_IDLE_MAX = 10080;
+
+/** `/status.live`: minutes without work before the bridge ends (0: never by itself) and the choices to offer. */
+export interface LiveIdle {
+    idleMinutes: number;
+    idleChoices: number[];
+}
+
+/** The two choices of Settings when the research names none: until the computer shuts down, after 2 hours idle. */
+export const LIVE_IDLE_DEFAULT_CHOICES: readonly number[] = [0, 120];
+
+function liveMinutes(v: unknown): number | null {
+    return typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= LIVE_IDLE_MAX ? v : null;
+}
+
+/** `/status.live` checked: `idleMinutes` a whole number of minutes (0–10080), the choices likewise (at most 8, no repeats). */
+export function sanitizeLiveIdle(value: unknown): LiveIdle | null {
+    const r = asRecord(value);
+    const idleMinutes = liveMinutes(r?.idleMinutes);
+    if (!r || idleMinutes === null) return null;
+    const said = Array.isArray(r.idleChoices) ? r.idleChoices.map(liveMinutes).filter((n): n is number => n !== null) : [];
+    const idleChoices = [...new Set(said)].slice(0, 8);
+    return { idleMinutes, idleChoices: idleChoices.length ? idleChoices : [...LIVE_IDLE_DEFAULT_CHOICES] };
+}
+
+/** `/status.features`: the bridge says the state of the agent's browser (`browser`, spec 048 §11). */
+export const BROWSER_STATE_FEATURE = 'browser.state';
+/** The agent's browser: the extension connected, missing, or an agent whose browser the research does not watch. */
+export type BrowserState = 'ready' | 'no-extension' | 'agent-without-browser';
+/** An archive the agent reaches only through the browser, and whether the research may download from it there. */
+export interface BrowserArchive { host: string; title?: string; permitted: boolean }
+/** `/status.browser`, checked: `url` only for `no-extension` (the extension's store page). */
+export interface BrowserInfo { state: BrowserState; url?: string; archives: BrowserArchive[] }
+/** Most archives of `browser.archives` kept. */
+export const MAX_BROWSER_ARCHIVES = 20;
 
 /** How often the research looks for history (`/status.experiments.historyPace`). */
 export type HistoryPace = 'sometimes' | 'rare' | 'idle';
@@ -1696,6 +4183,315 @@ export const HISTORY_KINDS_FEATURE = 'history.kinds';
 export const HISTORY_ALIGN_FEATURE = 'history.align';
 /** `/status.features` (R7): `/status.stories.history` and `POST /stories {history}`. */
 export const STORIES_HISTORY_FEATURE = 'stories.history';
+/**
+ * `/status.features` (spec 106): census records as a source — `/status.census`, `POST /census {on}`, the task kind
+ * `census` and `known=` of `GET /queue?kind=other`.
+ */
+export const CENSUS_FEATURE = 'census';
+
+/**
+ * `/status.features` of the house histories (spec 030): `house` the houses' reads and `/status.houses`,
+ * `house.material` material and memories to a house (and `house` in `batch/<id>/done`), `house.confirm` a person's
+ * word on a renumbering, a point or "not the same house", `house.import` taking over one's own research in the
+ * research's terminal (a research with an agent, never an archive); part 2 (§4.5): `house.auto` the tree's setting
+ * of house histories (`POST /houses {on}`, `/status.houses.auto`/`estimate`), `house.request` a house asked for
+ * (`POST /houses/request`; a research with an agent). `house.request.direct` is never said: with the setting off a
+ * request always goes through the research's terminal.
+ */
+export const HOUSE_FEATURES = ['house', 'house.material', 'house.confirm', 'house.import', 'house.auto', 'house.request',
+    // spec 145: the agent's chat about a house (`do=chat`, only where the research has its agent); the look of houses
+    // (`/status.houses.look`, `lookCheck`, the town's pictures and field names).
+    'house.chat', 'house.look',
+    // spec 145 T4: the house's story (`story` of `GET /houses/<ref>`, `POST /houses/story`, `story?house=A…`; only where
+    // the research has its agent: never in an archive or the demo).
+    'house.story',
+    // spec 145 T9: `summary.located` (the research placed the house on the map) and `summary.look` (its look is known)
+    // in each row of `GET /houses`; an older research sends neither (= not known, not "no").
+    'house.located', 'house.lookKnown',
+    // spec 145 T12: `story` and `look` ({status, task?}) in each row of `GET /houses`: the Houses window's tags.
+    'house.storyState'] as const;
+export type HouseFeature = typeof HOUSE_FEATURES[number];
+
+/**
+ * Whether a part of the houses is drawn here besides the research saying it can (spec 157 K1.1–K1.3, K2.2):
+ * always outside the device mode; on a device what the gateway carries (`device.houses`): the reads, a house
+ * asked for, confirmed, given a memory or files, its story; searching and talking a house over the agent's
+ * (K3.15); the history by itself (a setting) and a research of one's own taken over from files never.
+ */
+export function houseDeviceAllows(name: HouseFeature): boolean {
+    if (!deviceState) return true;
+    switch (name) {
+        case 'house.request': return researchDeviceAllows('house-request');
+        case 'house.confirm': return researchDeviceAllows('house-confirm');
+        case 'house.material': return researchDeviceAllows('house-material');
+        case 'house.story': return researchDeviceAllows('house-story');
+        case 'house.auto': return researchDeviceAllows('houses-auto');
+        case 'house.import': return researchDeviceLinkAllows('house', { houseDo: 'import' });
+        case 'house.chat': return researchDeviceLinkAllows('house', { houseDo: 'chat' });
+        default: return researchDeviceAllows('houses-read');
+    }
+}
+/** `/status.features`: the houses' reads, `/status.houses` and the task kind `house` (`kind=house`, `known=house`). */
+export const HOUSE_FEATURE: HouseFeature = 'house';
+
+/**
+ * `/status.features` (spec 165 §7): `GET /find` (the research's records searched as `strom find --json`) and the
+ * links `open&show=<ID>` / `open&grep=<query>`.
+ */
+export const FIND_FEATURE = 'find';
+
+/**
+ * Whether the search of the tree asks the research too (spec 165 §7): the research says `find` and this is not a
+ * device of the home network (the gateway answers 403 `device.computer-only`: the results carry the full names and
+ * texts of the research, the device's tree protects the living).
+ */
+export function findFeature(features: readonly string[] | null | undefined): boolean {
+    return !!features?.includes(FIND_FEATURE) && !deviceState;
+}
+
+/** The house tasks by their state (`/status.houses.counts`). */
+export interface LiveHouseCounts {
+    done: number;
+    running: number;
+    queued: number;
+    waiting: number;
+    held: number;
+}
+
+/** Minutes and, once measured, the price in USD of one unit of house work. */
+export interface LiveHouseCost {
+    minutes: number;
+    usd?: number;
+}
+
+/**
+ * What the agent's work on houses takes (`/status.houses.estimate`, or the `estimate` of a 403 `house.link`):
+ * `usd` only when the price is measured (`measured`, at least three house tasks), else the time alone.
+ */
+export interface LiveHouseEstimate {
+    /** The houses and towns counted (the setting's estimate; absent in a request's estimate). */
+    houses?: number;
+    towns?: number;
+    minutes: number;
+    usd?: number;
+    measured: boolean;
+    perHouse: LiveHouseCost;
+    perTown: LiveHouseCost;
+}
+
+/**
+ * A map layer of the houses (`/status.houses.layers`, §4.5): a WMS service; `crs` only for a service that draws in
+ * one system alone (`EPSG:5514`: S-JTSK), absent = it draws in Web Mercator and WGS 84. `label` is in the research's
+ * language; the attribution and the license are always shown whole.
+ */
+export interface LiveHouseLayer {
+    id: string;
+    kind?: string;
+    label: string;
+    type: 'wms';
+    url: string;
+    layers: string;
+    format?: string;
+    crs?: string;
+    attribution: string;
+    license: string;
+    minZoom?: number;
+    /** [west, south, east, north] in degrees. */
+    bbox: [number, number, number, number];
+}
+
+/** `/status.houses`: house histories on for the tree, the revision of every house and its task, the counts. */
+export interface LiveHouses {
+    on: boolean;
+    /** Changes with any house or its task: the list (`GET /houses`) is read again only on a new one. */
+    rev: string;
+    /** Task counts; `held` = house tasks set aside by switching the setting off (not houses). */
+    counts: LiveHouseCounts;
+    /** The houses and towns the setting gives to the agent (part 2); absent when the tree's data give no house. */
+    auto?: { houses: number; towns: number };
+    estimate?: LiveHouseEstimate;
+    /** Map layers whose bbox holds a town of the tree's houses (part 2). */
+    layers?: LiveHouseLayer[];
+    /**
+     * spec 145 T1: the research's setting "Also the look of the houses" (switched only in the research's menu);
+     * absent: not said (an archive, an older research).
+     */
+    look?: boolean;
+}
+
+const houseCount = (v: unknown): number => (typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 10_000_000 ? v : 0);
+const houseNumberOrUndef = (v: unknown, max: number): number | undefined =>
+    (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= max ? v : undefined);
+
+function houseCost(v: unknown, measured: boolean): LiveHouseCost | null {
+    const r = asRecord(v);
+    const minutes = houseNumberOrUndef(r?.minutes, 100_000);
+    if (minutes === undefined) return null;
+    const usd = measured ? houseNumberOrUndef(r?.usd, 1_000_000) : undefined;
+    return { minutes, ...(usd !== undefined ? { usd } : {}) };
+}
+
+/** An estimate of house work, checked: minutes and both units, else null; `usd` kept only when measured. */
+export function sanitizeHouseEstimate(value: unknown): LiveHouseEstimate | null {
+    const r = asRecord(value);
+    if (!r) return null;
+    const measured = r.measured === true;
+    const minutes = houseNumberOrUndef(r.minutes, 10_000_000);
+    const perHouse = houseCost(r.perHouse, measured);
+    const perTown = houseCost(r.perTown, measured);
+    if (minutes === undefined || !perHouse || !perTown) return null;
+    const usd = measured ? houseNumberOrUndef(r.usd, 100_000_000) : undefined;
+    return {
+        ...(r.houses !== undefined ? { houses: houseCount(r.houses) } : {}),
+        ...(r.towns !== undefined ? { towns: houseCount(r.towns) } : {}),
+        minutes, ...(usd !== undefined ? { usd } : {}), measured, perHouse, perTown,
+    };
+}
+
+const LAYER_TEXT = (v: unknown, max: number): string | undefined => {
+    const t = cleanText(v, max);
+    return t ? t : undefined;
+};
+
+/** A map layer, checked: a WMS service on https with its attribution and license and a valid bbox, else null. */
+export function sanitizeHouseLayer(value: unknown): LiveHouseLayer | null {
+    const r = asRecord(value);
+    if (!r || r.type !== 'wms') return null;
+    const id = typeof r.id === 'string' && /^[a-z0-9][a-z0-9._-]{0,39}$/.test(r.id) ? r.id : undefined;
+    let url: string | undefined;
+    try {
+        const u = typeof r.url === 'string' && r.url.length <= 2000 ? new URL(r.url) : null;
+        url = u && u.protocol === 'https:' && !u.username && !u.password ? u.href : undefined;
+    } catch { url = undefined; }
+    const label = LAYER_TEXT(r.label, 200);
+    const layers = typeof r.layers === 'string' && /^[A-Za-z0-9_.:,-]{1,200}$/.test(r.layers) ? r.layers : undefined;
+    const attribution = LAYER_TEXT(r.attribution, 400);
+    const license = LAYER_TEXT(r.license, 200);
+    const b = Array.isArray(r.bbox) && r.bbox.length === 4 && r.bbox.every(x => typeof x === 'number' && Number.isFinite(x))
+        ? r.bbox as number[] : null;
+    const bboxOk = b && Math.abs(b[0]) <= 180 && Math.abs(b[2]) <= 180 && Math.abs(b[1]) <= 90 && Math.abs(b[3]) <= 90 && b[0] < b[2] && b[1] < b[3];
+    if (!id || !url || !label || !layers || !attribution || !license || !b || !bboxOk) return null;
+    const format = typeof r.format === 'string' && /^image\/[a-z0-9.+-]{1,40}$/.test(r.format) ? r.format : undefined;
+    const crs = typeof r.crs === 'string' && /^EPSG:\d{3,6}$/.test(r.crs) ? r.crs : undefined;
+    const kind = typeof r.kind === 'string' && /^[a-z0-9][a-z0-9._-]{0,39}$/.test(r.kind) ? r.kind : undefined;
+    const minZoom = typeof r.minZoom === 'number' && Number.isInteger(r.minZoom) && r.minZoom >= 0 && r.minZoom <= 22 ? r.minZoom : undefined;
+    return {
+        id, ...(kind ? { kind } : {}), label, type: 'wms', url, layers, ...(format ? { format } : {}), ...(crs ? { crs } : {}),
+        attribution, license, ...(minZoom !== undefined ? { minZoom } : {}), bbox: [b[0], b[1], b[2], b[3]],
+    };
+}
+
+/** `/status.houses`, checked: `on` a boolean and a revision, else null (not known); counts not said are 0. */
+export function sanitizeLiveHouses(value: unknown): LiveHouses | null {
+    const r = asRecord(value);
+    if (!r || typeof r.on !== 'boolean' || typeof r.rev !== 'string' || !/^[A-Za-z0-9._-]{1,80}$/.test(r.rev)) return null;
+    const c = asRecord(r.counts) ?? {};
+    const n = houseCount;
+    const autoRec = asRecord(r.auto);
+    const auto = autoRec ? { houses: n(autoRec.houses), towns: n(autoRec.towns) } : undefined;
+    const estimate = r.estimate !== undefined ? sanitizeHouseEstimate(r.estimate) : null;
+    const layers = Array.isArray(r.layers)
+        ? r.layers.slice(0, 50).map(sanitizeHouseLayer).filter((l): l is LiveHouseLayer => !!l) : undefined;
+    return {
+        on: r.on, rev: r.rev, counts: { done: n(c.done), running: n(c.running), queued: n(c.queued), waiting: n(c.waiting), held: n(c.held) },
+        ...(auto ? { auto } : {}), ...(estimate ? { estimate } : {}), ...(layers?.length ? { layers } : {}),
+        ...(typeof r.look === 'boolean' ? { look: r.look } : {}),
+    };
+}
+
+/** `/status.census`: census records on for this research, and the census tasks set aside (null: not known). */
+export interface LiveCensus {
+    on: boolean;
+    /** Open and waiting census tasks set aside while census is off (0 when on); null: not said validly. */
+    held: number | null;
+}
+
+/** `/status.census` (or the `census` of a `POST /census` reply), checked: `on` a boolean, else null (not known). */
+export function sanitizeCensus(value: unknown): LiveCensus | null {
+    const r = asRecord(value);
+    if (!r || typeof r.on !== 'boolean') return null;
+    const held = typeof r.held === 'number' && Number.isInteger(r.held) && r.held >= 0 && r.held <= 10_000_000 ? r.held : null;
+    return { on: r.on, held };
+}
+/**
+ * `/status.features` (spec 130, Strom Research 1.36): a closed batch is sorted by the agent only when the research's
+ * setting says so — `/status.intake {auto}`, `POST /intake {auto}`, and `auto` / `sort` / `tasks` in `batch/<id>/done`.
+ */
+export const INTAKE_AUTO_FEATURE = 'intake.auto';
+
+/** `/status.intake`: the research sorts a closed batch by itself (`auto`). */
+export interface LiveIntakeSetting {
+    auto: boolean;
+}
+
+/** `/status.intake` (or the `intake` of a `POST /intake` reply), checked: `auto` a boolean, else null (not said). */
+export function sanitizeIntakeSetting(value: unknown): LiveIntakeSetting | null {
+    const r = asRecord(value);
+    return r && typeof r.auto === 'boolean' ? { auto: r.auto } : null;
+}
+/**
+ * `/status.features` (spec 102 U8, Strom Research 1.37): `/status.sort.confirm` and `POST /settings/sort {confirm}`.
+ * Only `ask` may be written from the app; `no` is the person's in the research's terminal (403 `sort.raise`).
+ */
+export const SORT_CONFIRM_FEATURE = 'sort.confirm';
+
+/** Whether Sort with the agent asks for the cost each time (`ask`, the default) or not (`no`). */
+export type SortConfirm = 'ask' | 'no';
+
+/** `/status.sort`: the research's setting of sorting with the agent. */
+export interface LiveSortSetting {
+    confirm: SortConfirm;
+}
+
+/** `/status.sort` (or the `sort` of a `POST /settings/sort` reply), checked: `confirm` `ask` or `no`, else null (not said). */
+export function sanitizeSortSetting(value: unknown): LiveSortSetting | null {
+    const r = asRecord(value);
+    return r && (r.confirm === 'ask' || r.confirm === 'no') ? { confirm: r.confirm } : null;
+}
+
+/**
+ * Sort with the agent says its cost before the click (spec 102 U8): always, unless the research says `no`
+ * (read only with `sort.confirm`). The click itself stays the person's either way.
+ */
+export function sortAsksCost(status: Pick<LiveStatus, 'sort'> | null | undefined): boolean {
+    return status?.sort?.confirm !== 'no';
+}
+/**
+ * `/status.features` (spec 123 P2, Strom Research 1.37): `POST /settings/sort {"confirm": "no"}` goes from the app's
+ * page on the research's computer too (without it `no` is refused 403 `sort.raise`: only the research's terminal).
+ */
+export const SORT_CONFIRM_APP_FEATURE = 'sort.confirm.app';
+/**
+ * `/status.features` (spec 123 P2, Strom Research 1.37): `POST /settings/run {"confirm": …}` — whether the app's
+ * actions that start the agent ask in the research's terminal first (`ask`) or start at once (`no`), a setting of
+ * the computer for all its researches; its value is `/status.work.confirm`.
+ */
+export const RUN_CONFIRM_FEATURE = 'run.confirm';
+
+/** `/status.work.confirm` of a research with `run.confirm` (null: the switch is not offered). */
+export function runConfirmOf(status: Pick<LiveStatus, 'work' | 'features'> | null | undefined): SortConfirm | null {
+    return status?.features?.includes(RUN_CONFIRM_FEATURE) ? status.work?.confirm ?? null : null;
+}
+
+/**
+ * Whether a "without asking" switch (`sort.confirm`, `run.confirm`; spec 123 K2.4) is inactive: on a device of the
+ * research's gateway (spec 094) switching on is never offered (the gateway refuses it); switching off goes anywhere.
+ */
+export function confirmSwitchLocked(on: boolean, device: boolean): boolean {
+    return device && !on;
+}
+/**
+ * `/status.features` (spec 060): `/status.hypotheses.decide`, `POST /hypotheses {decide}` and who decided a
+ * hypothesis in the research's file (`_BY`, `DECI`, `_AT`).
+ */
+export const HYPOTHESES_DECIDE_FEATURE = 'hypotheses.decide';
+/**
+ * spec 074 (P1): the research takes a hypothesis decided by a version from the app
+ * (`hypothesis?do=decide&variant=`, `abandon`, `keep-open`, `reopen`), confirmed in its terminal.
+ */
+export const HYPOTHESIS_DECIDE_LINK_FEATURE = 'hypothesis.decide.link';
+/** spec 074 (P2): the research takes the agent's proposals accepted together (`hypotheses?do=accept&ids=`). */
+export const HYPOTHESES_ACCEPT_LINK_FEATURE = 'hypotheses.accept.link';
 
 /** The tree's kind as the status said it, or null (an older research). */
 export function sanitizeTreeKind(value: unknown): ResearchTreeKind | null {
@@ -1760,6 +4556,8 @@ export function sanitizeBatches(value: unknown): LiveBatch[] | null {
 export interface ResearchSendRecord {
     /** The mark the `/sync` reply gave it. */
     intake: string;
+    /** The research's input written from it (`I0412`, what `strom sync undo` takes); absent = not said. */
+    input?: string;
     at: string;
     state: 'pending' | 'written' | 'discarded' | 'replaced' | 'nothing' | 'undone' | 'failed';
     changes: number | null;
@@ -1781,12 +4579,33 @@ export interface ResearchSendRecord {
     conflictIds?: string[];
     /** Taken back and written again since (`resent: true`, or `again`: the mark of that send); absent = not. */
     again?: string;
+    /**
+     * What a written send (or one that took nothing) did not write, as its answer said it (at most 50), and how
+     * many there were in all (`notWrittenCount`); its skipped changes beside them. Read only from a research
+     * with `sync.notWritten.codes` (V5); absent = not said.
+     */
+    notWritten?: SyncNotWritten[];
+    notWrittenCount?: number;
+    skipped?: SyncReply['skipped'];
+    /**
+     * What a written send wrote of the tree's own files (`media`, at most 50; spec 108, a research with
+     * `media.app`), and how many it wrote in all (`mediaCount`, never fewer than listed); absent = none said.
+     */
+    media?: SyncMediaWritten[];
+    mediaCount?: number;
+    /** The sources deleted in the app a written send retracted (`retracted`, spec 117 §4); absent = none said. */
+    retracted?: string[];
+    /** The browser that sent it (`client`, spec 094 K2.4); absent = the send carried none (an older app or research). */
+    client?: DeviceClient;
 }
 
 const SEND_STATES = new Set(['pending', 'written', 'discarded', 'replaced', 'nothing', 'undone', 'failed']);
 
-/** `/status.sends`, or null when the research does not say. Untrusted. */
-export function sanitizeSends(value: unknown): ResearchSendRecord[] | null {
+/**
+ * `/status.sends`, or null when the research does not say. Untrusted. `codes`: a research with
+ * `sync.notWritten.codes` — a written send's `notWritten` / `notWrittenCount` / `skipped` are read too.
+ */
+export function sanitizeSends(value: unknown, codes = false): ResearchSendRecord[] | null {
     if (!Array.isArray(value)) return null;
     const out: ResearchSendRecord[] = [];
     for (const item of value.slice(0, MAX_ITEMS)) {
@@ -1797,6 +4616,7 @@ export function sanitizeSends(value: unknown): ResearchSendRecord[] | null {
             const t = cleanText(v, 40);
             return Number.isFinite(Date.parse(t)) ? t : '';
         };
+        const client = sanitizeResearchClient(r.client);
         out.push({
             intake,
             at: iso(r.at),
@@ -1811,10 +4631,34 @@ export function sanitizeSends(value: unknown): ResearchSendRecord[] | null {
             conflictPersons: conflictPersons(r.conflicts),
             ...(conflictIds(r.conflicts).length ? { conflictIds: conflictIds(r.conflicts) } : {}),
             // Written again since: `resent: true` (1.12.0-rc.21), or `again` (the mark of that send).
+            ...(typeof r.input === 'string' && /^I\d+$/.test(r.input) ? { input: r.input } : {}),
             ...(r.resent === true || r.again === true ? { again: 'yes' } : headerToken(r.again) ? { again: headerToken(r.again)! } : {}),
+            ...(codes && (r.state === 'written' || r.state === 'nothing') ? sendNotWritten(r) : {}),
+            ...(r.state === 'written' ? sendMedia(r) : {}),
+            ...(r.state === 'written' && retractedSources(r.retracted).length ? { retracted: retractedSources(r.retracted) } : {}),
+            ...(client ? { client } : {}),
         });
     }
     return out;
+}
+
+/** A send record's `notWritten` (at most 50), `notWrittenCount` (never fewer than listed) and `skipped`, when it says them. */
+function sendNotWritten(r: Record<string, unknown>): Pick<ResearchSendRecord, 'notWritten' | 'notWrittenCount' | 'skipped'> {
+    const items = sanitizeNotWritten(r.notWritten, true, 50);
+    const skipped = sanitizeSkipped(r.skipped, true);
+    const count = asCount(r.notWrittenCount);
+    return {
+        ...(items.length ? { notWritten: items } : {}),
+        ...(items.length || count ? { notWrittenCount: Math.max(items.length, count ?? 0) } : {}),
+        ...(skipped.length ? { skipped } : {}),
+    };
+}
+
+/** A written send record's `media` (at most 50) and `mediaCount` (never fewer than listed), when it says them. */
+function sendMedia(r: Record<string, unknown>): Pick<ResearchSendRecord, 'media' | 'mediaCount'> {
+    const items = sanitizeMediaWritten(r.media, 50);
+    const count = Math.max(items.length, asCount(r.mediaCount) ?? 0);
+    return { ...(items.length ? { media: items } : {}), ...(count ? { mediaCount: count } : {}) };
 }
 
 /** Conflicts as a count, or a list of them (`[{ person: "P12" }, …]`); null when not said. */
@@ -1877,8 +4721,15 @@ export interface ResearchAccepts {
     mediaMaxBytes: number | null;
     /** It takes a crop's region with a file (`accepts.media.region`). */
     mediaRegion: boolean;
+    /** It takes a couple's original (`accepts.media.family`: `X-Strom-Family` with `PUT /media/<sha256>`, spec 108); absent: no. */
+    mediaFamily?: true;
     /** It takes a file for a waiting task (`accepts.media.task`: `X-Strom-Task` with `PUT /media/<sha256>`); absent: no. */
     mediaTask?: true;
+    /**
+     * It takes images of a book a task waits for (`accepts.media.taskImages`:
+     * `X-Strom-Image`, `X-Strom-Replace` with `X-Strom-Task`, research 1.27); absent: no.
+     */
+    mediaTaskImages?: true;
     /** The kinds of file it takes (`accepts.media.types`); null when it does not say. */
     mediaTypes: { mime: string; ext: string[] }[] | null;
     /** It takes batches ("Add materials", `accepts.media.batch`): at most so many files and bytes, ZIP or not; null: no batches. */
@@ -1970,7 +4821,9 @@ export function sanitizeAccepts(value: unknown): ResearchAccepts | null {
         media: !!asRecord(r.media),
         mediaMaxBytes: mediaMaxBytes(asRecord(r.media)?.max ?? asRecord(r.media)?.maxBytes),
         mediaRegion: asRecord(r.media)?.region === true,
+        ...(asRecord(r.media)?.family === true ? { mediaFamily: true as const } : {}),
         ...(asRecord(r.media)?.task === true ? { mediaTask: true as const } : {}),
+        ...(asRecord(r.media)?.taskImages === true ? { mediaTaskImages: true as const } : {}),
         mediaTypes: mediaTypes(asRecord(r.media)?.types),
         mediaBatch: mediaBatch(asRecord(r.media)?.batch),
         mediaEstimate: mediaEstimate(asRecord(r.media)?.estimate),
@@ -2014,20 +4867,560 @@ export interface LiveQueueItem {
     research?: string;
     /**
      * Off the research's lines and helping none (`tasks.offLine` in `features`): `last` = taken only after the
-     * lines' work; `never` = not taken (work outside the lines is set off in the research). Absent: it does not apply.
+     * lines' work; `never` = not taken (work outside the lines is set off in the research); `occasional` (with
+     * `offLine.branches`) = now and then among the lines' work. Absent: it does not apply.
      */
-    offLine?: 'last' | 'never';
+    offLine?: 'last' | 'never' | 'occasional';
     /**
      * Off the lines by its people but helping the line in `research` (`tasks.offLine` in `features`): it serves a
      * question of the line (`question`), connects people to the tree (`joins`), or the agent said how (`agent`).
      */
     helps?: 'question' | 'joins' | 'agent';
+    /** The branch outside the directions the task belongs to ("B-P0031"; `offLine.branches`). */
+    branch?: string;
+    /** Its own place set by hand (`queue.own`): next once, or after everything else. */
+    own?: 'next' | 'last';
+    /** Why it stands where it stands (`offLine.branches`); absent for tasks about nobody. */
+    why?: QueueWhy;
+    /** Its place in the whole queue, 1 = next (`queue.page`); absent: a task set aside, or an older research. */
+    pos?: number;
+    /** What the task makes (Strom Research 1.31): a person's story, or a piece of history; absent: neither said. */
+    kind?: LiveQueueKind;
+    /** Its kind of work (`queue.kind`, spec 065 K7.4): an unknown word is `other`; absent: not said. */
+    taskKind?: QueueTaskKind;
+    /** The house a task of a house is of (spec 030 §14): its key as `GET /houses` gives it; none for a town's frame. */
+    house?: string;
+    /** The one book the task waits for or works in ("B0002", spec 105); absent: none or several. */
+    book?: string;
+    /** Put forward by "Downloaded book first" (`queue.sameBook`): the book of the last session (spec 105). */
+    sameBook?: string;
+    /** The run that takes it (`/status.runs[].id`, spec 126 U10): a direction's own run; absent: the general run. */
+    run?: string;
+    /** Another live session holds the task (`task.holds`, spec 127); never with `archiveHeld`. */
+    heldBy?: QueueHeldBy;
+    /** The task's archive with limited access is used by another session now (`archive.holds`, spec 127). */
+    archiveHeld?: QueueArchiveHeld;
+}
+
+/** The kinds of a queued task the research names. */
+export type LiveQueueKind = 'story' | 'history';
+
+/** How work outside the directions is taken (the tree's choice, and a branch's own). */
+export type OffLineMode = 'occasional' | 'last' | 'normal' | 'never';
+export const OFF_LINE_MODES: readonly OffLineMode[] = ['occasional', 'last', 'normal', 'never'];
+/** How a task helps a direction (`queue[].why.by`). */
+export type QueueHelpsBy = 'question' | 'joins' | 'agent' | 'partner' | 'branch';
+/** Why a task stands where it stands in the queue (`queue[].why`). */
+export type QueueWhy =
+    | { kind: 'own'; do: 'next' | 'last' }
+    | { kind: 'line'; research: string }
+    | { kind: 'helps'; research: string; by: QueueHelpsBy }
+    | { kind: 'off'; mode: Exclude<OffLineMode, 'never'>; branch?: string }
+    | { kind: 'paused'; research: string };
+
+/** How a branch hangs on a direction: through whom and how they are related. */
+export type BranchRel = 'sibling' | 'partner' | 'child' | 'parent' | 'other';
+/** A branch outside the directions (`/status.offLine.branches[]`). */
+export interface OffLineBranch {
+    id: string;
+    /** The branch's person (REFN), the nearest to a direction. */
+    person: string;
+    via?: { person: string; rel: BranchRel };
+    /** The nearest direction ("G0003"); absent: none near. */
+    nearest?: string;
+    tasks: number;
+    persons: number;
+    /** 2–3 of its tasks, in the queue's order. */
+    samples: { id: string; text: string }[];
+    /** How it is taken now; 'line' = added to the direction `line` (its tasks help it). */
+    mode: OffLineMode | 'line';
+    line?: string;
+    /** Its own choice (not the tree's default). */
+    own: boolean;
+    /** It grew past the research's threshold. */
+    grows?: boolean;
+}
+/** `/status.offLine`: the tree's choice for work outside the directions, and its branches. */
+export interface LiveOffLine {
+    mode: OffLineMode;
+    /** The tree's choice was set by a person (not the default). */
+    own: boolean;
+    /** With 'occasional': about 1 task outside per `share` tasks of the directions. */
+    share: number;
+    /** Ask in Awaiting action about growing branches. */
+    suggest: boolean;
+    tasks: number;
+    queued: number;
+    /** Tasks with their own place set by hand. */
+    ownTasks: number;
+    branches: OffLineBranch[];
 }
 
 /** `/status.features`: queue items say when work outside the lines comes (`offLine`) and how a task helps a line (`helps`). */
 export const TASKS_OFF_LINE_FEATURE = 'tasks.offLine';
 /** `/status.features`: the status says how many sessions and runs work now (`busy`). */
 export const STATUS_BUSY_FEATURE = 'status.busy';
+/** `/status.features`: directions are created and edited through the bridge (spec 038). */
+export const DIRECTIONS_EDIT_FEATURE = 'directions.edit';
+/** `/status.features`: the directions' order is written through the bridge. */
+export const DIRECTIONS_ORDER_FEATURE = 'directions.order';
+/** `/status.features`: a direction says what it found in its last days (`found`). */
+export const DIRECTIONS_FOUND_FEATURE = 'directions.found';
+/** `/status.features`: who is in which direction (`GET /directions/people`). */
+export const DIRECTIONS_PEOPLE_FEATURE = 'directions.people';
+/** `/status.features`: `GET /directions/people` also says where each person stands (`places`, `lines`, `branches`, `rev`; spec 073 §16.9). */
+export const DIRECTIONS_PLACES_FEATURE = 'directions.places';
+/** `/status.features`: branches outside the directions (`offLine.branches`, `GET|POST /offline…`). */
+export const OFF_LINE_BRANCHES_FEATURE = 'offLine.branches';
+
+// ==================== BOOKS OF THE TASKS (spec 105) ====================
+
+/** `/status.features`: the books of the tasks (`/status.books`, `book` on waiting and queued tasks, `POST /books`, the `book` link). */
+export const BOOKS_FEATURE = 'books';
+
+/** How a book's images may be downloaded (the research's word from the archive's terms). */
+export type LiveBookDownload = 'whole' | 'range' | 'selected' | 'none';
+
+/** One book of `/status.books.list`. Optional fields are absent when the research does not know them. */
+export interface LiveBook {
+    /** "B0003". */
+    id: string;
+    title: string;
+    /** "1784-1820" (shown with a dash, only when not in the title already). */
+    years?: string;
+    /** The archive that keeps the book (absent: not known). */
+    archive?: { id?: string; name: string; url?: string };
+    /** 'online-free' | 'online-login' or another word of the research. */
+    access?: string;
+    /** The book's viewer on the archive's website. */
+    url?: string;
+    tasks: number;
+    waiting: number;
+    open: number;
+    parked: number;
+    /** Images of the book (absent: not known). */
+    images?: number;
+    onDisk: number;
+    /** Images not on disk (only with `images`). */
+    missing?: number;
+    /** The images the tasks need ("57-58, 112"; range and selected). */
+    need?: string;
+    /** How many images `need` names (absent: not said, no count is shown). */
+    needCount?: number;
+    download: LiveBookDownload;
+    /** Offered in "Faster by downloading" (whole: even with nothing waiting). */
+    offer?: true;
+    /** The book's folder in the shared inbox. */
+    folder?: string;
+    /** Files in the folder not taken in yet (only > 0). */
+    pending?: number;
+    /** The whole book its archive's terms offer or allow (only with `books.whole`, spec 105 K6.1): its host and whether the person has it. */
+    whole?: LiveBookWhole;
+    /** How to download it by hand (only with `books.whole`): the whole book at once, or image by image; absent: not online. */
+    get?: 'whole' | 'images';
+}
+
+/** A book's whole download (`/status.books.list[].whole`): as one ZIP, after logging in; `own`: the person's word, not the terms'. */
+export interface LiveBookWhole {
+    host: string;
+    have: boolean;
+    own: boolean;
+    zip?: true;
+    login?: true;
+}
+
+/** The research's settings of the books (`books.minTasks`, `queue.sameBook`), as `/status.books.settings` says them. */
+export interface LiveBooksSettings {
+    minTasks: number;
+    minTasksOwn: boolean;
+    sameBook: 'yes' | 'no';
+    sameBookOwn: boolean;
+    /** The default without the tree's own value (absent: 5 / 'no'). */
+    minTasksDefault?: number;
+    sameBookDefault?: 'yes' | 'no';
+}
+
+/** `/status.books`: the settings, the books something waits for or that are offered (at most 100) and how many more. */
+export interface LiveBooks {
+    settings: LiveBooksSettings;
+    list: LiveBook[];
+    more: number;
+    /** Files of the books' inbox folders set aside, newest first (only with `inbox.aside`; absent: none). */
+    aside?: LiveBookAside[];
+    /** The archives of the books whose terms offer or allow the whole book (only with `books.whole`; absent: none). */
+    archives?: LiveWholeArchive[];
+}
+
+/** `/status.features`: the whole book at once (`/status.books.archives`, a book's `whole` and `get`, `POST /books/whole`; spec 105 K6.1–K6.2). */
+export const BOOKS_WHOLE_FEATURE = 'books.whole';
+/** `/status.features`: an archive's waiting tasks set right after the switch (`POST /books/fix`: preview, apply, undo; spec 105 K6.4). */
+export const BOOKS_FIX_FEATURE = 'books.fix';
+/** `/status.features`: a ZIP of a whole book saved to a book's inbox folder is unpacked when it is taken in (spec 105 K6.3). */
+export const INBOX_ZIP_FEATURE = 'inbox.zip';
+
+/** The person's word on an archive's whole book: when and where it was given. */
+export interface LiveWholeOwn {
+    have: boolean;
+    at: string;
+    by: 'terminal' | 'app';
+}
+
+/**
+ * An archive of `/status.books.archives` (spec 105 K6.1–K6.2): its terms offer or allow the whole book at once
+ * (`how`), as one ZIP, after logging in; whether the person has it (`have`: their word `own`, else the terms);
+ * its waiting tasks whose words say the other way (`fix`) and those set right before that can be undone (`undoable`).
+ */
+export interface LiveWholeArchive {
+    host: string;
+    name?: string;
+    how: 'offered' | 'allowed';
+    zip: boolean;
+    login: boolean;
+    have: boolean;
+    own: LiveWholeOwn | null;
+    fix: number;
+    undoable: number;
+}
+
+/** `/status.features`: files of a book's inbox set aside (`/status.books.aside`, `POST /books/aside`; Strom Research 1.36). */
+export const INBOX_ASIDE_FEATURE = 'inbox.aside';
+
+/**
+ * A file of a book's inbox folder the research did not take in: 'other' — another scan than the image saved under
+ * its number (`image`); 'same' — the same scan as an image saved under another number. `media`: the saved image
+ * it is compared with ("M0042"); `at`: when the file was saved. `file` is its name in the inbox folder as the
+ * research keeps it ("3.jpg.other-than-M0001"), the key of the answer; `name` the name it came with ("3.jpg"),
+ * the one shown (asideFileName).
+ */
+export interface LiveBookAside {
+    file: string;
+    name?: string;
+    recordset: string;
+    image?: number;
+    kind: 'other' | 'same';
+    media: string;
+    at: string;
+}
+
+/** Most files set aside taken from one status. */
+const MAX_ASIDE = 200;
+
+/** One file of `/status.books.aside`, or null when it is not one. Untrusted input: every field is checked. */
+export function sanitizeBookAside(value: unknown): LiveBookAside | null {
+    const r = asRecord(value);
+    if (!r) return null;
+    const file = typeof r.file === 'string' && r.file.length <= 255 && !/[\\/\u0000-\u001f]/.test(r.file) && r.file.trim() === r.file ? r.file : '';
+    const recordset = researchBookRef(r.recordset);
+    const kind = r.kind === 'other' || r.kind === 'same' ? r.kind : null;
+    const media = typeof r.media === 'string' && /^M\d{1,7}$/.test(r.media) ? r.media : null;
+    if (!file || file === '.' || file === '..' || !recordset || !kind || !media) return null;
+    const image = imageNumber(r.image);
+    const at = cleanText(r.at, 40);
+    const name = typeof r.name === 'string' && r.name.length <= 255 && !/[\\/\u0000-\u001f]/.test(r.name) && r.name.trim() === r.name ? r.name : '';
+    return {
+        file, ...(name ? { name } : {}), recordset, ...(image !== null ? { image } : {}), kind, media,
+        at: Number.isFinite(Date.parse(at)) ? at : '',
+    };
+}
+
+/**
+ * The name a file set aside is shown by: the name it came with (`name`), else its name in the inbox folder
+ * without the mark the research gave it (".other-than-M0001", ".same-as-M0042").
+ */
+export function asideFileName(a: Pick<LiveBookAside, 'file' | 'name'>): string {
+    if (a.name) return a.name;
+    const bare = a.file.replace(/\.(?:other-than|same-as)-[^.]+$/, '');
+    return bare || a.file;
+}
+
+/** `/status.books.aside`: each file once (the first said), at most MAX_ASIDE. */
+export function sanitizeBooksAside(value: unknown): LiveBookAside[] {
+    const out: LiveBookAside[] = [];
+    const seen = new Set<string>();
+    for (const raw of Array.isArray(value) ? value : []) {
+        if (out.length >= MAX_ASIDE) break;
+        const a = sanitizeBookAside(raw);
+        const key = a ? `${a.recordset}/${a.file}` : '';
+        if (a && !seen.has(key)) { seen.add(key); out.push(a); }
+    }
+    return out;
+}
+
+/** The id of a file set aside as an item of Awaiting action. */
+export function asideWaitingId(a: Pick<LiveBookAside, 'recordset' | 'file'>): string {
+    return `aside:${a.recordset}/${a.file}`;
+}
+
+/**
+ * The files set aside as items of Awaiting action (a decision, under their book), newest first. Their text is
+ * the file's name here (asideFileName); the app's words come where they are drawn (asideWaitingText).
+ */
+export function asideWaiting(books: Pick<LiveBooks, 'aside'> | null | undefined): LiveWaiting[] {
+    return (books?.aside ?? []).map(a => ({
+        id: asideWaitingId(a), what: asideFileName(a), on: '', at: a.at, kind: 'aside' as const, section: 'decide' as const, book: a.recordset, aside: a,
+    }));
+}
+
+/** The fewest and the most tasks of "Book offered from this many tasks". */
+export const BOOKS_MIN_TASKS_MIN = 1;
+export const BOOKS_MIN_TASKS_MAX = 999;
+/** The defaults when the research does not say them. */
+export const BOOKS_MIN_TASKS_DEFAULT = 5;
+export const BOOKS_SAME_BOOK_DEFAULT: 'yes' | 'no' = 'no';
+/** Most books taken from one status (the research sends at most 100). */
+const MAX_BOOKS = 100;
+
+/** A value of "Book offered from this many tasks": a whole number 1–999, else null. */
+export function booksMinTasks(value: unknown): number | null {
+    return typeof value === 'number' && Number.isInteger(value) && value >= BOOKS_MIN_TASKS_MIN && value <= BOOKS_MIN_TASKS_MAX ? value : null;
+}
+
+const yesNo = (v: unknown): 'yes' | 'no' | null => v === 'yes' || v === 'no' ? v : null;
+
+/** `/status.books.settings` (and the `books.settings` of a `POST /books` answer), or null when it is not one. */
+export function sanitizeBooksSettings(value: unknown): LiveBooksSettings | null {
+    const r = asRecord(value);
+    if (!r) return null;
+    const minTasks = booksMinTasks(r.minTasks);
+    const sameBook = yesNo(r.sameBook);
+    if (minTasks === null || sameBook === null) return null;
+    const minDefault = booksMinTasks(r.minTasksDefault);
+    const sameDefault = yesNo(r.sameBookDefault);
+    return {
+        minTasks, minTasksOwn: r.minTasksOwn === true, sameBook, sameBookOwn: r.sameBookOwn === true,
+        ...(minDefault !== null ? { minTasksDefault: minDefault } : {}),
+        ...(sameDefault ? { sameBookDefault: sameDefault } : {}),
+    };
+}
+
+/** One book of `/status.books.list`, or null when its id is wrong. Untrusted input: every field is checked. */
+export function sanitizeBook(value: unknown, whole = false): LiveBook | null {
+    const r = asRecord(value);
+    const id = researchBookRef(r?.id);
+    if (!r || !id) return null;
+    const a = asRecord(r.archive);
+    const archiveName = a ? cleanText(a.name, 160) : '';
+    const archiveId = a && typeof a.id === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(a.id) ? a.id : null;
+    const archiveUrl = a ? webUrl(a.url) : null;
+    const years = cleanText(r.years, 40);
+    const access = typeof r.access === 'string' && /^[a-z][a-z0-9-]{0,39}$/.test(r.access) ? r.access : null;
+    const url = webUrl(r.url);
+    const images = asCount(r.images);
+    const missing = images !== null ? asCount(r.missing) : null;
+    const need = cleanText(r.need, 200);
+    const needCount = need ? asCount(r.needCount) : null;
+    const download: LiveBookDownload = r.download === 'whole' || r.download === 'range' || r.download === 'selected' ? r.download : 'none';
+    const folder = cleanText(r.folder, 200);
+    const pending = asCount(r.pending);
+    const wholeOf = whole ? sanitizeBookWhole(r.whole) : null;
+    const get = whole && (r.get === 'whole' || r.get === 'images') ? r.get : null;
+    return {
+        id, title: cleanText(r.title, 200) || id,
+        ...(years ? { years } : {}),
+        ...(archiveName ? { archive: { ...(archiveId ? { id: archiveId } : {}), name: archiveName, ...(archiveUrl ? { url: archiveUrl } : {}) } } : {}),
+        ...(access ? { access } : {}),
+        ...(url ? { url } : {}),
+        tasks: asCount(r.tasks) ?? 0, waiting: asCount(r.waiting) ?? 0, open: asCount(r.open) ?? 0, parked: asCount(r.parked) ?? 0,
+        ...(images !== null ? { images } : {}),
+        onDisk: asCount(r.onDisk) ?? 0,
+        ...(missing !== null ? { missing } : {}),
+        ...(need ? { need } : {}),
+        ...(needCount !== null && needCount > 0 ? { needCount } : {}),
+        download,
+        ...(r.offer === true && download !== 'none' ? { offer: true as const } : {}),
+        ...(folder ? { folder } : {}),
+        ...(pending ? { pending } : {}),
+        ...(wholeOf ? { whole: wholeOf } : {}),
+        ...(get ? { get } : {}),
+    };
+}
+
+/** A book's `whole`, or null when it is not one (no host, no `have`). */
+export function sanitizeBookWhole(value: unknown): LiveBookWhole | null {
+    const r = asRecord(value);
+    const host = researchArchiveHost(r?.host);
+    if (!r || !host || typeof r.have !== 'boolean') return null;
+    // `own` is a yes/no on a book (the research's word or the terms'); an object there counts as given.
+    return { host, have: r.have, own: r.own === true || !!asRecord(r.own), ...(r.zip === true ? { zip: true as const } : {}), ...(r.login === true ? { login: true as const } : {}) };
+}
+
+/** The person's word on an archive's whole book, or null (none, or not one). */
+export function sanitizeWholeOwn(value: unknown): LiveWholeOwn | null {
+    const r = asRecord(value);
+    if (!r || typeof r.have !== 'boolean') return null;
+    const at = cleanText(r.at, 40);
+    return { have: r.have, at: Number.isFinite(Date.parse(at)) ? at : '', by: r.by === 'app' ? 'app' : 'terminal' };
+}
+
+/** An archive of `/status.books.archives` (and the `archive` of a `POST /books/whole` answer), or null when it is not one. */
+export function sanitizeWholeArchive(value: unknown): LiveWholeArchive | null {
+    const r = asRecord(value);
+    const host = researchArchiveHost(r?.host);
+    const how = r?.how === 'offered' || r?.how === 'allowed' ? r.how : null;
+    if (!r || !host || !how || typeof r.have !== 'boolean') return null;
+    const name = cleanText(r.name, 160);
+    return {
+        host, ...(name ? { name } : {}), how, zip: r.zip === true, login: r.login === true, have: r.have,
+        own: sanitizeWholeOwn(r.own), fix: asCount(r.fix) ?? 0, undoable: asCount(r.undoable) ?? 0,
+    };
+}
+
+/** Most archives taken from `/status.books.archives`. */
+const MAX_WHOLE_ARCHIVES = 50;
+
+/** `/status.books.archives`: each host once (the first said), at most MAX_WHOLE_ARCHIVES. */
+export function sanitizeWholeArchives(value: unknown): LiveWholeArchive[] {
+    const out: LiveWholeArchive[] = [];
+    for (const raw of Array.isArray(value) ? value : []) {
+        if (out.length >= MAX_WHOLE_ARCHIVES) break;
+        const a = sanitizeWholeArchive(raw);
+        if (a && !out.some(x => x.host === a.host)) out.push(a);
+    }
+    return out;
+}
+
+/** `/status.books`, or null when it is not one (no valid settings); `aside` only with `inbox.aside`, the whole book only with `books.whole`. */
+export function sanitizeBooks(value: unknown, aside = false, whole = false): LiveBooks | null {
+    const r = asRecord(value);
+    const settings = sanitizeBooksSettings(r?.settings);
+    if (!r || !settings) return null;
+    const list: LiveBook[] = [];
+    const seen = new Set<string>();
+    for (const raw of Array.isArray(r.list) ? r.list : []) {
+        if (list.length >= MAX_BOOKS) break;
+        const b = sanitizeBook(raw, whole);
+        if (b && !seen.has(b.id)) { seen.add(b.id); list.push(b); }
+    }
+    const asideList = aside ? sanitizeBooksAside(r.aside) : [];
+    const archives = whole ? sanitizeWholeArchives(r.archives) : [];
+    return {
+        settings, list, more: asCount(r.more) ?? 0, ...(asideList.length > 0 ? { aside: asideList } : {}),
+        ...(archives.length > 0 ? { archives } : {}),
+    };
+}
+
+/** The books are shown: a research that announces them and said its part `books` (else everything stays as before). */
+export function booksOn(s: { features?: readonly string[] | null; books?: LiveBooks } | null | undefined): boolean {
+    return !!s?.features?.includes(BOOKS_FEATURE) && !!s.books;
+}
+/** `/status.features`: a task's own place in the queue (`POST /queue/<T…>`, `queue[].why`). */
+export const QUEUE_OWN_FEATURE = 'queue.own';
+/** `/status.features`: the whole queue by pages (`GET /queue`), each task's `pos` and `/status.queueCounts`. */
+export const QUEUE_PAGE_FEATURE = 'queue.page';
+/** `/status.features`: the queue is searched by its bridge (`GET /queue?q=`, with `q`, `match` and `elsewhere`; Strom Research 1.32). */
+export const QUEUE_SEARCH_FEATURE = 'queue.search';
+/** The research diary (`GET <token>/diary`, Strom Research 1.39, spec 142): day by day what was researched and found; only where an agent works. */
+export const DIARY_FEATURE = 'diary';
+/** `/status.features`: the diary of a period in one read (`GET <token>/diary?from=&to=`, at most 92 days; `?brief=1`; spec 142 D1). */
+export const DIARY_RANGE_FEATURE = 'diary.range';
+/**
+ * `/status.features`: the diary says houses (spec 145 T11): a session's houses (`entries[].houses`, A…), the house items
+ * it wrote (`entries[].houseFacts`), a day's `houses` count; the search finds a house (`kind: "house"`). Without it the
+ * diary shows no house.
+ */
+export const DIARY_HOUSES_FEATURE = 'diary.houses';
+/** `/status.features`: the whole research's diary searched (`GET <token>/diary/search?q=&lang=`, at most 50 matches, `more`; spec 142 D3). */
+export const DIARY_SEARCH_FEATURE = 'diary.search';
+/** `/status.features`: the commits of a period (`GET <token>/log?since=&until=`, at most 500 a page, `cut`; spec 142 D4). */
+export const LOG_SINCE_FEATURE = 'log.since';
+/**
+ * `/status.features`: "Do next" puts the latest one marked on top, and a write answers what the task's place
+ * was (`was`), put back exactly by `{do: 'restore', was}` (Strom Research 1.32).
+ */
+export const QUEUE_NEXT_FEATURE = 'queue.next';
+/**
+ * `/status.features`: the link `work` (spec 052 §5) — the research's terminal works on the queue
+ * (`do=loop|tasks`) — and `/status.work` saying the gate and a session's length (Strom Research 1.32).
+ */
+export const WORK_LINK_FEATURE = 'work.link';
+/**
+ * `/status.features`: each queued task says its kind of work (`taskKind`), `GET /queue?kind=…` narrows the
+ * queue to one kind and `/status.queueCounts.kind` counts them (spec 065 K7.4).
+ */
+export const QUEUE_KIND_FEATURE = 'queue.kind';
+/** The kinds of work a queued task is, in the order their chips stand (`queue.kind`). */
+export const QUEUE_TASK_KINDS = ['verify', 'records', 'census', 'material', 'places', 'enrich', 'request', 'story', 'history', 'house', 'other'] as const;
+export type QueueTaskKind = typeof QUEUE_TASK_KINDS[number];
+/** A task's kind as the research says it: one known here, any other word `other` (a newer research), else null. */
+export function queueTaskKindOf(v: unknown): QueueTaskKind | null {
+    if (typeof v !== 'string' || !/^[a-z][a-z0-9_-]{0,39}$/i.test(v)) return null;
+    const k = v.toLowerCase();
+    return (QUEUE_TASK_KINDS as readonly string[]).includes(k) ? k as QueueTaskKind : 'other';
+}
+/** `/status.features`: the link `work?do=tasks&task=T…,T…` works on exactly these tasks (spec 065 K7.2, "Process now"). */
+export const WORK_TASKS_FEATURE = 'work.tasks';
+/** `/status.features`: `strom run --tasks N`, so "Only N tasks" of the link `work` is offered. */
+export const RUN_TASKS_FEATURE = 'run.tasks';
+
+/** `/status.work`: the subscription's gate by its name (null: none set) and a session's length in minutes. */
+export interface LiveWork {
+    gate: string | null;
+    minutes: number;
+    /** Whether the terminal asks before a run starts (`ask`) or starts at once (`no`; spec 126 U10); absent: not said. */
+    confirm?: 'ask' | 'no';
+}
+
+/** `/status.work`, checked; null when it is not one (no gate key, or minutes not a count). */
+export function sanitizeLiveWork(value: unknown): LiveWork | null {
+    const r = asRecord(value);
+    if (!r || !('gate' in r)) return null;
+    const gate = r.gate === null ? null : cleanText(r.gate, 120);
+    if (r.gate !== null && !gate) return null;
+    const minutes = asCount(r.minutes);
+    const confirm = r.confirm === 'ask' || r.confirm === 'no' ? r.confirm : null;
+    return { gate, minutes: minutes ?? 0, ...(confirm ? { confirm } : {}) };
+}
+
+/** `/status.queueCounts`: tasks up next by direction and branch (absent = 0), all of them, set aside, and the order's print. */
+export interface LiveQueueCounts {
+    research: Record<string, number>;
+    branch: Record<string, number>;
+    /** Tasks up next by their kind of work (`queue.kind`; only kinds with a task; absent: none said). */
+    kind?: Partial<Record<QueueTaskKind, number>>;
+    next: number;
+    parked: number;
+    /** A print of the queue's order (16 hex): pages read with the same one are still valid. */
+    rev: string;
+    /** Tasks up next the general run takes (without those of directions with their own run; spec 126 U10); absent: not said. */
+    general?: number;
+}
+
+/** Most directions and branches read from `queueCounts`. */
+const MAX_COUNTED = 2000;
+
+/** `/status.queueCounts`, checked; null when its `rev` or counts are not valid. */
+export function sanitizeQueueCounts(value: unknown): LiveQueueCounts | null {
+    const r = asRecord(value);
+    if (!r || typeof r.rev !== 'string' || !/^[0-9a-f]{8,64}$/.test(r.rev)) return null;
+    const next = asCount(r.next);
+    const parked = asCount(r.parked);
+    if (next === null || parked === null) return null;
+    const map = (raw: unknown, ref: (v: unknown) => string | null): Record<string, number> => {
+        const out: Record<string, number> = {};
+        const m = asRecord(raw);
+        if (!m) return out;
+        for (const [k, v] of Object.entries(m).slice(0, MAX_COUNTED)) {
+            const id = ref(k);
+            const n = asCount(v);
+            if (id && n !== null && n > 0) out[id] = n;
+        }
+        return out;
+    };
+    // A kind not known here counts under `other` (a newer research's kind). `census` is a kind of its own: only a
+    // research with the feature `census` says it, and it never counts it under `other` (spec 106).
+    const kind: Partial<Record<QueueTaskKind, number>> = {};
+    for (const [k, v] of Object.entries(asRecord(r.kind) ?? {}).slice(0, MAX_COUNTED)) {
+        const key = queueTaskKindOf(k);
+        const n = asCount(v);
+        if (key && n !== null && n > 0) kind[key] = Math.min(10_000_000, (kind[key] ?? 0) + n);
+    }
+    const general = asCount(r.general);
+    return {
+        research: map(r.research, researchDirectionRef), branch: map(r.branch, researchBranchRef),
+        ...(Object.keys(kind).length > 0 ? { kind } : {}), next, parked, rev: r.rev,
+        ...(general !== null ? { general: Math.min(general, next) } : {}),
+    };
+}
 
 /** What works in the research now (`/status.busy`). */
 export interface LiveBusy {
@@ -2068,8 +5461,25 @@ const asRecord = (v: unknown): Record<string, unknown> | null =>
 const asCount = (v: unknown): number | null =>
     typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null;
 
-/** The `working` list (status field or `working` event). Untrusted input. */
-export function sanitizeWorking(value: unknown): LiveWorker[] {
+/** The most images of a `working[].saving` taken from the bridge. */
+const MAX_SAVING = 1_000_000;
+const asImageCount = (v: unknown): number | null =>
+    typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= MAX_SAVING ? v : null;
+
+/** `working[].saving`, or null: a book's id and two whole counts, `saved` not above `of`. Untrusted input. */
+export function sanitizeSaving(value: unknown): WorkSaving | null {
+    const r = asRecord(value);
+    const recordset = r ? researchBookRef(r.recordset) : null;
+    const saved = r ? asImageCount(r.saved) : null;
+    const of = r ? asImageCount(r.of) : null;
+    return recordset && saved !== null && of !== null && saved <= of ? { recordset, saved, of } : null;
+}
+
+/**
+ * The `working` list (status field or `working` event). Untrusted input. `helps`, the holds and `saving`
+ * only from a research whose features say them.
+ */
+export function sanitizeWorking(value: unknown, helpsSaid = false, holds: HoldsSaid = NO_HOLDS, savingSaid = false): LiveWorker[] {
     if (!Array.isArray(value)) return [];
     const out: LiveWorker[] = [];
     for (const item of value.slice(0, MAX_ITEMS)) {
@@ -2078,23 +5488,200 @@ export function sanitizeWorking(value: unknown): LiveWorker[] {
         const who = cleanText(r.who, 80);
         if (!who) continue;
         const person = researchPersonRef(r.person);
+        // A couple's task: the bridge may name the family, in its own field or as the person.
+        const family = person ? null : (researchFamilyRef(r.family) ?? researchFamilyRef(r.person));
         const p = asRecord(r.paused);
         const until = p ? cleanText(p.until, 40) : '';
         const paused = p ? { until: Number.isFinite(Date.parse(until)) ? until : '', reason: cleanText(p.reason, 200) } : null;
         const research = researchDirectionRef(r.research);
         const session = researchSessionRef(r.session);
+        const place = isPlaceRecordId(r.place) ? r.place : null;
+        // How the task helps its line, and its branch: only from a research that says so; `helps` only with the line.
+        const helps = helpsSaid && research && typeof r.helps === 'string' && HELPS_BY.includes(r.helps) ? r.helps as QueueHelpsBy : null;
+        const branch = helpsSaid ? researchBranchRef(r.branch) : null;
+        // The hold and the wait for an archive: only from a research that says them (spec 127).
+        const hold = holds.task ? sanitizeHold(r.hold) : null;
+        const waits = holds.archive ? sanitizeWaits(r.waits) : null;
+        // The row's run (spec 126 U10): read whenever sent — an older research sends none, and the app reads it only with `/status.runs`.
+        const run = researchRunRef(r.run);
+        // The images the agent's browser saves: only from a research that says it.
+        const saving = savingSaid ? sanitizeSaving(r.saving) : null;
         out.push({
-            who, since: cleanText(r.since, 40), task: cleanText(r.task), ...(person ? { person } : {}), ...(paused ? { paused } : {}),
-            ...(research ? { research } : {}), ...(session ? { session } : {}),
+            who, since: cleanText(r.since, 40), task: cleanText(r.task), ...(person ? { person } : {}), ...(family ? { family } : {}), ...(paused ? { paused } : {}),
+            ...(research ? { research } : {}), ...(session ? { session } : {}), ...(place ? { place } : {}),
+            ...(helps ? { helps } : {}), ...(branch ? { branch } : {}), ...(hold ? { hold } : {}), ...(waits ? { waits } : {}), ...(run ? { run } : {}),
+            ...(saving ? { saving } : {}),
         });
     }
     return out;
 }
 
+/** Most runs taken from `/status.runs`. */
+export const MAX_RUNS = 20;
+/** The highest "most runs at once" taken from the bridge. */
+const MAX_RUN_LIMIT = 99;
+const RUN_WIRE_STATES: readonly string[] = ['working', 'between', 'paused', 'finishing'];
+const RUN_ENDED_WHYS: readonly string[] = ['done', 'stopped', 'limit', 'gate', 'time', 'archive', 'error'];
+
+/**
+ * `/status.runs` (spec 126 U10). Untrusted input: a run needs a valid id (each once), an agent's id and,
+ * when it names one, a valid direction; at most 20. A state not known here reads as `working` (a run the
+ * bridge names still runs: it holds its direction and counts toward the most at once); `ended` drops the
+ * run (the app keeps "ended" itself for a while, noteEndedRuns). Null: not a list.
+ */
+export function sanitizeRuns(value: unknown): LiveRunWire[] | null {
+    if (!Array.isArray(value)) return null;
+    const out: LiveRunWire[] = [];
+    for (const item of value.slice(0, MAX_ITEMS)) {
+        if (out.length >= MAX_RUNS) break;
+        const r = asRecord(item);
+        const id = researchRunRef(r?.id);
+        const agent = researchAgentRef(r?.agent);
+        if (!r || !id || !agent || out.some(x => x.id === id) || r.state === 'ended') continue;
+        const research = r.research === null || r.research === undefined ? null : researchDirectionRef(r.research);
+        if (research === null && r.research !== null && r.research !== undefined) continue;
+        const state = typeof r.state === 'string' && RUN_WIRE_STATES.includes(r.state) ? r.state as LiveRunWireState : 'working';
+        const since = cleanText(r.since, 40);
+        const p = state === 'paused' ? asRecord(r.paused) : null;
+        const until = p ? cleanText(p.until, 40) : '';
+        const pausedSince = p ? cleanText(p.since, 40) : '';
+        const model = cleanText(r.model, 40);
+        const session = researchSessionRef(r.session);
+        const task = researchTaskRef(r.task);
+        const lastStep = cleanText(r.lastStep, 200);
+        const sessions = asCount(r.sessions);
+        const stop = r.stop === 'stop' || r.stop === 'finish' ? r.stop : null;
+        const taskText = cleanText(r.taskText, 200);
+        out.push({
+            id, research, agent, agentName: cleanText(r.agentName, 80) || agent, ...(model ? { model } : {}),
+            since: Number.isFinite(Date.parse(since)) ? since : '', state,
+            ...(state === 'paused' ? { paused: {
+                until: Number.isFinite(Date.parse(until)) ? until : '', reason: p ? cleanText(p.reason, 200) : '',
+                ...(Number.isFinite(Date.parse(pausedSince)) ? { since: pausedSince } : {}),
+            } } : {}),
+            ...(session ? { session } : {}), ...(task ? { task } : {}), ...(lastStep ? { lastStep } : {}),
+            ...(sessions !== null ? { sessions } : {}), ...(stop ? { stop } : {}), ...(taskText ? { taskText } : {}),
+        });
+    }
+    return out;
+}
+
+/**
+ * `/status.runsEnded` (spec 126 U10): a run needs a valid id (each once), an agent's id, a valid end time and,
+ * when it names one, a valid direction; at most 20. An unknown `why` is null (shown without a reason).
+ */
+export function sanitizeRunsEnded(value: unknown): LiveRunEnded[] | null {
+    if (!Array.isArray(value)) return null;
+    const out: LiveRunEnded[] = [];
+    for (const item of value.slice(0, MAX_ITEMS)) {
+        if (out.length >= MAX_RUNS) break;
+        const r = asRecord(item);
+        const id = researchRunRef(r?.id);
+        const agent = researchAgentRef(r?.agent);
+        const ended = cleanText(r?.ended, 40);
+        if (!r || !id || !agent || !Number.isFinite(Date.parse(ended)) || out.some(x => x.id === id)) continue;
+        const research = r.research === null || r.research === undefined ? null : researchDirectionRef(r.research);
+        if (research === null && r.research !== null && r.research !== undefined) continue;
+        const since = cleanText(r.since, 40);
+        out.push({
+            id, research, agent, since: Number.isFinite(Date.parse(since)) ? since : '', ended,
+            why: typeof r.why === 'string' && RUN_ENDED_WHYS.includes(r.why) ? r.why as RunEndedWhy : null,
+        });
+    }
+    return out;
+}
+
+/** `/status.limits`: `maxRuns` 1–99 (else null), `running` a count (0 when not said), `cap` ≥ `maxRuns` when said. */
+export function sanitizeRunLimits(value: unknown): LiveRunLimits | null {
+    const r = asRecord(value);
+    const max = asCount(r?.maxRuns);
+    if (!r || max === null || max < 1 || max > MAX_RUN_LIMIT || r.maxRuns !== max) return null;
+    const cap = asCount(r.cap);
+    return {
+        maxRuns: max, running: asCount(r.running) ?? 0,
+        ...(cap !== null && cap === r.cap && cap >= max && cap <= MAX_RUN_LIMIT ? { cap } : {}),
+    };
+}
+
+/** `/status.agents`: agents with a valid id (each once), a name (else the id), the first `default` only; null: not a list. */
+export function sanitizeAgents(value: unknown): LiveAgent[] | null {
+    if (!Array.isArray(value)) return null;
+    const out: LiveAgent[] = [];
+    for (const item of value.slice(0, MAX_ITEMS)) {
+        if (out.length >= 20) break;
+        const r = asRecord(item);
+        const id = researchAgentRef(r?.id);
+        if (!r || !id || out.some(a => a.id === id)) continue;
+        const first = r.default === true && !out.some(a => a.default);
+        out.push({ id, name: cleanText(r.name, 80) || id, ...(first ? { default: true as const } : {}) });
+    }
+    return out;
+}
+
+/** An ISO time, or '' (missing or not a time). */
+function isoTime(v: unknown): string {
+    const t = cleanText(v, 40);
+    return t && Number.isFinite(Date.parse(t)) ? t : '';
+}
+
+const HOLD_BYS: readonly string[] = ['run', 'chat', 'agent'];
+
+/** `working[].hold` (and the shared part of `queue[].heldBy`), or null when a field is missing or wrong. Untrusted input. */
+export function sanitizeHold(value: unknown): WorkHold | null {
+    const r = asRecord(value);
+    if (!r || typeof r.by !== 'string' || !HOLD_BYS.includes(r.by)) return null;
+    const since = isoTime(r.since);
+    const beat = isoTime(r.beat);
+    if (!since || !beat) return null;
+    const until = isoTime(r.until);
+    return { by: r.by as HoldBy, since, beat, ...(until ? { until } : {}) };
+}
+
+/** `working[].waits`, or null. Untrusted input. */
+export function sanitizeWaits(value: unknown): { archive: string; since: string; until: string } | null {
+    const r = asRecord(value);
+    const archive = r ? cleanText(r.archive, 120) : '';
+    const since = r ? isoTime(r.since) : '';
+    const until = r ? isoTime(r.until) : '';
+    return archive && since && until ? { archive, since, until } : null;
+}
+
+/** `queue[].heldBy`, or null. Untrusted input. */
+export function sanitizeHeldBy(value: unknown): QueueHeldBy | null {
+    const hold = sanitizeHold(value);
+    const r = asRecord(value);
+    const session = researchSessionRef(r?.session);
+    const who = cleanText(r?.who, 80);
+    return hold && session && who ? { session, who, ...hold } : null;
+}
+
+const ARCHIVE_HELD_BYS: readonly string[] = ['run', 'chat', 'agent', 'fetch', 'waiting'];
+
+/** `queue[].archiveHeld`, or null. Untrusted input. */
+export function sanitizeArchiveHeld(value: unknown): QueueArchiveHeld | null {
+    const r = asRecord(value);
+    if (!r || typeof r.by !== 'string' || !ARCHIVE_HELD_BYS.includes(r.by) || typeof r.own !== 'boolean') return null;
+    const site = cleanText(r.site, 120);
+    const until = isoTime(r.until);
+    if (!site || !until) return null;
+    // The session: only one of this research's own.
+    const session = r.own ? researchSessionRef(r.session) : null;
+    const since = r.by === 'waiting' ? '' : isoTime(r.since);
+    const beat = r.by === 'waiting' ? '' : isoTime(r.beat);
+    return {
+        site, until, own: r.own, by: r.by as QueueArchiveHeld['by'],
+        ...(session ? { session } : {}), ...(since ? { since } : {}), ...(beat ? { beat } : {}),
+    };
+}
+
 const TASK_KINDS: readonly WaitingTaskKind[] = ['takeover', 'check', 'images', 'letter', 'family', 'web', 'other'];
 
-/** Longest archive terms kept with a permission question. */
-const MAX_TERMS = 600;
+/**
+ * Longest "on" kept with a waiting item: an archive's terms, or the whole
+ * instruction of a manual step (archive, book, year, where to save, what is
+ * enough; commonly 300-500 characters). Only an extreme text is cut.
+ */
+const MAX_WAITING_ON = 1500;
 /** Most waiting items taken (a research may wait on many; other lists keep MAX_ITEMS). */
 export const MAX_WAITING = 200;
 
@@ -2120,6 +5707,49 @@ export function waitingNote(value: unknown): string | null {
         ? v : null;
 }
 
+/** An image number of a book (1–999999), or null. */
+export function imageNumber(value: unknown): number | null {
+    return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= MAX_IMAGE_NUMBER ? value : null;
+}
+
+/** Image numbers: valid ones only, each once, ascending, at most `max`. */
+export function imageNumbers(value: unknown, max = MAX_INBOX_MISSING): number[] {
+    if (!Array.isArray(value)) return [];
+    const seen = new Set<number>();
+    for (const v of value.slice(0, 1000)) {
+        const n = imageNumber(v);
+        if (n !== null) seen.add(n);
+    }
+    return [...seen].sort((a, b) => a - b).slice(0, max);
+}
+
+/**
+ * A task's `inbox` (a waiting item's, or a task image's answer). Untrusted:
+ * without a count of what is there it is none; `want` 0 or absent = not
+ * known; anything else wrong is dropped, the rest stays.
+ */
+export function sanitizeWaitingInbox(value: unknown): WaitingInbox | null {
+    const r = asRecord(value);
+    const have = r ? asCount(r.have) : null;
+    if (!r || have === null) return null;
+    const out: WaitingInbox = { have, dir: cleanText(r.dir, 200) };
+    const want = asCount(r.want);
+    if (want !== null && want > 0 && want <= MAX_IMAGE_NUMBER) out.want = want;
+    if (Array.isArray(r.missing)) out.missing = imageNumbers(r.missing);
+    const book = cleanText(r.book, 120);
+    if (book) out.book = book;
+    const images = cleanText(r.images, 120);
+    if (images) out.images = images;
+    if (typeof r.recordset === 'string' && /^B\d{4,9}$/.test(r.recordset)) out.recordset = r.recordset;
+    const folder = cleanText(r.folder, 200);
+    if (folder) out.folder = folder;
+    const lying = asCount(r.lying);
+    if (lying !== null) out.lying = lying;
+    const next = imageNumber(r.next);
+    if (next !== null && out.want === undefined) out.next = next;
+    return out;
+}
+
 /** The fields of a `waiting.groups` research. Untrusted input: anything wrong is dropped, the item stays. */
 function waitingGroupFields(r: Record<string, unknown>, kind: LiveWaiting['kind']): Partial<LiveWaiting> {
     const out: Partial<LiveWaiting> = {};
@@ -2131,12 +5761,15 @@ function waitingGroupFields(r: Record<string, unknown>, kind: LiveWaiting['kind'
     const name = g ? cleanText(g.name, MAX_NAME) : '';
     if (g && key && name) {
         const gk = typeof g.kind === 'string' && (WAITING_GROUP_KINDS as readonly string[]).includes(g.kind) ? g.kind as WaitingGroupKind : 'other';
-        out.group = { key, name, kind: gk };
+        const gUrl = webUrl(g.url);
+        out.group = { key, name, kind: gk, ...(gUrl ? { url: gUrl } : {}) };
     }
     if (r.phase === 'sent') {
         out.phase = 'sent';
         const sentAt = cleanText(r.sentAt, 40);
         if (Number.isFinite(Date.parse(sentAt))) out.sentAt = sentAt;
+        const sentDay = importAskDay(r.sentDay);
+        if (sentDay) out.sentDay = sentDay;
     }
     const order = asCount(r.order);
     if (order !== null) out.order = order;
@@ -2147,10 +5780,8 @@ function waitingGroupFields(r: Record<string, unknown>, kind: LiveWaiting['kind'
     if (note) out.note = note;
     const to = cleanText(r.to, 120);
     if (to) out.to = to;
-    const inbox = asRecord(r.inbox);
-    const have = inbox ? asCount(inbox.have) : null;
-    const want = inbox ? asCount(inbox.want) : null;
-    if (inbox && have !== null && want !== null) out.inbox = { dir: cleanText(inbox.dir, 200), have, want };
+    const inbox = sanitizeWaitingInbox(r.inbox);
+    if (inbox) out.inbox = inbox;
     // Only the known actions, in their own order; an empty list stays (it offers none).
     if (Array.isArray(r.actions)) {
         const said = r.actions as unknown[];
@@ -2231,12 +5862,31 @@ export function waitingPlaceFields(r: Record<string, unknown>): Partial<LiveWait
  * announces `waiting.groups` (kind, section, group, phase … are read only then).
  * A place question (kind 'place') is read with or without them.
  */
-export function sanitizeWaiting(value: unknown, groups = false): LiveWaiting[] {
+/** A task's people (`persons`, spec 150; kept on this device as `personIds`): valid REFNs only, once each, at most 50; none valid: null. */
+function waitingPersonIds(value: unknown): string[] | null {
+    if (!Array.isArray(value)) return null;
+    const out: string[] = [];
+    for (const v of value.slice(0, 200)) {
+        const ref = researchPersonRef(v);
+        if (ref && !out.includes(ref)) out.push(ref);
+        if (out.length >= 50) break;
+    }
+    return out.length ? out : null;
+}
+
+export function sanitizeWaiting(value: unknown, groups = false, branches = false, audit = false, gain = false, retry = false,
+    imports = false): LiveWaiting[] {
     if (!Array.isArray(value)) return [];
     const out: LiveWaiting[] = [];
     for (const item of value.slice(0, MAX_WAITING)) {
         const r = asRecord(item);
         if (!r) continue;
+        // A question about a send (`waiting.import`): only from a research that announces it, only a well-formed one.
+        if (r.kind === 'import') {
+            const ask = imports ? waitingImportItem(r) : null;
+            if (ask) out.push(ask);
+            continue;
+        }
         const what = cleanText(r.what);
         if (!what) continue;
         const person = researchPersonRef(r.person);
@@ -2244,6 +5894,9 @@ export function sanitizeWaiting(value: unknown, groups = false): LiveWaiting[] {
         // A story names whose it is; without the person it is just a line.
         const story = r.kind === 'story' && person;
         const partner = story ? researchPersonRef(r.partner) : null;
+        // A house's story (spec 145 T4): no person, the house's record as its id and its key.
+        const houseStory = r.kind === 'story' && !person && typeof r.id === 'string' && /^A\d{1,9}$/.test(r.id)
+            && typeof r.house === 'string' && r.house.includes('|') && r.house.length <= 400 && r.house === r.house.trim() ? r.house : null;
         // An archive's question names its host; without a valid one it is just a line. Its id is
         // made of the host (a full one fits, two archives never share it) and its terms stay whole.
         const host = !story && r.kind === 'permission' ? researchArchiveHost(r.host) : null;
@@ -2251,17 +5904,107 @@ export function sanitizeWaiting(value: unknown, groups = false): LiveWaiting[] {
         const task: WaitingTaskKind | null = !groups || story || host || r.kind === 'story' || r.kind === 'permission' ? null
             : TASK_KINDS.includes(r.kind as WaitingTaskKind) ? r.kind as WaitingTaskKind : 'other';
         const placeQ = !story && !host && r.kind === 'place' ? waitingPlaceFields(r) : null;
-        const kind: LiveWaiting['kind'] = story ? 'story' : host ? 'permission' : placeQ ? 'place' : task ?? undefined;
+        // A growing branch (`offLine.branches`): it names the branch; without a valid one it is just a line.
+        const branch = branches && r.kind === 'branch' ? researchBranchRef(r.branch) : null;
+        // A hypothesis to decide (spec 074, V13): it names the hypothesis by its id; without a valid one it is "other".
+        const hypo = groups && !story && !host && r.kind === 'hypothesis' ? researchHypothesisRef(r.id) : null;
+        const kind: LiveWaiting['kind'] = story ? 'story' : houseStory ? 'houseStory' : host ? 'permission' : placeQ ? 'place' : branch ? 'branch' : hypo ? 'hypothesis' : task ?? undefined;
+        const personIds = !story && !houseStory && !host && !placeQ && !branch && !hypo ? waitingPersonIds(Array.isArray(r.persons) ? r.persons : r.personIds) : null;
         out.push({
-            id: host ? `permission:${host}` : cleanText(r.id, 40), what, on: cleanText(r.on, host ? MAX_TERMS : 120), at: cleanText(r.at ?? r.since, 40),
-            ...(person ? { person } : {}), ...(research ? { research } : {}),
+            id: host ? `permission:${host}` : cleanText(r.id, 40), what, on: cleanText(r.on, MAX_WAITING_ON), at: cleanText(r.at ?? r.since, 40),
+            ...(person ? { person } : {}), ...(research ? { research } : {}), ...(personIds ? { personIds } : {}),
             ...(story ? { kind: 'story' as const } : {}), ...(partner && partner !== person ? { partner } : {}),
+            ...(houseStory ? { kind: 'houseStory' as const, house: houseStory } : {}),
             ...(host ? { kind: 'permission' as const, host } : {}),
-            ...(task && !placeQ ? { kind: task } : {}),
+            ...(task && !placeQ && !branch && !hypo ? { kind: task } : {}),
+            ...(hypo ? { kind: 'hypothesis' as const, ...waitingHypothesisFields(r) } : {}),
             ...(placeQ ?? {}),
+            ...(branch ? { kind: 'branch' as const, branch, tasks: asCount(r.tasks) ?? 0, persons: asCount(r.persons ?? r.newPersons) ?? 0 } : {}),
             ...(groups ? waitingGroupFields(r, kind) : {}),
+            ...(researchBookRef(r.book) ? { book: researchBookRef(r.book)! } : {}),
+            ...(audit ? waitingAuditField(r) : {}),
+            ...(gain ? waitingGainField(r) : {}),
+            ...(retry ? waitingRetryField(r) : {}),
         });
     }
+    return out;
+}
+
+/** A research's id of an import question ("W-S-I0042"). */
+export function isImportAskId(v: unknown): v is string {
+    return typeof v === 'string' && /^W-S-I\d{1,9}$/.test(v);
+}
+
+/** The people of an import question or its preview: valid REFNs with a name, at most `max`, each once. */
+export function waitingImportSamples(value: unknown, max = 3): WaitingImportSample[] {
+    const out: WaitingImportSample[] = [];
+    for (const raw of Array.isArray(value) ? value.slice(0, 20) : []) {
+        const p = asRecord(raw);
+        const id = p ? researchPersonRef(p.id) : null;
+        const name = p ? cleanText(p.name, MAX_NAME) : '';
+        if (!id || !name || out.some(x => x.id === id)) continue;
+        out.push({ id, name });
+        if (out.length >= max) break;
+    }
+    return out;
+}
+
+/** A day "YYYY-MM-DD" that is a real date, else ''. */
+export function importAskDay(v: unknown): string {
+    if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return '';
+    const t = Date.parse(`${v}T12:00:00Z`);
+    return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === v ? v : '';
+}
+
+/**
+ * An import question of `/status.waiting` (`kind: import`, 1127), or null when it is not a valid one (its id, its
+ * input, its count of people): then it is not shown at all. Always a decision, never sent; the research's own
+ * sentence (`what`) is kept for the search only — the app says it in its own words. Its day: `day`, else `at`'s.
+ */
+function waitingImportItem(r: Record<string, unknown>): LiveWaiting | null {
+    const id = isImportAskId(r.id) ? r.id : null;
+    const input = typeof r.input === 'string' && /^I\d{1,9}$/.test(r.input) ? r.input : null;
+    const persons = asCount(r.persons);
+    const at = cleanText(r.at, 40);
+    const day = importAskDay(r.day) || (Number.isFinite(Date.parse(at)) ? new Date(Date.parse(at)).toISOString().slice(0, 10) : '');
+    if (!id || !input || persons === null || persons < 1 || !day) return null;
+    const group = asRecord(r.group);
+    const key = group ? cleanText(group.key, 200) : '';
+    const name = group ? cleanText(group.name, MAX_NAME) : '';
+    const order = asCount(r.order);
+    return {
+        id, what: cleanText(r.what), on: '', at: Number.isFinite(Date.parse(at)) ? at : '', kind: 'import', section: 'decide',
+        importAsk: { input, day, persons, samples: waitingImportSamples(r.samples) },
+        ...(key && name ? { group: { key, name, kind: 'other' as const } } : {}),
+        ...(order !== null ? { order } : {}),
+    };
+}
+
+/** An item's gain (`waiting.gain`, spec 105 K4.1): only a well-formed one with a positive score. */
+function waitingGainField(r: Record<string, unknown>): Partial<LiveWaiting> {
+    const gain = sanitizeWaitingGain(r.gain);
+    return gain ? { gain } : {};
+}
+
+/** Whether a task can go back to the agent (`waiting.retry`, spec 089): only at a task ("T…"), only a well-formed one. */
+function waitingRetryField(r: Record<string, unknown>): Partial<LiveWaiting> {
+    if (!researchTaskRef(r.id)) return {};
+    const retry = sanitizeWaitingRetry(r.retry);
+    return retry ? { retry } : {};
+}
+
+/** A task's finding (`tasks.audit`, spec 109): only at a task ("T…"), only a well-formed one. */
+function waitingAuditField(r: Record<string, unknown>): Partial<LiveWaiting> {
+    if (!researchTaskRef(r.id)) return {};
+    const audit = sanitizeWaitingAudit(r.audit);
+    return audit ? { audit } : {};
+}
+
+/** A hypothesis item's own fields (V13): the agent's proposal (a version's letter or 'none') and `pick`. Anything else is dropped. */
+function waitingHypothesisFields(r: Record<string, unknown>): Partial<LiveWaiting> {
+    const out: Partial<LiveWaiting> = {};
+    if (typeof r.proposal === 'string' && (r.proposal === 'none' || /^[A-Z]{1,3}$/.test(r.proposal))) out.proposal = r.proposal;
+    if (r.pick === true) out.pick = true;
     return out;
 }
 
@@ -2269,11 +6012,12 @@ export function sanitizeWaiting(value: unknown, groups = false): LiveWaiting[] {
 const MAX_QUEUE = 20;
 
 /** The `queue` list of the status. Untrusted input: bad items are dropped. */
-export function sanitizeQueue(value: unknown, offLine = false): LiveQueueItem[] {
+export function sanitizeQueue(value: unknown, offLine = false, branches = false, max = MAX_QUEUE, ownPlace = branches,
+    holds: HoldsSaid = NO_HOLDS): LiveQueueItem[] {
     if (!Array.isArray(value)) return [];
     const out: LiveQueueItem[] = [];
     for (const item of value) {
-        if (out.length >= MAX_QUEUE) break;
+        if (out.length >= max) break;
         const r = asRecord(item);
         const id = researchTaskRef(r?.id);
         const text = cleanText(r?.text);
@@ -2282,14 +6026,122 @@ export function sanitizeQueue(value: unknown, offLine = false): LiveQueueItem[] 
         const person = researchPersonRef(r.person);
         const research = researchDirectionRef(r.research);
         // When work outside the lines comes, and how a task helps a line: only from a research that says so.
-        const off = offLine && (r.offLine === 'last' || r.offLine === 'never') ? r.offLine : null;
+        const off = offLine && (r.offLine === 'last' || r.offLine === 'never' || (branches && r.offLine === 'occasional')) ? r.offLine : null;
         const helps = offLine && (r.helps === 'question' || r.helps === 'joins' || r.helps === 'agent') ? r.helps : null;
+        // The branch and the reason: only from a research with branches outside the directions.
+        const branch = branches ? researchBranchRef(r.branch) : null;
+        // Its own place: from a research with branches, or one whose "Do next" is offered without them (`queue.next`).
+        const own = ownPlace && (r.own === 'next' || r.own === 'last') ? r.own : null;
+        const why = branches ? sanitizeQueueWhy(r.why) : null;
+        // Its place in the whole queue: tasks up next only (one set aside has none).
+        const pos = state === 'next' && typeof r.pos === 'number' && Number.isInteger(r.pos) && r.pos >= 1 && r.pos <= 10_000_000 ? r.pos : null;
+        // What it makes (a story, history): only the kinds known here.
+        const kind = r.kind === 'story' || r.kind === 'history' ? r.kind : null;
+        const taskKind = queueTaskKindOf(r.taskKind);
+        // The house of a task of a house (spec 030 §14): its key "<town>|<number>"; a town's frame has none.
+        const house = taskKind === 'house' ? queueHouseKey(r.house) : null;
+        // The book of the task (spec 105): only a valid id.
+        const book = researchBookRef(r.book);
+        const sameBook = researchBookRef(r.sameBook);
+        // The run that takes it (spec 126 U10): only a task up next; an older research sends none.
+        const run = state === 'next' ? researchRunRef(r.run) : null;
+        // Who holds it, or the archive it waits for (spec 127): only from a research that says them, never both.
+        const heldBy = holds.task ? sanitizeHeldBy(r.heldBy) : null;
+        const archiveHeld = !heldBy && holds.archive ? sanitizeArchiveHeld(r.archiveHeld) : null;
         if (state) out.push({
             id, text, state, ...(person ? { person } : {}), ...(research ? { research } : {}),
             ...(off ? { offLine: off } : {}), ...(helps ? { helps } : {}),
+            ...(branch ? { branch } : {}), ...(own ? { own } : {}), ...(why ? { why } : {}), ...(pos ? { pos } : {}),
+            ...(kind ? { kind } : {}), ...(taskKind ? { taskKind } : {}), ...(house ? { house } : {}), ...(book ? { book } : {}), ...(sameBook ? { sameBook } : {}),
+            ...(run ? { run } : {}),
+            ...(heldBy ? { heldBy } : {}), ...(archiveHeld ? { archiveHeld } : {}),
         });
     }
     return out;
+}
+
+/** A house's key in a queued task ("belokamen|16"), or null. */
+function queueHouseKey(v: unknown): string | null {
+    return typeof v === 'string' && /^[^|\s][^|]{0,199}\|[^|]{1,200}$/.test(v) && v === v.trim() ? v : null;
+}
+
+const HELPS_BY: readonly string[] = ['question', 'joins', 'agent', 'partner', 'branch'];
+
+/** `queue[].why`: one of its five shapes, or null (unknown kind, a field missing or wrong). */
+export function sanitizeQueueWhy(value: unknown): QueueWhy | null {
+    const r = asRecord(value);
+    if (!r) return null;
+    const research = researchDirectionRef(r.research);
+    switch (r.kind) {
+        case 'own': return r.do === 'next' || r.do === 'last' ? { kind: 'own', do: r.do } : null;
+        case 'line': return research ? { kind: 'line', research } : null;
+        case 'paused': return research ? { kind: 'paused', research } : null;
+        case 'helps':
+            return research && typeof r.by === 'string' && HELPS_BY.includes(r.by) ? { kind: 'helps', research, by: r.by as QueueHelpsBy } : null;
+        case 'off': {
+            if (r.mode !== 'occasional' && r.mode !== 'last' && r.mode !== 'normal') return null;
+            const branch = researchBranchRef(r.branch);
+            return { kind: 'off', mode: r.mode, ...(branch ? { branch } : {}) };
+        }
+        default: return null;
+    }
+}
+
+const BRANCH_RELS: readonly string[] = ['sibling', 'partner', 'child', 'parent', 'other'];
+/** Most branches taken from the status. */
+const MAX_BRANCHES = 100;
+
+/** One branch of `/status.offLine.branches`, or null when its id, person or mode is wrong. */
+export function sanitizeOffLineBranch(value: unknown): OffLineBranch | null {
+    const r = asRecord(value);
+    const id = researchBranchRef(r?.id);
+    const person = researchPersonRef(r?.person);
+    const mode = typeof r?.mode === 'string' && ((OFF_LINE_MODES as readonly string[]).includes(r.mode) || r.mode === 'line')
+        ? r.mode as OffLineBranch['mode'] : null;
+    if (!r || !id || !person || !mode) return null;
+    const line = researchDirectionRef(r.line);
+    // A branch added to a direction names it; without one it is read as the tree's default.
+    if (mode === 'line' && !line) return null;
+    const via = asRecord(r.via);
+    const viaPerson = via ? researchPersonRef(via.person) : null;
+    const nearest = researchDirectionRef(r.nearest);
+    const samples: { id: string; text: string }[] = [];
+    for (const raw of Array.isArray(r.samples) ? r.samples.slice(0, 5) : []) {
+        const sr = asRecord(raw);
+        const sid = researchTaskRef(sr?.id);
+        const text = cleanText(sr?.text);
+        if (sid && text && samples.length < 3) samples.push({ id: sid, text });
+    }
+    return {
+        id, person,
+        ...(via && viaPerson ? { via: { person: viaPerson, rel: typeof via.rel === 'string' && BRANCH_RELS.includes(via.rel) ? via.rel as BranchRel : 'other' } } : {}),
+        ...(nearest ? { nearest } : {}),
+        tasks: asCount(r.tasks) ?? 0,
+        persons: asCount(r.persons ?? r.newPersons) ?? 0,
+        samples,
+        mode,
+        ...(mode === 'line' && line ? { line } : {}),
+        own: r.own === true,
+        ...(r.grows === true ? { grows: true } : {}),
+    };
+}
+
+/** `/status.offLine` (and the `offLine` of a `POST /offline` answer, without branches). Null when its mode is wrong. */
+export function sanitizeOffLine(value: unknown): LiveOffLine | null {
+    const r = asRecord(value);
+    const mode = typeof r?.mode === 'string' && (OFF_LINE_MODES as readonly string[]).includes(r.mode) ? r.mode as OffLineMode : null;
+    if (!r || !mode) return null;
+    const share = asCount(r.share);
+    const seen = new Set<string>();
+    const branches: OffLineBranch[] = [];
+    for (const raw of Array.isArray(r.branches) ? r.branches.slice(0, MAX_BRANCHES) : []) {
+        const b = sanitizeOffLineBranch(raw);
+        if (b && !seen.has(b.id)) { seen.add(b.id); branches.push(b); }
+    }
+    return {
+        mode, own: r.own === true, share: share && share >= 2 ? share : 10, suggest: r.suggest !== false,
+        tasks: asCount(r.tasks) ?? 0, queued: asCount(r.queued) ?? 0, ownTasks: asCount(r.ownTasks) ?? 0, branches,
+    };
 }
 
 /** `busy: { sessions, runs }` (counts; a missing one is 0), or null when neither is a count. */
@@ -2310,7 +6162,7 @@ const MAX_DIRECTION_NOTE = 140;
  * valid id, a name and a state; any other field that is wrong is dropped and
  * the direction kept.
  */
-export function sanitizeDirections(value: unknown): LiveDirection[] {
+export function sanitizeDirections(value: unknown, runsSaid = false): LiveDirection[] {
     if (!Array.isArray(value)) return [];
     const out: LiveDirection[] = [];
     for (const item of value.slice(0, MAX_ITEMS)) {
@@ -2340,9 +6192,90 @@ export function sanitizeDirections(value: unknown): LiveDirection[] {
         const lastAt = last ? cleanText(last.at, 40) : '';
         const lastText = last ? cleanText(last.text, MAX_DIRECTION_NOTE) : '';
         if (lastText && Number.isFinite(Date.parse(lastAt))) d.last = { at: lastAt, text: lastText };
+        const order = asCount(r.order);
+        if (order !== null && order >= 1) d.order = order;
+        const limits = sanitizeDirectionLimits(r.limits);
+        if (limits) d.limits = limits;
+        const question = cleanText(r.question, MAX_TEXT);
+        if (question) d.question = question;
+        const review = asRecord(r.review);
+        if (review && typeof review.scope === 'string' && REVIEW_SCOPES.includes(review.scope)) d.review = { scope: review.scope as ResearchReviewScope };
+        const created = cleanText(r.created, 40);
+        if (Number.isFinite(Date.parse(created))) d.created = created;
+        const parent = researchDirectionRef(r.parent);
+        if (parent && parent !== id) d.parent = parent;
+        const found = sanitizeDirectionFound(r.found);
+        if (found) d.found = found;
+        if (runsSaid) Object.assign(d, directionRunSaid(r));
         out.push(d);
     }
     return out;
+}
+
+/** A direction's own run (`run`, `canStart`, `why`, `agent`; spec 126 U10): each field kept only when valid. */
+function directionRunSaid(r: Record<string, unknown>): Pick<LiveDirection, 'run' | 'canStart' | 'why' | 'agent'> {
+    const run = researchRunRef(r.run);
+    const canStart = typeof r.canStart === 'boolean' ? r.canStart : null;
+    // `why` only beside `canStart: false`; a word not known here is `unknown` (the app says "cannot start" without a sentence).
+    const why: DirectionRunWhy | null = canStart !== false || typeof r.why !== 'string' ? null
+        : DIRECTION_RUN_WHYS.includes(r.why) ? r.why as DirectionRunWhy : 'unknown';
+    const agent = researchAgentRef(r.agent);
+    return {
+        ...(run ? { run } : {}), ...(canStart !== null ? { canStart } : {}), ...(why ? { why } : {}), ...(agent ? { agent } : {}),
+    };
+}
+
+/** A direction's `limits`: generations 1–99, a year 1000–2100; null when neither is valid. */
+export function sanitizeDirectionLimits(value: unknown): DirectionLimits | null {
+    const r = asRecord(value);
+    if (!r) return null;
+    const gens = asCount(r.generations);
+    const before = asCount(r.before);
+    const out: DirectionLimits = {
+        ...(gens !== null && gens >= 1 && gens <= 99 ? { generations: gens } : {}),
+        ...(before !== null && before >= 1000 && before <= 2100 ? { before } : {}),
+    };
+    return out.generations !== undefined || out.before !== undefined ? out : null;
+}
+
+/** Most persons of `found.people` taken (the bridge sends at most 50). */
+const MAX_FOUND_PEOPLE = 50;
+
+/** A direction's `found`: counts (all valid) and the persons' REFNs; null when anything is wrong or nothing was found. */
+export function sanitizeDirectionFound(value: unknown): DirectionFound | null {
+    const r = asRecord(value);
+    if (!r) return null;
+    const days = asCount(r.days);
+    const sessions = asCount(r.sessions);
+    const persons = asCount(r.persons);
+    const sources = asCount(r.sources);
+    if (days === null || days < 1 || sessions === null || persons === null || sources === null) return null;
+    if (sessions + persons + sources === 0) return null;
+    const people = Array.isArray(r.people)
+        ? [...new Set(r.people.slice(0, MAX_FOUND_PEOPLE).map(researchPersonRef).filter((x): x is string => !!x))] : [];
+    return { days, sessions, persons, sources, people };
+}
+
+const CAP_KINDS: readonly string[] = ['ancestors', 'descendants', 'question', 'person'];
+
+/**
+ * `/status.caps`: what the bridge does with the directions. Untrusted: each
+ * field read only when of its type. Null when it says nothing (an older
+ * research, an archive, one waiting for its agent).
+ */
+export function sanitizeResearchCaps(value: unknown): ResearchCaps | null {
+    const r = asRecord(value);
+    if (!r) return null;
+    const kinds = Array.isArray(r.directionKinds)
+        ? [...new Set(r.directionKinds.filter((k): k is LiveDirectionKind => typeof k === 'string' && CAP_KINDS.includes(k)))] : [];
+    return {
+        directionsWrite: r.directionsWrite === true,
+        directionsOrder: r.directionsOrder === true,
+        ...(r.orderMode === 'weight' || r.orderMode === 'strict' ? { orderMode: r.orderMode } : {}),
+        directionKinds: kinds,
+        duplicateDirections: r.duplicateDirections === true,
+        offLineBranches: r.offLineBranches === true,
+    };
 }
 
 /** `update: { version }`: a newer research, or null. */
@@ -2468,20 +6401,73 @@ export function recentAddsCount(recent: LiveRecent | null, adds: readonly LiveCo
 }
 
 /**
- * How many `/status.features` are read (untrusted input stays bounded). The
- * research adds new features at the end of its list, so this leaves room to grow.
+ * How many `/status.features` are kept (untrusted input stays bounded). The
+ * research adds new features at the end of its list (204 in Strom Research
+ * 1.39, more since: a limit of 200 kept the first ones and lost the devices'
+ * `device.*` and `diary.houses`), so this leaves room for years.
  */
-export const MAX_STATUS_FEATURES = 200;
+export const MAX_STATUS_FEATURES = 1000;
+
+/** A feature's name as the research says it. */
+const STATUS_FEATURE = /^[a-z][a-zA-Z0-9.-]{0,40}$/;
+
+/**
+ * `/status.features`: the valid names in the research's order, at most
+ * MAX_STATUS_FEATURES; invalid items are left out before the limit counts
+ * (junk never pushes a real feature past it). Not a list: null.
+ */
+export function sanitizeStatusFeatures(value: unknown): string[] | null {
+    if (!Array.isArray(value)) return null;
+    const out: string[] = [];
+    for (const f of value) {
+        if (out.length >= MAX_STATUS_FEATURES) break;
+        if (typeof f === 'string' && STATUS_FEATURE.test(f)) out.push(f);
+    }
+    return out;
+}
 
 /** The bridge status. Untrusted input: every field is checked. */
+/** `/status.features` (Strom Research 1.35): the bridge says the links it took (`handoffs`), the proof that a link opened. */
+export const HANDOFFS_FEATURE = 'handoffs';
+
+/** The research's `handoffs`: UUIDs only (lowercase), at most 64. */
+export function sanitizeHandoffs(value: unknown): string[] {
+    if (!Array.isArray(value)) return [];
+    const out: string[] = [];
+    for (const v of value) {
+        if (out.length >= 64) break;
+        if (typeof v === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)) out.push(v.toLowerCase());
+    }
+    return out;
+}
+
+/** `/status.books` as a research with `books` says it (its files set aside only with `inbox.aside`). */
+function statusBooks(value: unknown, features: readonly string[] | null): LiveBooks | null {
+    return features?.includes(BOOKS_FEATURE)
+        ? sanitizeBooks(value, features.includes(INBOX_ASIDE_FEATURE), features.includes(BOOKS_WHOLE_FEATURE)) : null;
+}
+
+/**
+ * `/status.treesRoot`: an absolute path (`/…`, `~/…`, `C:\…`, `\\server\…`) of one line, at most
+ * 1024 characters, its trailing separator dropped; anything else is not said (null). Shown, never used as a path.
+ */
+export function sanitizeTreesRoot(value: unknown): string | null {
+    if (typeof value !== 'string') return null;
+    const path = value.trim();
+    // eslint-disable-next-line no-control-regex
+    if (!path || path.length > 1024 || /[\u0000-\u001f\u007f\u2028\u2029]/.test(path)) return null;
+    if (!/^(\/|~(\/|$)|[A-Za-z]:[\\\/]|\\\\)/.test(path)) return null;
+    const trimmed = path.replace(/[\\\/]+$/, '');
+    return trimmed && !/^[A-Za-z]:$/.test(trimmed) ? trimmed : path;
+}
+
 export function sanitizeLiveStatus(value: unknown): LiveStatus | null {
     const r = asRecord(value);
     if (!r) return null;
     // `tree` is `{ id, name }` (the live bridge) or the id itself with the
     // name beside it (the send bridge).
     const tree = asRecord(r.tree);
-    const features = Array.isArray(r.features)
-        ? r.features.slice(0, MAX_STATUS_FEATURES).filter((f): f is string => typeof f === 'string' && /^[a-z][a-zA-Z0-9.-]{0,40}$/.test(f)) : null;
+    const features = sanitizeStatusFeatures(r.features);
     return {
         treeId: normalizeResearchId(tree ? tree.id : r.tree),
         name: cleanText(tree?.name ?? r.name, MAX_NAME),
@@ -2489,18 +6475,25 @@ export function sanitizeLiveStatus(value: unknown): LiveStatus | null {
         headAt: Number.isFinite(Date.parse(cleanText(r.headAt, 40))) ? cleanText(r.headAt, 40) : '',
         persons: asCount(r.persons),
         families: asCount(r.families),
-        working: sanitizeWorking(r.working),
-        waiting: sanitizeWaiting(r.waiting, !!features?.includes(WAITING_GROUPS_FEATURE)),
+        working: sanitizeWorking(r.working, !!features?.includes(WORKING_HELPS_FEATURE), holdsSaid(features), !!features?.includes(WORKING_SAVING_FEATURE)),
+        waiting: [
+            ...sanitizeWaiting(r.waiting, !!features?.includes(WAITING_GROUPS_FEATURE), !!features?.includes(OFF_LINE_BRANCHES_FEATURE),
+                !!features?.includes(TASKS_AUDIT_FEATURE), !!features?.includes(WAITING_GAIN_FEATURE), !!features?.includes(WAITING_RETRY_FEATURE),
+                !!features?.includes(WAITING_IMPORT_FEATURE)),
+            // The files of the books' inbox set aside (`inbox.aside`): decisions under their book.
+            ...asideWaiting(statusBooks(r.books, features)),
+        ],
         links: sanitizeResearchLinks(r.links),
-        queue: sanitizeQueue(r.queue, !!features?.includes(TASKS_OFF_LINE_FEATURE)),
+        queue: sanitizeQueue(r.queue, !!features?.includes(TASKS_OFF_LINE_FEATURE), !!features?.includes(OFF_LINE_BRANCHES_FEATURE), undefined,
+            !!features?.includes(OFF_LINE_BRANCHES_FEATURE) || !!features?.includes(QUEUE_NEXT_FEATURE), holdsSaid(features)),
         queueMore: asCount(r.queueMore) ?? 0,
         update: sanitizeUpdate(r.update),
         spend: sanitizeSpend(r.spend, !!features?.includes(SPEND_READERS_FEATURE)),
         lastIntake: sanitizeIntake(r.lastIntake),
-        researches: sanitizeDirections(r.researches),
-        accepts: readAcceptsGated(sanitizeAccepts(r.accepts), !!features?.includes(READ_FEATURE)),
+        researches: sanitizeDirections(r.researches, !!features?.includes(RUN_LINES_FEATURE)),
+        accepts: readAcceptsGated(sanitizeAccepts(r.accepts), !!features?.includes(READ_FEATURE), !!features?.includes(READ_CHOOSE_FEATURE), !!features?.includes(READ_CHOICES_NOW_FEATURE)),
         inbox: sanitizeInbox(r.inbox),
-        sends: sanitizeSends(r.sends),
+        sends: sanitizeSends(r.sends, !!features?.includes(SYNC_NW_CODES_FEATURE)),
         version: researchVersion(r.strom),
         features,
         // The bridge's own count of the last 24 hours, read only when it says it sends one.
@@ -2512,11 +6505,96 @@ export function sanitizeLiveStatus(value: unknown): LiveStatus | null {
         ...(features?.includes(READ_FEATURE) && sanitizeReads(r.reads) ? { reads: sanitizeReads(r.reads)! } : {}),
         ...treeSaid(tree, features),
         ...(features?.includes(SEAL_FOREIGN_FEATURE) && (r.seal === 'here' || r.seal === 'elsewhere') ? { seal: r.seal } : {}),
+        ...(features?.includes(HANDOFFS_FEATURE) ? { handoffs: sanitizeHandoffs(r.handoffs) } : {}),
         ...(features?.includes(NOT_DOWNLOADED_FEATURE) && asCount(r.notDownloaded) !== null ? { notDownloaded: asCount(r.notDownloaded)! } : {}),
+        ...(sanitizeTreesRoot(r.treesRoot) ? { treesRoot: sanitizeTreesRoot(r.treesRoot)! } : {}),
         ...experimentsSaid(r, features),
+        ...hypothesesSaid(r, features),
+        ...(readAgainSaid(r.readAgain, features) ? { readAgain: readAgainSaid(r.readAgain, features)! } : {}),
+        ...(waitingProposalsSaid(r.waiting, features) ? { sourceProposals: waitingProposalsSaid(r.waiting, features)! } : {}),
         ...qualitySaid(r, features),
+        ...directionsRevSaid(r, features),
+        ...verifyStatusSaid(r, features),
         ...(features?.includes(STATUS_BUSY_FEATURE) && sanitizeBusy(r.busy) ? { busy: sanitizeBusy(r.busy)! } : {}),
+        // `run.confirm` (spec 123 P2) reads `work.confirm` even from a research that would not say `work.link`.
+        ...((features?.includes(WORK_LINK_FEATURE) || features?.includes(RUN_CONFIRM_FEATURE)) && sanitizeLiveWork(r.work)
+            ? { work: sanitizeLiveWork(r.work)! } : {}),
+        ...(sanitizeResearchCaps(r.caps) ? { caps: sanitizeResearchCaps(r.caps)! } : {}),
+        ...(features?.includes(OFF_LINE_BRANCHES_FEATURE) && sanitizeOffLine(r.offLine) ? { offLine: sanitizeOffLine(r.offLine)! } : {}),
+        ...(statusBooks(r.books, features) ? { books: statusBooks(r.books, features)! } : {}),
+        ...(features?.includes(CENSUS_FEATURE) ? { census: sanitizeCensus(r.census) } : {}),
+        ...(features?.includes('house') ? { houses: sanitizeLiveHouses(r.houses) } : {}),
+        ...(features?.includes(INTAKE_AUTO_FEATURE) && sanitizeIntakeSetting(r.intake) ? { intake: sanitizeIntakeSetting(r.intake)! } : {}),
+        ...(features?.includes(SORT_CONFIRM_FEATURE) && sanitizeSortSetting(r.sort) ? { sort: sanitizeSortSetting(r.sort)! } : {}),
+        ...(features?.includes(QUEUE_PAGE_FEATURE) && sanitizeQueueCounts(r.queueCounts) ? { queueCounts: sanitizeQueueCounts(r.queueCounts)! } : {}),
+        ...(features?.includes('health') && parseHealthStatus(r.health) ? { health: parseHealthStatus(r.health)! } : {}),
+        ...runsSaid(r, features),
+        ...agentSaid(r.agent),
+        ...(sanitizeBrowser(r) ? { browser: sanitizeBrowser(r)! } : {}),
+        ...(features?.includes(LIVE_IDLE_FEATURE) && sanitizeLiveIdle(r.live) ? { live: sanitizeLiveIdle(r.live)! } : {}),
     };
+}
+
+/** `runs` and `limits` (with `run.lines`) and `agents` (with `run.agents`; spec 126 U10): each only when valid. */
+function runsSaid(r: Record<string, unknown>, features: readonly string[] | null): Pick<LiveStatus, 'runs' | 'runsEnded' | 'limits' | 'agents'> {
+    const lines = !!features?.includes(RUN_LINES_FEATURE);
+    const runs = lines ? sanitizeRuns(r.runs) : null;
+    const runsEnded = lines ? sanitizeRunsEnded(r.runsEnded) : null;
+    const limits = lines ? sanitizeRunLimits(r.limits) : null;
+    const agents = features?.includes(RUN_AGENTS_FEATURE) ? sanitizeAgents(r.agents) : null;
+    return { ...(runs ? { runs } : {}), ...(runsEnded ? { runsEnded } : {}), ...(limits ? { limits } : {}), ...(agents ? { agents } : {}) };
+}
+
+/** `agent: { name }` (or a bare name, an older shape): the agent's name, when said. */
+function agentSaid(agent: unknown): Pick<LiveStatus, 'agentName'> {
+    const named = typeof agent === 'string' ? agent : asRecord(agent)?.name;
+    const name = cleanText(named, 120);
+    return name ? { agentName: name } : {};
+}
+
+/**
+ * `/status.browser` (spec 048 §11): only from a bridge that announces
+ * `browser.state`, never for an archive; an unknown state is null. `url` stays
+ * only as an https page of chromewebstore.google.com; at most 20 archives,
+ * each with a valid host (else left out) and a title of at most 120 characters.
+ */
+export function sanitizeBrowser(status: unknown): BrowserInfo | null {
+    const r = asRecord(status);
+    if (!r) return null;
+    const features = Array.isArray(r.features) ? r.features : [];
+    if (!features.includes(BROWSER_STATE_FEATURE)) return null;
+    const tree = asRecord(r.tree);
+    if (features.includes(TREE_STATE_FEATURE) && tree?.state === 'archive') return null;
+    const b = asRecord(r.browser);
+    if (!b) return null;
+    const state = b.state;
+    if (state !== 'ready' && state !== 'no-extension' && state !== 'agent-without-browser') return null;
+    const archives: BrowserArchive[] = [];
+    for (const a of Array.isArray(b.archives) ? b.archives : []) {
+        if (archives.length >= MAX_BROWSER_ARCHIVES) break;
+        const o = asRecord(a);
+        const host = o ? researchArchiveHost(o.host) : null;
+        if (!o || !host) continue;
+        const title = cleanText(o.title, 120);
+        archives.push({ host, ...(title ? { title } : {}), permitted: o.permitted === true });
+    }
+    return { state, ...(browserStoreUrl(b.url) ? { url: browserStoreUrl(b.url)! } : {}), archives };
+}
+
+/** The extension's store page: https on chromewebstore.google.com only, else null. */
+function browserStoreUrl(value: unknown): string | null {
+    if (typeof value !== 'string' || value.length > 500) return null;
+    try {
+        const u = new URL(value);
+        return u.protocol === 'https:' && u.hostname === 'chromewebstore.google.com' && !u.username && !u.password && !u.port ? u.href : null;
+    } catch { return null; }
+}
+
+/** `hypotheses.decide`, read only when `features` names it: `agent`, else (any other word) `person`. */
+function hypothesesSaid(r: Record<string, unknown>, features: readonly string[] | null): Pick<LiveStatus, 'hypothesesDecide'> {
+    const h = features?.includes(HYPOTHESES_DECIDE_FEATURE) ? asRecord(r.hypotheses) : null;
+    if (!h || typeof h.decide !== 'string') return {};
+    return { hypothesesDecide: h.decide === 'agent' ? 'agent' : 'person' };
 }
 
 /** `quality.rev`, read only when `features` names `quality.read`. */
@@ -2524,6 +6602,13 @@ function qualitySaid(r: Record<string, unknown>, features: string[] | null): Pic
     const q = features?.includes('quality.read') ? asRecord(r.quality) : null;
     const rev = q ? cleanText(q.rev, 128) : '';
     return rev ? { qualityRev: rev } : {};
+}
+
+/** `directions.rev`, read only when `features` names `directions.places`. */
+function directionsRevSaid(r: Record<string, unknown>, features: string[] | null): Pick<LiveStatus, 'directionsRev'> {
+    const d = features?.includes(DIRECTIONS_PLACES_FEATURE) ? asRecord(r.directions) : null;
+    const rev = d ? cleanText(d.rev, 128) : '';
+    return rev ? { directionsRev: rev } : {};
 }
 
 /** `experiments` and `history.rev`, each read only when `features` names it. */
@@ -2575,18 +6660,31 @@ function historyEstimate(v: unknown): { minutes: [number, number]; usd?: [number
     return usd ? { minutes, usd } : { minutes };
 }
 
-/** `tree.kind` and `tree.state`, each read only when `features` names it. */
-function treeSaid(tree: Record<string, unknown> | null, features: string[] | null): Pick<LiveStatus, 'treeKind' | 'treeState'> {
+/** `tree.kind` and `tree.state`, each read only when `features` names it; `tree.demo` (no feature) only when true. */
+function treeSaid(tree: Record<string, unknown> | null, features: string[] | null): Pick<LiveStatus, 'treeKind' | 'treeState' | 'treeDemo'> {
     const kind = features?.includes(TREE_KIND_FEATURE) ? sanitizeTreeKind(tree?.kind) : null;
     const state = features?.includes(TREE_STATE_FEATURE) ? sanitizeTreeState(tree?.state) : null;
-    return { ...(kind ? { treeKind: kind } : {}), ...(state ? { treeState: state } : {}) };
+    return { ...(kind ? { treeKind: kind } : {}), ...(state ? { treeState: state } : {}), ...(tree?.demo === true ? { treeDemo: true as const } : {}) };
 }
 
 /** `accepts.read` stays only from a bridge that says it reads now (`read.now` in `features`). */
-function readAcceptsGated(accepts: ResearchAccepts | null, reads: boolean): ResearchAccepts | null {
-    if (!accepts?.read || reads) return accepts;
-    const { read: _read, ...rest } = accepts;
-    return rest;
+function readAcceptsGated(accepts: ResearchAccepts | null, reads: boolean, choose: boolean, now = false): ResearchAccepts | null {
+    if (!accepts?.read) return accepts;
+    if (!reads) {
+        const { read: _read, ...rest } = accepts;
+        return rest;
+    }
+    // The readers to choose from only from a bridge that takes the choice (read.choose).
+    const choices = accepts.read.choices;
+    if (!choices) return accepts;
+    if (!choose) {
+        const { choices: _choices, ...read } = accepts.read;
+        return { ...accepts, read };
+    }
+    // What an alias runs on now only from a bridge that says it (read.choices.now): else the models read as before.
+    if (now || !choices.agents.some(a => a.models.some(m => m.nowName))) return accepts;
+    const agents = choices.agents.map(a => ({ ...a, models: a.models.map(({ nowName: _now, ...m }) => m) }));
+    return { ...accepts, read: { ...accepts.read, choices: { ...choices, agents } } };
 }
 
 /** A version as the research names itself ("1.11.0", "1.12.0-beta.2"), or ''. Untrusted. */
@@ -2611,11 +6709,15 @@ export interface LiveLogEntry {
     kinds?: LiveChangeKind[];
     /** The research direction the commit was for ("G0002"; a newer research). */
     research?: string;
+    /** The run whose session made it ("run-1a07"; spec 126 U10, a research with `run.lines`). */
+    run?: string;
     /**
      * The sources each `text` line names ("S0012"), same order; absent when no line names one
      * (and from an older research).
      */
     sources?: string[][];
+    /** The browser whose send wrote it (`via`, spec 094 K2.4); absent = not a send, or a send without one. */
+    via?: DeviceClient;
 }
 
 /** Most sources one history line names. */
@@ -2653,12 +6755,16 @@ export function sanitizeLiveLog(value: unknown): LiveLogEntry[] | null {
             ? [...new Set(v.filter((x): x is string => typeof x === 'string' && /^S\d{1,9}$/.test(x)))].slice(0, MAX_LINE_SOURCES) : [];
         const lines = rawText ? rawText.map((t, i) => ({ t: cleanText(t), k: rawKinds?.[i], s: lineSources(rawSources?.[i]) })).filter(l => l.t) : null;
         const research = researchDirectionRef(e.research);
+        const run = researchRunRef(e.run);
+        const via = sanitizeResearchClient(e.via);
         out.push({
             head: cleanText(e.head, 80), at, what, task: cleanText(e.task),
             ...(lines ? { text: lines.map(l => l.t) } : {}),
             ...(lines && rawKinds ? { kinds: lines.map(l => l.k as LiveChangeKind) } : {}),
             ...(research ? { research } : {}),
+            ...(run ? { run } : {}),
             ...(lines && lines.some(l => l.s.length > 0) ? { sources: lines.map(l => l.s) } : {}),
+            ...(via ? { via } : {}),
         });
     }
     return out;
@@ -2684,11 +6790,13 @@ export function sanitizeLiveChange(value: unknown): LiveChange | null {
 }
 
 /** The bridge's `end` event (`live.end`): whether a bridge comes back on the same address (null: not said). Untrusted input. */
-export function sanitizeLiveEnd(value: unknown): { back: boolean | null; reason: string } {
+export function sanitizeLiveEnd(value: unknown): { back: boolean | null; reason: string; by?: 'app' } {
     const r = asRecord(value);
     return {
         back: typeof r?.back === 'boolean' ? r.back : null,
         reason: r ? cleanText(r.reason, 40) : '',
+        // spec 064: switched off from the app (`POST /live {"do": "stop"}`); without it from the terminal.
+        ...(r?.by === 'app' ? { by: 'app' as const } : {}),
     };
 }
 
@@ -2920,16 +7028,60 @@ export interface ResearchHeaderInfo {
     /** The fingerprint of the tree as sent (`_STROM_SENT`): only on a send to the bridge. */
     sent?: string;
     /**
+     * The browser that sends (`_STROM_CLIENT <id>` / `2 NAME <name>`, spec 094 K2.4): only on a send to
+     * the bridge, never in an exported file. A research that does not know it skips it.
+     */
+    client?: DeviceClient;
+    /**
      * The send whose copy this one builds on (`_STROM_SINCE R…`): written there,
      * its version not loaded here — this copy is that copy plus the edits since.
      * Only to a bridge that says `sync.since`.
      */
     since?: string;
+    /**
+     * The research's sources deleted here in edit mode (`_STROM_SOURCE_DELETED S…`,
+     * spec 117 §4): only to a research with `source.retract`, only those the
+     * file really lacks (the exporter leaves out any still in the tree).
+     */
+    deletedSources?: readonly string[];
 }
+
+/** At most this many `_STROM_SOURCE_DELETED` lines in one file (the research reads no more). */
+export const SOURCE_DELETED_MOST = 50;
 
 /** `_STROM_SENT` / `_STROM_APP_TREE` values: what the research accepts (at most 64 of [A-Za-z0-9._:-]). */
 function headerToken(value: unknown): string | null {
     return typeof value === 'string' && /^[A-Za-z0-9._:-]{1,64}$/.test(value) ? value : null;
+}
+
+/** Longest device name kept (graphemes; the research cuts at the same length). */
+const MAX_DEVICE_NAME = 60;
+
+/**
+ * A device as the research names it (`sends[].client`, `entries[].via`,
+ * `conflicts[].sent.*.client`): `{ id, name? }`, checked. Untrusted: an id
+ * not of the research's shape drops the whole device; the name is plain text
+ * (control and direction characters out, at most 60 graphemes), left out when
+ * empty or not text. Null: none said.
+ */
+export function sanitizeResearchClient(value: unknown): DeviceClient | null {
+    const r = asRecord(value);
+    const id = r ? headerToken(r.id) : null;
+    if (!r || !id) return null;
+    const name = deviceNameText(r.name);
+    return name ? { id, name } : { id };
+}
+
+/** A device's name as plain text ('' = none): NFC, no control or bidi characters, one line, at most 60 graphemes. */
+function deviceNameText(value: unknown): string {
+    if (typeof value !== 'string') return '';
+    // eslint-disable-next-line no-control-regex
+    const flat = value.normalize('NFC').replace(/[\u0000-\u001f\u007f-\u009f‎‏‪-‮⁦-⁩]+/g, ' ')
+        .replace(/\s+/g, ' ').trim();
+    // A broken name (a replacement character, half of a surrogate pair): none, as the research takes it.
+    if (!flat || flat.includes('�') || /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(flat)) return '';
+    const g = graphemes(flat);
+    return g.length <= MAX_DEVICE_NAME ? flat : g.slice(0, MAX_DEVICE_NAME).join('').trim();
 }
 
 /** The header lines that tie an exported GEDCOM to its research. */
@@ -2939,13 +7091,18 @@ export function researchHeaderLines(link: ResearchHeaderInfo | null | undefined)
     const head = isResearchHead(link?.head);
     const appTree = headerToken(link?.appTree);
     const sent = headerToken(link?.sent);
+    // The sending browser: only on a send to the bridge (the caller gives it then), never in a file.
+    const client = link?.client ? sanitizeResearchClient(link.client) : null;
     const since = headerToken(link?.since);
+    const deleted = [...new Set((link?.deletedSources ?? []).filter(s => typeof s === 'string' && /^S\d{1,9}$/.test(s)))].slice(0, SOURCE_DELETED_MOST);
     return [
         `1 ${STROM_TREE_TAG} ${id}`,
         ...(head ? [`1 ${STROM_HEAD_TAG} ${head}`] : []),
+        ...deleted.map(s => `1 _STROM_SOURCE_DELETED ${s}`),
         ...(appTree ? [`1 _STROM_APP_TREE ${appTree}`] : []),
         ...(link?.transcripts === 'evidence' || link?.transcripts === 'lead' ? [`1 _STROM_TRANSCRIPTS ${link.transcripts}`] : []),
         ...(sent ? [`1 _STROM_SENT ${sent}`] : []),
+        ...(client ? [`1 _STROM_CLIENT ${client.id}`, ...(client.name ? [`2 NAME ${client.name}`] : [])] : []),
         ...(since ? [`1 _STROM_SINCE ${since}`] : []),
         // `1 _STROM_SEX_U Y` follows in every file the app writes (src/ged-exporter.ts STROM_SEX_U_LINE).
     ];
@@ -2987,8 +7144,11 @@ export interface SyncReply {
     kept: number | null;
     /** The technical reason of a send not written (`reason`, English; '' = not said): shown as details. */
     reason: string;
-    /** Changes the research could not write and skipped, the rest written (`skipped: [{n, kind, why}]`, 1.12). */
-    skipped: { kind: string; why: string }[];
+    /**
+     * Changes the research could not write and skipped, the rest written (`skipped: [{n, kind, why}]`, 1.12);
+     * with `sync.notWritten.codes` each with its stable `code` and `params` (else '' and {}).
+     */
+    skipped: { kind: string; why: string; code: string; params: Record<string, string> }[];
     /** The refusal's stable code (`code`, 1.12: `tree.no-ids` …; '' = not said). */
     code: string;
     /** Sends the research took back after the state this copy was made from (`undoneSince`, their marks; 1.12). */
@@ -3006,6 +7166,119 @@ export interface SyncReply {
     ids: AdoptIds | null;
     /** How the research took each source sent as an entry of a reading (`readings`, `read.sync`). */
     readings: SyncReading[];
+    /** What it wrote of the tree's own files (`media`, spec 108: a research with `media.app`); [] = none said. */
+    media: SyncMediaWritten[];
+    /** How many of them it wrote in all (the listed ones at least; 0 = none). */
+    mediaCount: number;
+    /** The sources deleted in the app it retracted with this write (`retracted`, spec 117 §4; S ids); [] = none said. */
+    retracted: string[];
+    /**
+     * The two sends a conflict is between (`conflicts[].sent`, spec 094 K2.4): an edit from one device
+     * against an edit from another. [] = none said (an older research, or only conflicts with the research's own value).
+     */
+    conflictSent: SyncConflictSent[];
+}
+
+/**
+ * A conflict between two sends (`conflicts[].sent`): `earlier` the send whose value stands in the
+ * research (`sent.research`, its input I… when said), `later` this send (`sent.user`). A side's
+ * `client` is absent when that send carried none (an older app): then it is "an earlier / the later send".
+ */
+export interface SyncConflictSent {
+    /** The research's conflict ("X0007"). */
+    id: string;
+    earlier: { client?: DeviceClient; input?: string };
+    later: { client?: DeviceClient };
+}
+
+/** Most conflicts with their two sends taken from one answer. */
+const MAX_CONFLICT_SENT = 20;
+
+/** The `sent` of a list of conflicts (at most 20, each conflict once); a conflict without `sent` is left out. Untrusted. */
+export function conflictSentOf(value: unknown): SyncConflictSent[] {
+    if (!Array.isArray(value)) return [];
+    const out: SyncConflictSent[] = [];
+    for (const item of value.slice(0, MAX_ITEMS)) {
+        if (out.length >= MAX_CONFLICT_SENT) break;
+        const r = asRecord(item);
+        const id = r ? researchConflictRef(r.id ?? r.conflict) : null;
+        const sent = r ? asRecord(r.sent) : null;
+        const later = sent ? asRecord(sent.user) : null;
+        const earlier = sent ? asRecord(sent.research) : null;
+        if (!id || !sent || (!later && !earlier) || out.some(c => c.id === id)) continue;
+        const earlierClient = earlier ? sanitizeResearchClient(earlier.client) : null;
+        const laterClient = later ? sanitizeResearchClient(later.client) : null;
+        const input = earlier && typeof earlier.input === 'string' && /^I\d{1,9}$/.test(earlier.input) ? earlier.input : '';
+        out.push({
+            id,
+            earlier: { ...(earlierClient ? { client: earlierClient } : {}), ...(input ? { input } : {}) },
+            later: laterClient ? { client: laterClient } : {},
+        });
+    }
+    return out;
+}
+
+/** The kinds of a change of the tree's own files a write names (`media[].kind`, spec 108). */
+export const MEDIA_WRITTEN_KINDS = ['media.photo', 'media.photo.removed', 'media.couplePhoto', 'media.couplePhoto.removed',
+    'media.attachment', 'media.attachment.removed', 'media.edit', 'media.link', 'media.unlink'] as const;
+export type MediaWrittenKind = typeof MEDIA_WRITTEN_KINDS[number];
+
+/**
+ * One change of the tree's own files a write wrote (`media[]` of a send's
+ * answer and of `/status.sends`, spec 108): a portrait, a couple's photo or
+ * an attachment added, replaced or taken off, its details edited, or its place
+ * at an event or a source given or taken. Its place: a person ("P0001"), a
+ * couple ("F0003") or a source ("S0012") — at least one —, at an event its
+ * owner and the event ("E0042"); `record` the research's record of the file.
+ */
+export interface SyncMediaWritten {
+    kind: MediaWrittenKind;
+    person: string;
+    family: string;
+    source: string;
+    event: string;
+    /** The research's record of the file ("I0042"). */
+    record: string;
+    /** The file's title, the user's ('' = not said). */
+    title: string;
+    /** `media.edit`: what of the record changed ("title", "date"…); [] = not said. */
+    fields: string[];
+}
+
+const MEDIA_KIND_SET: ReadonlySet<string> = new Set(MEDIA_WRITTEN_KINDS);
+
+/**
+ * The `media[]` of a send's answer or of `/status.sends`, checked (at most
+ * `max`; untrusted): a known kind with its record and a place it is of, the
+ * ids by their shape, the title as plain text, the edited fields as short
+ * words. Anything else is left out.
+ */
+export function sanitizeMediaWritten(value: unknown, max = 200): SyncMediaWritten[] {
+    const id = (v: unknown, shape: RegExp): string => typeof v === 'string' && shape.test(v.trim()) ? v.trim() : '';
+    const out: SyncMediaWritten[] = [];
+    for (const x of Array.isArray(value) ? value.slice(0, max) : []) {
+        const r = asRecord(x);
+        if (!r || typeof r.kind !== 'string' || !MEDIA_KIND_SET.has(r.kind)) continue;
+        const record = id(r.record, /^I\d{1,9}$/);
+        const person = id(r.person, /^P\d{1,9}$/);
+        const family = id(r.family, /^F\d{1,9}$/);
+        const source = id(r.source, /^S\d{1,9}$/);
+        if (!record || (!person && !family && !source)) continue;
+        out.push({
+            kind: r.kind as MediaWrittenKind, person, family, source, event: id(r.event, /^E\d{1,9}$/), record,
+            title: cleanText(r.title, 200),
+            fields: Array.isArray(r.fields)
+                ? [...new Set(r.fields.slice(0, 12).filter((f): f is string => typeof f === 'string' && /^[a-z][a-zA-Z]{0,19}$/.test(f)))] : [],
+        });
+    }
+    return out;
+}
+
+/** How many a list said it holds (`mediaCount`, `media` of an answer without one): never fewer than kept. */
+function mediaCountOf(value: unknown, items: unknown, kept: number): number {
+    const said = asCount(value);
+    const listed = Array.isArray(items) ? Math.min(items.length, 1_000_000) : 0;
+    return Math.max(kept, said ?? listed);
 }
 
 /**
@@ -3063,14 +7336,116 @@ export interface SyncNotWritten {
     source: string;
     /** A place's coordinates (`place.coords`, 1.18): the place's name as the file has it; '' none. */
     place: string;
+    /**
+     * Its stable code (`sync.notWritten.codes`: `cite.olderApp`, `main.notCarried`, `kept` …; '' = not said,
+     * or a research without the feature): the app words the reason by it, never from `why`.
+     */
+    code: string;
+    /** What it is about by the code (`person`, `family`, `fact`, `event`, `source`, `child`, `send`, `sync`, `place`…); {} = none. */
+    params: Record<string, string>;
+    /**
+     * The sources the change cited that went unwritten with it (`cites`, a new citation of a fact): the research's
+     * "S0012" or the sent file's "@S12@", at most 20; only with `sync.notWritten.codes`, absent = none.
+     */
+    cites?: string[];
 }
 
-export function sanitizeSyncReply(value: unknown): SyncReply {
+/** `/status.features`: every not-written and skipped change of a send's answer (and of `/status.sends`) carries `code` + `params`. */
+export const SYNC_NW_CODES_FEATURE = 'sync.notWritten.codes';
+
+/** A not-written change's code: letters, digits, dots and dashes ("cite.olderApp", "person.no-match"). */
+function nwCode(value: unknown): string {
+    return typeof value === 'string' && /^[A-Za-z][A-Za-z0-9.-]{0,47}$/.test(value) ? value : '';
+}
+
+/** What each param of a not-written change may hold (the research's ids, a tag, a place's name). */
+const NW_PARAM: Record<string, RegExp> = {
+    person: /^P\d{1,9}$/, child: /^P\d{1,9}$/, family: /^F\d{1,9}$/, fact: /^[A-Z_]{2,8}$/, event: /^E\d{1,9}$/,
+    source: /^(S\d{1,9}|@[A-Za-z0-9_-]{1,20}@)$/, send: /^R[0-9A-Za-z-]{1,40}$/, sync: /^I\d{1,9}$/,
+};
+
+/** The `params` of a not-written change, checked: known keys by their shape, any other short word as text (at most 12). */
+function nwParams(value: unknown): Record<string, string> {
     const r = asRecord(value);
-    if (!r) return { ok: false, changes: null, error: '', inbox: null, intake: '', head: '', applied: null, pending: false, conflicts: null, conflictPersons: [], conflictIds: [], conflictTakeIds: [], kept: null, reason: '', skipped: [], code: '', undoneSince: [], takenBack: null, notWritten: [], personConflicts: [], ids: null, readings: [] };
+    if (!r) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(r).slice(0, 12)) {
+        if (!/^[a-z][a-zA-Z]{0,19}$/.test(k) || typeof v !== 'string') continue;
+        const shape = NW_PARAM[k];
+        const t = shape ? (shape.test(v.trim()) ? v.trim() : '') : cleanText(v, 200);
+        if (t) out[k] = t;
+    }
+    return out;
+}
+
+/** The `cites` of a not-written change: the sources by the shape of `params.source`, each once, at most 20. */
+function nwCites(value: unknown): string[] {
+    if (!Array.isArray(value)) return [];
+    const out = new Set<string>();
+    for (const v of value.slice(0, 20)) {
+        const t = typeof v === 'string' ? v.trim() : '';
+        if (NW_PARAM.source.test(t)) out.add(t);
+    }
+    return [...out];
+}
+
+/** The reasons an older research says in `why`, also told by a code of the same meaning (`person.removed`: `removed`). */
+const NW_WHY_OF_CODE: Record<string, SyncNotWritten['why']> = {
+    takenBack: 'takenBack', kept: 'kept', report: 'report', pick: 'pick', 'person.removed': 'removed',
+};
+
+/**
+ * The `notWritten[]` of a send's answer or of `/status.sends`, checked (at most `max`). With `codes`
+ * (`sync.notWritten.codes`) each keeps its code and params, and what it is about comes from the
+ * params where the item does not say it itself; without, exactly as before (no code, no params).
+ */
+export function sanitizeNotWritten(value: unknown, codes: boolean, max = 200): SyncNotWritten[] {
+    return (Array.isArray(value) ? value.slice(0, max) : [])
+        .map(x => asRecord(x)).filter((x): x is Record<string, unknown> => !!x)
+        .map(x => {
+            const code = codes ? nwCode(x.code) : '';
+            const params = codes ? nwParams(x.params) : {};
+            const cites = codes ? nwCites(x.cites) : [];
+            const of = (key: string): unknown => x[key] ?? params[key];
+            const said = x.why === 'takenBack' || x.why === 'kept' || x.why === 'report' || x.why === 'pick' || x.why === 'removed' ? x.why : '';
+            const why = said || NW_WHY_OF_CODE[code] || '';
+            return {
+                kind: cleanText(x.kind, 40),
+                person: typeof of('person') === 'string' && /^P\d{1,9}$/.test(of('person') as string) ? of('person') as string : '',
+                family: typeof of('family') === 'string' && /^F\d{1,9}$/.test(of('family') as string) ? of('family') as string : '',
+                fact: typeof of('fact') === 'string' && /^[A-Z_]{2,8}$/.test(of('fact') as string) ? of('fact') as string : '',
+                why,
+                removedBy: why === 'removed' ? researchIntakeRef(x.removedBy ?? params.sync) ?? '' : '',
+                name: cleanText(x.name, 120),
+                source: typeof of('source') === 'string' && /^(S\d{1,9}|@[A-Za-z0-9_-]{1,20}@)$/.test(of('source') as string) ? of('source') as string : '',
+                place: cleanText(of('place'), 200),
+                code, params,
+                ...(cites.length ? { cites } : {}),
+            };
+        });
+}
+
+/** The `skipped[]` of a send's answer or of `/status.sends`, checked (at most 50); `code` + `params` only with `codes`. */
+export function sanitizeSkipped(value: unknown, codes: boolean): SyncReply['skipped'] {
+    return (Array.isArray(value) ? value.slice(0, 50) : [])
+        .map(x => asRecord(x)).filter((x): x is Record<string, unknown> => !!x)
+        .map(x => ({ kind: cleanText(x.kind, 40), why: cleanText(x.why, 300),
+            code: codes ? nwCode(x.code) : '', params: codes ? nwParams(x.params) : {} }));
+}
+
+/**
+ * A send's answer, checked. `features`: the research's `/status.features` — what
+ * it did not write and what it skipped keep their codes only with
+ * `sync.notWritten.codes`.
+ */
+export function sanitizeSyncReply(value: unknown, features?: readonly string[] | null): SyncReply {
+    const codes = !!features?.includes(SYNC_NW_CODES_FEATURE);
+    const r = asRecord(value);
+    if (!r) return { ok: false, changes: null, error: '', inbox: null, intake: '', head: '', applied: null, pending: false, conflicts: null, conflictPersons: [], conflictIds: [], conflictTakeIds: [], kept: null, reason: '', skipped: [], code: '', undoneSince: [], takenBack: null, notWritten: [], personConflicts: [], ids: null, readings: [], media: [], mediaCount: 0, retracted: [], conflictSent: [] };
     const idsRec = asRecord(r.ids);
     const idPersons = adoptIdMap(idsRec?.persons, /^P\d{1,9}$/);
     const idSources = adoptIdMap(idsRec?.sources, /^S\d{1,9}$/);
+    const media = sanitizeMediaWritten(r.media);
     return {
         ok: r.ok === true,
         changes: asCount(r.changes),
@@ -3086,30 +7461,27 @@ export function sanitizeSyncReply(value: unknown): SyncReply {
         conflictTakeIds: conflictTakeIds(r.conflicts),
         kept: asCount(r.kept),
         reason: cleanText(r.reason, 400),
-        skipped: (Array.isArray(r.skipped) ? r.skipped.slice(0, 50) : [])
-            .map(x => asRecord(x)).filter((x): x is Record<string, unknown> => !!x)
-            .map(x => ({ kind: cleanText(x.kind, 40), why: cleanText(x.why, 300) })),
+        skipped: sanitizeSkipped(r.skipped, codes),
         code: typeof r.code === 'string' && /^[a-z0-9.-]{1,40}$/.test(r.code) ? r.code : '',
         undoneSince: Array.isArray(r.undoneSince)
             ? r.undoneSince.slice(0, 30).map(v => headerToken(v)).filter((v): v is string => !!v) : [],
         takenBack: asCount(r.takenBack),
-        notWritten: (Array.isArray(r.notWritten) ? r.notWritten.slice(0, 200) : [])
-            .map(x => asRecord(x)).filter((x): x is Record<string, unknown> => !!x)
-            .map(x => ({
-                kind: cleanText(x.kind, 40),
-                person: typeof x.person === 'string' && /^P\d{1,9}$/.test(x.person) ? x.person : '',
-                family: typeof x.family === 'string' && /^F\d{1,9}$/.test(x.family) ? x.family : '',
-                fact: typeof x.fact === 'string' && /^[A-Z_]{2,8}$/.test(x.fact) ? x.fact : '',
-                why: x.why === 'takenBack' || x.why === 'kept' || x.why === 'report' || x.why === 'pick' || x.why === 'removed' ? x.why : '',
-                removedBy: x.why === 'removed' ? researchIntakeRef(x.removedBy) ?? '' : '',
-                name: cleanText(x.name, 120),
-                source: typeof x.source === 'string' && /^(S\d{1,9}|@[A-Za-z0-9_-]{1,20}@)$/.test(x.source) ? x.source : '',
-                place: cleanText(x.place, 200),
-            })),
+        notWritten: sanitizeNotWritten(r.notWritten, codes),
         personConflicts: personConflictsOf(r.conflicts),
         ids: Object.keys(idPersons).length || Object.keys(idSources).length ? { persons: idPersons, sources: idSources } : null,
         readings: sanitizeSyncReadings(r.readings),
+        media,
+        mediaCount: mediaCountOf(r.mediaCount, r.media, media.length),
+        retracted: retractedSources(r.retracted),
+        conflictSent: conflictSentOf(r.conflicts),
     };
+}
+
+/** The `retracted` of a write (sources deleted in the app, retracted by it): research source ids, each once, at most 50. */
+export function retractedSources(value: unknown): string[] {
+    return Array.isArray(value)
+        ? [...new Set(value.slice(0, 200).filter((v): v is string => typeof v === 'string' && /^S\d{1,9}$/.test(v.trim())).map(v => v.trim()))].slice(0, SOURCE_DELETED_MOST)
+        : [];
 }
 
 /** `/status.features`: a send's answer says a person removed by an earlier send (`why: removed`) and asks whether they come back or go. */
@@ -3268,6 +7640,44 @@ export function applyAdoptIds(data: StromData, xrefs: ExportXrefs, ids: AdoptIds
 }
 
 /**
+ * The tree as a new research takes it (strom-research://new, POST /adopt):
+ * without the numbers another research gave its people and sources (a copy
+ * of a research tree, a tree taken off its research, spec 139 K5.4). A
+ * research reads `REFN P0012` (no TYPE, or TYPE strom-research) and
+ * `REFN S0004` as its own: the new research would number such a person as
+ * one of the file's under that number, and its answer (`ids`, by the file's
+ * xrefs) would not name them — the copy would keep the old research's
+ * numbers and send them as the new one's. Without them every person and
+ * source goes as the file's own and gets the new research's number back.
+ * Other numbers (an archive's, another program's) stay. Returns `data` when
+ * nothing is left out, else a new object.
+ */
+export function withoutResearchNumbers(data: StromData): StromData {
+    const personNumber = (p: { refn?: string; refnType?: string }): boolean =>
+        !!p.refn && /^P\d{4,}$/.test(p.refn.trim()) && (!p.refnType || p.refnType === RESEARCH_REFN_TYPE);
+    const sourceNumber = (s: { refn?: string }): boolean => !!s.refn && /^S\d{4,}$/.test(s.refn.trim());
+    const persons = Object.values(data.persons).some(p => p && personNumber(p));
+    const sources = Object.values(data.sources ?? {}).some(s => s && sourceNumber(s));
+    if (!persons && !sources) return data;
+    const out: StromData = { ...data };
+    if (persons) {
+        out.persons = Object.fromEntries(Object.entries(data.persons).map(([id, p]) => {
+            if (!p || !personNumber(p)) return [id, p];
+            const { refn: _refn, refnType: _type, ...rest } = p;
+            return [id, rest];
+        })) as StromData['persons'];
+    }
+    if (sources && data.sources) {
+        out.sources = Object.fromEntries(Object.entries(data.sources).map(([id, src]) => {
+            if (!src || !sourceNumber(src)) return [id, src];
+            const { refn: _refn, ...rest } = src;
+            return [id, rest];
+        })) as StromData['sources'];
+    }
+    return out;
+}
+
+/**
  * The research's numbers from a send's answer (`ids`, by the sent file's
  * xrefs) onto the people and sources that have none yet — never over a number
  * one has. Returns the tree (a new object, or the same when nothing changed).
@@ -3316,7 +7726,7 @@ export function researchIdsByContent(current: StromData, handedOver: StromData, 
         p => name(p),
     ];
     const sourceKey = (src: Source): string =>
-        [src.title, src.repository, src.reference, src.transcript].map(norm).join('\u0000');
+        [src.title, src.repository, sourcePlaceKey(src), src.transcript].map(norm).join('\u0000');
     const unique = <T>(records: [string, T][], key: (r: T) => string): Map<string, string> => {
         const seen = new Map<string, string | null>();
         for (const [id, r] of records) {

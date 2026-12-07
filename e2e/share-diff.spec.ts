@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { pathToFileURL } from 'url';
 import { writeFileSync } from 'fs';
-import { openApp, createFirstPerson, card, addRelation } from './helpers.js';
+import { openApp, createFirstPerson, card, addRelation, mergeCompare, mergeGroup, choosePrivacyIn } from './helpers.js';
 
 /**
  * Change packets ("send only changes"): the sender shares a whole tree; the
@@ -19,7 +19,7 @@ test('change packet round-trip: preview names the change, Accept applies with un
     const share = page.locator('#share-modal');
     await expect(share).toBeVisible();
     await share.locator('#share-sender-name').fill('Milan');
-    await share.locator('#share-privacy-mode').selectOption('full');
+    await choosePrivacyIn(share, '#share-privacy-section', 'full');
     const [download] = await Promise.all([
         page.waitForEvent('download'),
         share.getByRole('button', { name: 'Create file to send' }).click(),
@@ -75,9 +75,22 @@ test('change packet round-trip: preview names the change, Accept applies with un
     const hasStrycek = () => page.evaluate(() =>
         Object.values(window.Strom.DataManager.getData().persons)
             .some((p: { firstName?: string }) => p.firstName === 'Strycek'));
-    await preview.getByRole('button', { name: 'Accept changes' }).click();
+    // The preview stays, Accept locked, while the packet is applied and drawn (C84, waiting buttons §8).
+    const accept = preview.getByRole('button', { name: 'Accept changes' });
+    await accept.evaluate((b) => {
+        const w = window as unknown as { __at: string | null };
+        w.__at = null;
+        const DM = window.Strom.DataManager as { applyChangePacketDirect: (...a: unknown[]) => unknown };
+        const apply = DM.applyChangePacketDirect.bind(DM);
+        DM.applyChangePacketDirect = (...a: unknown[]) => {
+            w.__at = `${b.getAttribute('aria-disabled')}|${document.getElementById('share-packet-modal')!.classList.contains('active')}`;
+            return apply(...a);
+        };
+    });
+    await accept.click();
     await expect(preview).toBeHidden();
     await expect.poll(hasStrycek).toBe(true);
+    expect(await page.evaluate(() => (window as unknown as { __at: string | null }).__at)).toBe('true|true');
 
     // One Ctrl+Z reverts the whole acceptance (undoable choke point).
     await page.evaluate(() => window.Strom.DataManager.undo());
@@ -97,7 +110,7 @@ test('change packet preview: Review in detail opens the merge wizard', async ({ 
     const share = page.locator('#share-modal');
     await expect(share).toBeVisible();
     await share.locator('#share-sender-name').fill('Milan');
-    await share.locator('#share-privacy-mode').selectOption('full');
+    await choosePrivacyIn(share, '#share-privacy-section', 'full');
     const [download] = await Promise.all([
         page.waitForEvent('download'),
         share.getByRole('button', { name: 'Create file to send' }).click(),
@@ -137,7 +150,10 @@ test('change packet preview: Review in detail opens the merge wizard', async ({ 
     await preview.getByRole('button', { name: 'Review in detail' }).click();
     const merge = page.locator('#merge-modal');
     await expect(merge).toBeVisible();
-    await expect(merge).toContainText('Strycek');
+    // The guide's comparison: step 2 lists the uncle's addition.
+    await mergeCompare(merge);
+    await mergeGroup(merge, 'new');
+    await expect(merge.locator('#merge-match-list')).toContainText('Strycek');
 });
 
 test('a change packet with no matching tree shows a clear message', async ({ page }, testInfo) => {

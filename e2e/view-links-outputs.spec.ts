@@ -1,6 +1,6 @@
 import { test, expect, Page, BrowserContext } from '@playwright/test';
 import { readFileSync } from 'fs';
-import { openApp, card } from './helpers.js';
+import { openApp, card, chooseExportPrivacy, choosePrivacyIn } from './helpers.js';
 
 /**
  * Linked in the view only, the outputs: the poster (SVG, PNG, the sheets),
@@ -58,7 +58,7 @@ async function posterSvg(page: Page): Promise<string> {
     await page.evaluate(() => window.Strom.UI.showPosterDialog());
     const dialog = page.locator('#poster-modal');
     await expect(dialog).toBeVisible();
-    await dialog.locator('#poster-privacy-mode').selectOption('full');
+    await choosePrivacyIn(dialog, '#poster-privacy-section', 'full');
     const [download] = await Promise.all([
         page.waitForEvent('download'),
         dialog.locator('.menu-option', { hasText: 'SVG' }).click(),
@@ -357,7 +357,7 @@ test.describe('linked in the view only: the outputs', () => {
                 await page.evaluate((m) => (window.Strom.UI as unknown as Record<string, () => void>)[m](), run);
                 const pwd = page.locator('#export-password-modal');
                 await expect(pwd).toBeVisible();
-                await pwd.locator('#export-privacy-mode').selectOption('full');
+                await chooseExportPrivacy(pwd, 'full');
                 const [download] = await Promise.all([page.waitForEvent('download'), submit ? pwd.locator('#export-submit-btn').click() : Promise.resolve()]);
                 out[kind] = readFileSync(await download.path(), 'utf-8')
                     .replace(/^1 DATE .*\n(2 TIME .*\n)?/m, '')
@@ -371,18 +371,19 @@ test.describe('linked in the view only: the outputs', () => {
         await expect(ghosts(page)).toHaveCount(6);
         const on = await files();
         for (const kind of Object.keys(off)) expect(on[kind], kind).toBe(off[kind]);
-        expect(on.json).not.toMatch(/view-links|addedAt/);
+        // A view link's record has a numeric addedAt; a person's (when added, spec 084 §8) is a date text.
+        expect(on.json).not.toMatch(/view-links|"addedAt": ?\d/);
         // The app file's data: the tree as it is.
         const embedded = (html: string) => html.match(/window\.STROM_EMBEDDED_DATA = (\{.*?\});<\/script>/s)?.[1] ?? '';
         expect(embedded(on.html)).not.toBe('');
-        expect(embedded(on.html)).not.toMatch(/view-links|addedAt/);
+        expect(embedded(on.html)).not.toMatch(/view-links|"addedAt": ?\d/);
 
         // Sharing (the whole tree or the branch in view): the shared file carries no record either.
         for (const scope of ['whole', 'branch']) {
             await page.evaluate(() => window.Strom.UI.showShareDialog());
             const share = page.locator('#share-modal');
             await share.locator('#share-sender-name').fill('Test');
-            await share.locator('#share-privacy-mode').selectOption('full');
+            await choosePrivacyIn(share, '#share-privacy-section', 'full');
             if (await share.locator(`#share-scope option[value="${scope}"]`).count()) await share.locator('#share-scope').selectOption(scope);
             const [download] = await Promise.all([
                 page.waitForEvent('download'),
@@ -390,7 +391,7 @@ test.describe('linked in the view only: the outputs', () => {
             ]);
             const file = readFileSync(await download.path(), 'utf-8');
             expect(embedded(file), scope).not.toBe('');
-            expect(embedded(file), scope).not.toMatch(/view-links|addedAt/);
+            expect(embedded(file), scope).not.toMatch(/view-links|"addedAt": ?\d/);
             // Nowhere in the file (the app's own code names the keys, never a record).
             expect(file, scope).not.toMatch(/"hypo":\s*"H00(22|24)",\s*"variant"|"islandIds"/);
         }

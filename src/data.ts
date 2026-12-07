@@ -3,6 +3,12 @@
  * Handles persons, partnerships, and relationships with type safety
  */
 
+import { rewriteStorySources, storySourceIds } from './story-sources.js';
+import { applyImageFills, imageLoads, type FieldKey, type ImageFill } from './image-loads.js';
+import { CitationRef, citationFact, cleanTreeSourceEvents } from './citation-order.js';
+import {
+    CitationHolder, citationMainOf, cleanCitationMain, cleanCitationQuay, cleanTreeCitationQuay, joinQualityOnlySources, putCitationMain, setCitationQuality, unionCitations,
+} from './citation-quality.js';
 import { normalizeSingleParents, looseSingleParents, isPurePlaceholder, fillPlaceholder, tidyPlaceholders } from './single-parent.js';
 import {
     Person,
@@ -13,25 +19,31 @@ import {
     StromData,
     NewPersonData,
     TreeId,
-    generatePersonId,
-    generateLifeEventId,
+    TreeMetadata,
+    
     LifeEvent,
     CoupleEvent,
-    partnershipParticipants,
-    generateSourceId,
-    generateParticipantId,
+    
     ParticipantRole,
     EventParticipant,
     Source,
-    generateAttachmentId,
     Attachment,
+    MediaPlace,
+    MediaBy,
+    MaterialKind,
     ParentChildRelType,
-    generatePartnershipId,
-    LAST_FOCUSED,
+    
     LastFocusedMarker,
-    STROM_DATA_VERSION, PERSON_CITATION_FIELDS, PersonCitationField, isGender, oppositeGender, isPrimaryName, PrimaryName, mergedPrimaryName,
+    TableView,
+    HouseId,
+    HouseUserData,
+    PersonList,
+    PersonListRule,
+    PersonListSort,
+    PersonListOrigin,
+    CustomRule,
+    PersonCitationField, PrimaryName, 
     EmbeddedDataEnvelope,
-    isEmbeddedEnvelope,
     FamilyWizardSpec,
     FamilyWizardMember,
     PlaceGeo,
@@ -39,33 +51,82 @@ import {
     ResearchBase,
     QualityDismissal,
     SurnameRejection,
+    TreeNameDisplay,
 } from './types.js';
-import { isCoupleEventType } from './events.js';
+import { generatePersonId, generateLifeEventId, generateSourceId, generateParticipantId, generateAttachmentId, generatePartnershipId } from './ids.js';
+import { partnershipParticipants, LAST_FOCUSED, PERSON_CITATION_FIELDS, PARTNERSHIP_CITATION_FIELDS, isGender, oppositeGender, isPrimaryName, mergedPrimaryName, isEmbeddedEnvelope } from './model-values.js';
+import { STROM_DATA_VERSION } from './version.js';
+import { marriageOrder, tidyMarriageOrderMark } from './marriage-order.js';
+import { sanitizeMergeRecords } from './merge/record.js';
+import { isHouseId, sanitizeHouseUserData, sanitizeHouses } from './houses.js';
+import { moveContactsIntoPeople, cleanEmails } from './person-contact.js';
+import { convertLegacyCensusEvents, isCoupleEventType } from './events.js';
 import { sanitizeGedcomDates } from './gedcom-date-form.js';
 import { strings, getCurrentLanguage, getStringsForLang, SUPPORTED_LANGUAGES } from './strings.js';
 import { TreeManager } from './tree-manager.js';
-import { isEncrypted, EncryptedData, decrypt } from './crypto.js';
+import { SettingsManager } from './settings.js';
+import { embeddedCardView } from './card-fields.js';
+import { isEncrypted, EncryptedData, decrypt, classifyCryptoError, CryptoFailure } from './crypto.js';
+import { cryptoErrorText } from './crypto-errors.js';
 import * as CrossTree from './cross-tree.js';
 import { AuditLogManager } from './audit-log.js';
 import { extractSubtree } from './subtree.js';
 import { collectPlaces, renamePlace, placeKey, orphanedPlaceKeys, splitPlaceHouses, SplitPlaceHousesResult } from './places.js';
 import { StorageManager } from './storage.js';
 import { surnameForms, addSurnameGroup, removeSurnameGroup, surnameKey } from './surnames.js';
-import { cleanLineageOverrides, LineagePatch } from './lineage.js';
+import { buildLineages, cleanLineageOverrides, LineagePatch, type LineageIndex } from './lineage.js';
+import { sanitizeHealthReports, keepHealthReports, type HealthReport } from './tree-health.js';
 import { sanitizeQualityDismissed, sanitizeSurnameRejections, dismissalKey, surnameRejectionKey } from './quality-dismiss.js';
 import { ChangePacket, applyPacketOntoData } from './share-diff.js';
-import { createSnapshot, getSnapshotPayload, SnapshotReason, hasAutoSnapshotOnDay } from './snapshots.js';
-import { ValidationIssue, stripUnsafeMediaDataUrls, translateValidationType } from './validation.js';
-import { cloneTreeData } from './clone.js';
-import { UndoManager } from './undo.js';
-import { applyLivingPrivacy, applyContentOptions, resolveContentOptions, ContentOptions, PrivacyMode } from './privacy.js';
+import { freeCopyName } from './tree-copy-name.js';
+import { createSnapshot, getSnapshotPayload, SnapshotReason, hasAutoSnapshotOnDay, type SnapshotMeta, type SnapshotOptions } from './snapshots.js';
+import { ValidationIssue, stripUnsafeMediaDataUrls, cleanPortraitSources, dropStrayPoolRefs, isSafePhotoDataUrl, translateValidationType } from './validation.js';
+import { isPortraitSourceShape } from './photo.js';
+import { cloneTreeData, cloneTreeDataAsJson } from './clone.js';
+import { sanitizeMediaRecords, moveLegacyAttachments, givePortraitsRecords, pruneMedia, findMedia, treeMedia, personMedia, mediaOf, mediaAt, placeKey as mediaPlaceKey, putMedia, dropMediaPlaces, deleteMedia, placePersonId } from './media.js';
+import { UndoManager, type UndoMark } from './undo.js';
+import { applyContentOptions, resolveContentOptions, ContentOptions, PrivacyMode } from './privacy.js';
+import { protectForOutput } from './output-privacy.js';
 import { safeFileName } from './filenames.js';
-import { shownName } from './person-name.js';
+import { cleanTreeNameDisplay, setTreeNameDisplaySource, shownName } from './person-name.js';
 import { fingerprintLike } from './research-link.js';
+import { carryMergedImports, cleanImportOrigin, dropImportedParent, mergeOriginalIds, pruneImportOrigin, factsOf, localIsoDay, FactHolder } from './import-origin.js';
+import { mergeNoteText } from './merge/notes.js';
 import { restoreViewLinks } from './view-links.js';
+import { cleanFactVerify, factConfirmation, factValueSignature, researchConfirmation, researchConfirmationWithdrawn } from './verify.js';
 import { maxGenerations, maxGenerationsWithSiblings } from './focus-depth.js';
 import { cleanPlaceGeoMeta, sanitizePlaceRecords, sanitizePlaceRefs } from './place-records.js';
 import { addPlaceAlias, sanitizePlaceAliases } from './place-groups.js';
+import { sanitizeTableViews } from './table-views-data.js';
+import {
+    earlierAddedAt, isListNameTaken, listIsAuto, newPersonListId, onPersonDeleted, onPersonsMerged, personListsOf, sanitizeAddedAt,
+    sanitizeCustomRule, sanitizeListOrigin, sanitizePersonListRule, sanitizePersonLists, sanitizePersonListsDropped, stampChangedAt,
+    suggestListName,
+} from './person-lists-data.js';
+import { customLabel, customPersonIds, customToRule, ruleIssues } from './person-list-rules.js';
+import {
+    listDisplayName, listPersonIds, personToastName, rulePersonIds, ruleLabel, sortListIds, withChecklist, withDoneToggled,
+    withCustomSnapshot, withFrozen, withKeptByRule, withManualOrder, withPersonMoved, withPersonsAdded, withPersonsRemoved, withRuleFilled, withSort,
+    type ListEnv,
+} from './person-lists.js';
+import {
+    SharedEventCommon, SharedEventCommonField, SharedEventEdit, SharedEventSaveResult, SharedEventIndex, PersonSharedEvent,
+    SHARED_EVENT_COMMON_FIELDS, applyEventFields, buildSharedEventIndex, cleanEventShares, commonFieldsOf, newShareIdFor,
+    personSharedEvents, shareCopiesOf, tidyShares, MARRIAGE_EVENT_ID,
+    applyPersonMergeShares, personMergeShares, PersonMergeShareChoices, ownSameEvent, fillSameEventAddress, SameEventFields,
+    findSeparateSameEvents,
+} from './shared-events.js';
+import { eventIsShareable } from './events.js';
+import { buildPersonNameIndex, type ParticipantRef, type PersonNameIndex } from './participant-match.js';
+import { foldName } from './godparents.js';
+import { normalizeSha256 } from './sha256.js';
+import { startupPerson } from './default-person.js';
+import { expandedData } from './image-expand.js';
+import { jsonFileWithImages } from './image-stream.js';
+import { internImages, onImagesInterned, treeImages } from './image-intern.js';
+import { restoreWindowImages } from './embedded-images.js';
+import { registerMemoryImages } from './pool-memory.js';
+import { sameImageByCatalog } from './image-equal.js';
 
 /** Extended updates for Partnership */
 
@@ -87,8 +148,65 @@ function dropUndefinedKeys(obj: object): void {
     }
 }
 
+/**
+ * What a 'strom:data-changed' event may tell: a live load from the source, with
+ * the data shown before it; or the tree as another window of the app sent it
+ * (spec 079: an edit made in a satellite window, or the main window's state
+ * arriving in a satellite).
+ */
+export type DataChangedDetail =
+    | { source: 'live'; previous: StromData }
+    | { source: 'window' };
+
+/**
+ * The data's fields that say where the work stands in a window, not what the
+ * tree holds: a satellite's edit never overwrites the main window's (spec 079).
+ */
+const WINDOW_STATE_KEYS = ['lastFocusPersonId', 'lastFocusDepthUp', 'lastFocusDepthDown', 'defaultPersonId', 'defaultView'] as const satisfies readonly (keyof StromData)[];
+
+/**
+ * Where a satellite window's edits go instead of storage and the undo history
+ * (spec 079 §0): the main window saves them. DataManager calls it; the
+ * satellite client (src/windows/satellite.ts) implements it.
+ */
+export interface WindowEditSink {
+    /**
+     * An undoable mutation was committed here (already applied to this copy);
+     * `label` names the step, `context` is what the editor said about it
+     * (runWithEditContext: what to bring back if the main window refuses it).
+     * `listsOnly`: the step changed only the lists of people (N2: taken while
+     * the main window follows a research).
+     */
+    edit(label: string, context?: unknown, listsOnly?: boolean): void;
+    /** Undo / redo run in the main window, from its history. */
+    undo(): void;
+    redo(): void;
+    canUndo(): boolean;
+    canRedo(): boolean;
+    /** The copy may not be edited (the main window follows a research, the tree is locked there, or it is closed). */
+    readOnly(): boolean;
+    /** The lists of people may not be changed here (as readOnly, but open while the main window follows a research, N2). */
+    listsReadOnly?(): boolean;
+    /** The main window's View mode (spec 153 §11); undefined until its first status (the tree's own choice counts then). */
+    browse?(): boolean | undefined;
+    /** A staged dialog ended (committed or rolled back): data held back meanwhile may come in. */
+    sessionEnded(): void;
+}
+
+/**
+ * Options of the lock checks (isTreeLocked, isPersonLocked, canEditMedia).
+ * `exceptFollow`: following a live research is not counted — for Link to…,
+ * offered in a followed tree as in any other (its dialog says why it waits).
+ */
+export interface LockCheck {
+    exceptFollow?: boolean;
+}
+
 /** Import action types for view mode */
 export type ViewModeImportAction = 'new' | 'update' | 'copy';
+
+/** A person's or a couple's fact (DataManager.confirmFact). */
+export type FactTarget = { personId: PersonId } | { partnershipId: PartnershipId };
 
 /** Format person name for audit log: "FirstName LastName (*year)" or "[unknown]" for placeholders */
 export function auditPersonName(person: Person | null | undefined): string {
@@ -119,11 +237,21 @@ export function personCitationField(fact?: CitedFact | null): PersonCitationFiel
     return fact === 'birth' ? 'birthSourceIds' : fact === 'death' ? 'deathSourceIds' : 'sourceIds';
 }
 
+/**
+ * The undo toast of one mutation when it says more than the history's entry
+ * (spec 095: "Main citation for the birth: …", "Citation removed from …"):
+ * `note` is a second sentence under it (the toast then wraps and stands 10 s).
+ */
+export interface MutationToast {
+    text: string;
+    note?: string;
+}
+
 /** One place that cites a source (see DataManager.listSourceCitations). */
 export type SourceCitationRef =
     | { kind: 'person'; personId: PersonId; fact?: CitedFact }
     | { kind: 'event'; personId: PersonId; eventId: string }
-    | { kind: 'partnership'; partnershipId: PartnershipId }
+    | { kind: 'partnership'; partnershipId: PartnershipId; fact?: 'divorce' }
     | { kind: 'coupleEvent'; partnershipId: PartnershipId; eventId: string };
 
 /**
@@ -139,6 +267,49 @@ export function unlinkExcerptsFromAttachment(data: StromData, attachmentId: stri
             }
         }
     }
+}
+
+/**
+ * A deleted attachment was the original of a portrait (spec 107 §4d): the
+ * portrait stays, only its link to the original (photoSource) goes — its
+ * crop can then change only within the finished square.
+ */
+export function unlinkPortraitFromAttachment(data: StromData, attachmentId: string): void {
+    for (const person of Object.values(data.persons ?? {})) {
+        if (person?.photoSource?.attachmentId === attachmentId) delete person.photoSource;
+    }
+}
+
+/**
+ * A union's photo is gone (removed, or the union deleted, spec 107 §6e,
+ * 10d): the partners' portraits cut from it stay, their photoSource goes.
+ */
+export function unlinkPortraitsFromUnion(data: StromData, partnershipId: PartnershipId): void {
+    for (const person of Object.values(data.persons ?? {})) {
+        if (person?.photoSource?.partnershipId === partnershipId) delete person.photoSource;
+    }
+}
+
+/**
+ * A union is folded into another one of the same couple (a merge of two
+ * people): its photo fills the kept union's when that has none, and the
+ * portraits cut from it point at the kept union; otherwise they lose the link.
+ */
+export function foldUnionPhoto(data: StromData, from: Partnership, into: Partnership): void {
+    if (from.photo && !into.photo) {
+        into.photo = from.photo;
+        if (from.photoOriginalName) into.photoOriginalName = from.photoOriginalName;
+        else delete into.photoOriginalName;
+        if (from.photoDate) into.photoDate = from.photoDate;
+        else delete into.photoDate;
+        if (from.photoOriginal) into.photoOriginal = from.photoOriginal;
+        else delete into.photoOriginal;
+        for (const person of Object.values(data.persons ?? {})) {
+            if (person?.photoSource?.partnershipId === from.id) person.photoSource.partnershipId = into.id;
+        }
+        return;
+    }
+    unlinkPortraitsFromUnion(data, from.id);
 }
 
 /**
@@ -204,6 +375,13 @@ export function migrateData(data: unknown): StromData {
             && (typeof person.marriedSurname !== 'string' || !person.marriedSurname.trim())) {
             delete person.marriedSurname;
         }
+        // The married name's own given names: text, only with a married
+        // surname, and only when they are not the person's own.
+        if (person && typeof person === 'object' && 'marriedFirstName' in person
+            && (typeof person.marriedFirstName !== 'string' || !person.marriedFirstName.trim() || !person.marriedSurname
+                || person.marriedFirstName.trim() === (person.firstName ?? '').trim())) {
+            delete person.marriedFirstName;
+        }
         // Which surname the person goes by: 'birth' or 'married', and only
         // with a married surname (anything else means no choice).
         if (person && typeof person === 'object' && 'primaryName' in person
@@ -214,16 +392,60 @@ export function migrateData(data: unknown): StromData {
             && (typeof person.dismissedMarriedSuggestion !== 'string' || !person.dismissedMarriedSuggestion.trim())) {
             delete person.dismissedMarriedSuggestion;
         }
+        // v28 (spec 152): the order of the marriages set by hand is `true` or absent.
+        if (person && typeof person === 'object' && 'marriageOrderManual' in person && person.marriageOrderManual !== true) {
+            delete person.marriageOrderManual;
+        }
+        // v22 (spec 084): when the person came into the tree, an ISO time or nothing.
+        if (person && typeof person === 'object' && 'addedAt' in person) {
+            const at = sanitizeAddedAt(person.addedAt);
+            if (at) person.addedAt = at; else delete person.addedAt;
+        }
+        // spec 136 D4: the time of the person's last change, an ISO time or nothing.
+        if (person && typeof person === 'object' && 'changedAt' in person) {
+            const at = sanitizeAddedAt(person.changedAt);
+            if (at) person.changedAt = at; else delete person.changedAt;
+        }
     }
     // Preserve the source catalog if present.
     if (d.sources && typeof d.sources === 'object') {
         result.sources = d.sources as StromData['sources'];
+        // v21 (spec 095): the events a record records, only as tags.
+        cleanTreeSourceEvents(result.sources);
     }
+
+    // v19 (spec 077): the sources an import of 3.26 made only for a citation
+    // of the same page with another QUAY join their entry, the QUAY going to
+    // the citation; then only valid own QUAY of citations still cited stay.
+    if ((typeof d.version === 'number' ? d.version : 1) < 19) joinQualityOnlySources(result);
+    cleanTreeCitationQuay(result);
+    // v20 (spec 085): a person's custom event named only "Census" (an older
+    // import's `1 CENS`) is a census; then only valid shares of events shared
+    // by two copies or more, valid roles at another's event; nothing is joined.
+    if ((typeof d.version === 'number' ? d.version : 1) < 20) convertLegacyCensusEvents(result);
+    cleanEventShares(result);
+
+    // v24 (spec 102): the tree's files are records with their places; the
+    // attachments of a tree of v23 and older move into them (one record per
+    // file), then only places that name what is in the tree stay.
+    const media = sanitizeMediaRecords(d.media);
+    if (media) result.media = media;
+    moveLegacyAttachments(result);
 
     // Photos/attachments/excerpts must be image (or PDF) data URLs — anything
     // else (data:text/html…) from a crafted file is dropped before it can be
     // stored or rendered. After the sources are in: excerpts live there.
     stripUnsafeMediaDataUrls(result);
+    // v25: every portrait is in a record of the tree's files (a tree of v24
+    // and older kept one made from a file only on its person). Once, by the
+    // stored version: a record deleted afterwards stays deleted.
+    if (typeof d.version === 'number' && d.version < 25) givePortraitsRecords(result, typeof d.researchAsOf === 'string');
+    // v23 (spec 107): only portrait sources whose original is still there.
+    cleanPortraitSources(result);
+    // v26 (spec 134 K0.10): the e-mails kept as residences or lines of a note
+    // are the people's contact. Every load: a research version may bring
+    // such a residence back, and the move changes nothing the second time.
+    moveContactsIntoPeople(result);
 
     // Preserve place coordinates. This object is rebuilt field by field, so
     // anything not named here is dropped on EVERY load — tree switch, app
@@ -259,9 +481,17 @@ export function migrateData(data: unknown): StromData {
     if (surnameRejections?.length) result.surnameRejections = surnameRejections;
     const qualityDismissed = sanitizeQualityDismissed(d.qualityDismissed);
     if (qualityDismissed?.length) result.qualityDismissed = qualityDismissed;
+    // spec 091 D2: the tree check's last two reports; anything malformed is dropped.
+    const healthReports = sanitizeHealthReports(d.healthReports);
+    if (healthReports) result.healthReports = healthReports;
 
     if (typeof d.researchAsOf === 'string') {
         result.researchAsOf = d.researchAsOf;
+    }
+    // The research's lines and side branches (spec 073 §16.9): kept as read from its file.
+    const dirs = d.researchDirections as StromData['researchDirections'] | undefined;
+    if (dirs && typeof dirs === 'object' && Array.isArray(dirs.lines) && Array.isArray(dirs.branches)) {
+        result.researchDirections = { complete: dirs.complete === true, lines: dirs.lines, branches: dirs.branches };
     }
 
     // v14: manual lineage corrections; ids of people no longer in the tree go.
@@ -271,6 +501,30 @@ export function migrateData(data: unknown): StromData {
         const clean = cleanLineageOverrides(result, { founders: list(o.founders), notCarriers: list(o.notCarriers) });
         if (clean) result.lineageOverrides = clean;
     }
+
+    // v17: the saved views of the Table view (src/table-views-data.ts).
+    const tableViews = sanitizeTableViews(d.tableViews);
+    if (tableViews) result.tableViews = tableViews;
+    // v22: the lists of people and the ready-made lists deleted (src/person-lists-data.ts).
+    const personLists = sanitizePersonLists(d.personLists);
+    if (personLists) result.personLists = personLists;
+    const personListsDropped = sanitizePersonListsDropped(d.personListsDropped);
+    if (personListsDropped) result.personListsDropped = personListsDropped;
+
+    // v15: the GEDCOM files loaded into the tree and the origin of facts and
+    // links from them (src/import-origin.ts). Only valid records; marks that
+    // name no record, no fact or no parent are dropped. Nothing is added.
+    cleanImportOrigin(result, d.imports);
+    // v16: the facts confirmed by hand and the research's re-verification of
+    // facts (src/verify.ts); only valid entries of existing facts.
+    cleanFactVerify(result);
+    // v26 (spec 134 §0.3): the merges into the tree, only well-formed records.
+    const merges = sanitizeMergeRecords(d.merges);
+    if (merges) result.merges = merges;
+    // v27 (spec 030 K1.1): what was said about houses, only valid houses with
+    // something said (absent = nothing said; the houses come from the facts).
+    const houses = sanitizeHouses(d.houses);
+    if (houses) result.houses = houses;
 
     // Preserve default person settings if present
     if (d.defaultPersonId !== undefined) {
@@ -291,8 +545,34 @@ export function migrateData(data: unknown): StromData {
 
     // A child with one known parent is kept one way: a family with a "?" stand-in (src/single-parent.ts).
     normalizeSingleParents(result);
+    // The places of the files name only what is in the tree (after the people and couples are settled).
+    pruneMedia(result);
+    // A pooled image's reference only where an image may be (validation.ts dropStrayPoolRefs).
+    dropStrayPoolRefs(result);
+    // The people of the automatic custom lists as the tree is read (spec 136 K1.8).
+    snapshotCustomLists(result);
 
     return result;
+}
+
+/**
+ * The people of every automatic custom list worked out as the tree is read,
+ * so an export right after carries them for an older app (spec 136 K1.8)
+ * without waiting for a save. Whatever came in their place (none, an empty
+ * array from an agent or another app, an old snapshot) is only a snapshot of
+ * the rule, so nothing is lost. A fixed or frozen list and a rule kept as it
+ * came (customUnknown) keep their people. Nothing is stored here; a save
+ * refreshes them anyway. Mutates `data`.
+ */
+function snapshotCustomLists(data: StromData): void {
+    const lists = data.personLists;
+    if (!lists?.some(l => l.custom?.auto)) return;
+    try {
+        const index = buildLineages(data);
+        data.personLists = lists.map(l => withCustomSnapshot(index, l) ?? l);
+    } catch (e) {
+        console.warn('Custom list snapshot failed', e);
+    }
 }
 
 /**
@@ -304,6 +584,16 @@ export function migrateData(data: unknown): StromData {
  */
 export async function storedTreeForExport(treeId: TreeId): Promise<StromData | null> {
     const stored = await TreeManager.getTreeData(treeId);
+    // Every output of a stored tree carries its pooled images whole (image-expand.ts).
+    return stored ? expandedData({ version: STROM_DATA_VERSION, ...migrateData(stored) }) : null;
+}
+
+/**
+ * storedTreeForExport with its pooled images as references: for an output
+ * that reads each image as it writes it (a GEDCOM, ged-export-images.ts).
+ */
+export async function storedTreeWithRefs(treeId: TreeId): Promise<StromData | null> {
+    const stored = await TreeManager.getTreeData(treeId);
     return stored ? { version: STROM_DATA_VERSION, ...migrateData(stored) } : null;
 }
 
@@ -312,6 +602,9 @@ export async function storedTreeForExport(treeId: TreeId): Promise<StromData | n
  * DataManager.isLocked). The UI never offers one; this only guarantees that
  * an overlooked path cannot change the unsaved stand-in tree.
  */
+/** Fired on `window` when the open tree starts or stops following a live research (read-only meanwhile). */
+export const LIVE_FOLLOW_EVENT = 'strom:live-follow';
+
 export class DataLockedError extends Error {
     constructor() {
         super('Local data is locked; unlock it before editing');
@@ -326,11 +619,24 @@ class DataManagerClass {
     };
 
     private currentTreeId: TreeId | null = null;
+    /** switchTree: the tree being read (null when no switch is under way), and the latest switch's number. */
+    private switchingTo: TreeId | null = null;
+    private switchSeq = 0;
 
     // Undo/redo: deep copy of the data taken at the start of the current mutation.
     private pendingBefore: StromData | null = null;
+    /** A satellite's people and unions before its edit (only for Person.changedAt; it keeps no undo step). */
+    private windowBefore: StromData | null = null;
     /** The research base of `pendingBefore` (it goes on the undo step with it). */
     private pendingBase: ResearchBase | null = null;
+    /** The mutation being committed changes only lists of people (an undo step allowed while following a research). */
+    private pendingListsOnly = false;
+    /**
+     * The step puts back a state whole (a backup, a merge's undo or redo): the
+     * people keep the time of their last change the state has (spec 136 D4),
+     * as the Undo button keeps it.
+     */
+    private pendingKeepChangedAt = false;
     /** True while a batch (multiple mutations → one undo step) is in progress. */
     private batchActive = false;
     /** Nesting depth of beginBatch/commitBatch (a batch may run inside a batch). */
@@ -346,7 +652,7 @@ class DataManagerClass {
      * flows (import / merge / batch), which pass `silent` — those have their own
      * UI. Set by the UI layer at startup; a no-op until then.
      */
-    onMutationCommitted: ((description: string) => void) | null = null;
+    onMutationCommitted: ((description: string, toast?: MutationToast) => void) | null = null;
 
     /**
      * Notified after EVERY commit (single or silent bulk flow) and every
@@ -367,12 +673,28 @@ class DataManagerClass {
     // View mode state
     private viewMode = false;
     /**
+     * The embedded file asks for view mode (spec 153 §7, envelope `viewMode`):
+     * a gift's app or an HTML export with the switch on. Read with `viewMode`.
+     */
+    private browseFromFile = false;
+    /**
      * The tree that follows a running Strom Research (live bridge). While
      * followed it is read-only — the research is its source of truth — and
      * updates arrive through replaceWithSourceData().
      */
     private liveTreeId: TreeId | null = null;
+    /**
+     * Set in a satellite window (spec 079): the tree comes from the main
+     * window, and every save goes back to it as an edit — never to storage,
+     * the tree index or the undo history of this window.
+     */
+    private windowSink: WindowEditSink | null = null;
+    private heldReadOnly: (() => boolean) | null = null;
+    /** Called after every save of the open tree (and every undo/redo); see onTreeSaved(). */
+    private saveListeners = new Set<() => void>();
     private embeddedEnvelope: EmbeddedDataEnvelope | null = null;
+    /** How the open file's author showed names (spec 166 C23); a field goes when the reader chooses it in Settings. */
+    private fileNames: TreeNameDisplay | null = null;
     /** Trees this window already kept a backup of when another window saved over them. */
     private otherWindowSnapshots = new Set<TreeId>();
     private embeddedAllTrees: Record<string, { name: string; data: StromData; isHidden?: boolean }> | null = null;
@@ -393,7 +715,8 @@ class DataManagerClass {
         // Initialize TreeManager first
         await TreeManager.init();
 
-        // Check for embedded data (from exported HTML)
+        // Check for embedded data (from exported HTML); a large file's images put back first (1127)
+        restoreWindowImages();
         const embedded = (window as Window & { STROM_EMBEDDED_DATA?: EmbeddedDataEnvelope }).STROM_EMBEDDED_DATA;
         const allTrees = (window as Window & { STROM_ALL_TREES?: Record<string, { name: string; data: StromData; isHidden?: boolean }> }).STROM_ALL_TREES;
 
@@ -406,6 +729,7 @@ class DataManagerClass {
             }
 
             this.embeddedEnvelope = embedded;
+            this.fileNames = cleanTreeNameDisplay(embedded.names);
 
             // Store all trees if present (from "Export All" functionality)
             if (allTrees && typeof allTrees === 'object' && !isEncrypted(allTrees)) {
@@ -440,6 +764,7 @@ class DataManagerClass {
      */
     private handleEmbeddedData(data: StromData): void {
         if (!this.embeddedEnvelope) return;
+        this.applyEmbeddedCardView(this.embeddedEnvelope);
 
         // Check data version compatibility
         const dataVersion = data.version ?? 1;
@@ -454,6 +779,9 @@ class DataManagerClass {
             // UI will show warning dialog via initViewMode
             return;
         }
+
+        // A gift's app or an export with the switch on opens in view mode (spec 153 §7).
+        this.browseFromFile = this.embeddedEnvelope.viewMode === true;
 
         // Check if same export already exists in localStorage
         const existingTree = TreeManager.findTreeByExportId(this.embeddedEnvelope.exportId);
@@ -471,6 +799,43 @@ class DataManagerClass {
             this.data = migrateData(data);
             this.currentTreeId = null;
         }
+    }
+
+    /**
+     * The card type the file asks for (a gift package's app, spec 093 K5.7),
+     * set before the first drawing — only when the reader never chose one
+     * (their own choice is never replaced) and this window keeps settings.
+     */
+    private applyEmbeddedCardView(envelope: EmbeddedDataEnvelope): void {
+        if (SettingsManager.isReadOnly()) return;
+        const view = embeddedCardView(envelope.view, SettingsManager.hasCardDensity());
+        if (!view) return;
+        if (view.fields) SettingsManager.setCardFields(view.fields);
+        SettingsManager.setCardDensity(view.density);
+    }
+
+    /**
+     * How names show in the tree shown now by its own default (spec 166 C23):
+     * the open file's author's while it is read from the file, a saved tree's
+     * from someone else's file; null — Settings alone (the person's own trees).
+     */
+    treeNameDisplay(): TreeNameDisplay | null {
+        if (this.viewMode && this.currentTreeId === null && this.embeddedEnvelope) return this.fileNames;
+        if (!this.currentTreeId) return null;
+        return TreeManager.getTreeMetadata(this.currentTreeId)?.authorNames ?? null;
+    }
+
+    /**
+     * The person chose how names show in Settings (spec 166 C23): that field
+     * follows Settings from now on in every tree, the open file's included.
+     */
+    dropAuthorNames(field: keyof TreeNameDisplay): void {
+        if (this.fileNames) {
+            const rest: TreeNameDisplay = { ...this.fileNames };
+            delete rest[field];
+            this.fileNames = cleanTreeNameDisplay(rest);
+        }
+        TreeManager.dropAuthorNames(field);
     }
 
     /**
@@ -512,14 +877,15 @@ class DataManagerClass {
      * the user's own encrypted trees become unreadable and get overwritten
      * (review K8). Returns false on a wrong password.
      */
-    async decryptEmbeddedData(password: string): Promise<boolean> {
+    async decryptEmbeddedData(password: string): Promise<'ok' | CryptoFailure> {
         const pending = this.pendingEncryptedEmbedded;
-        if (!pending) return false;
+        if (!pending) return 'error';
         let data: StromData;
         try {
             data = JSON.parse(await decrypt(pending, password)) as StromData;
-        } catch {
-            return false;
+        } catch (err) {
+            // Only an AES-GCM refusal is a wrong password (GitHub #13).
+            return classifyCryptoError(err);
         }
         if (this.pendingEncryptedAllTrees) {
             try {
@@ -531,7 +897,7 @@ class DataManagerClass {
             this.pendingEncryptedAllTrees = null;
         }
         this.loadDecryptedEmbeddedData(data);
-        return true;
+        return 'ok';
     }
 
     /**
@@ -552,28 +918,46 @@ class DataManagerClass {
     // ==================== VIEW MODE ====================
 
     /**
-     * Check if a person is locked (either individually or via tree lock)
+     * Check if a person is locked (either individually or via tree lock).
+     * `exceptFollow`: as if the tree did not follow a live research (1123).
      */
-    isPersonLocked(personId: PersonId): boolean {
+    isPersonLocked(personId: PersonId, opts: LockCheck = {}): boolean {
         if (this.isLocked()) return true;
         const person = this.data.persons[personId];
         if (person?.isLocked) return true;
-        return this.isTreeLocked();
+        return this.isTreeLocked(opts);
     }
 
     /**
-     * Check if the active tree is locked
+     * Check if the active tree is locked. `exceptFollow`: following a live
+     * research is left out (1123: Link to… is offered in a followed tree, its
+     * dialog says the tree is read-only and offers End following); every other
+     * reason still counts.
      */
-    isTreeLocked(): boolean {
-        if (this.liveTreeId !== null && this.liveTreeId === this.currentTreeId) return true;
+    isTreeLocked(opts: LockCheck = {}): boolean {
+        if (this.windowSink?.readOnly()) return true;
+        if (this.heldReadOnly?.()) return true;
+        if (!opts.exceptFollow && this.isLiveFollowing()) return true;
         if (this.isNewerData()) return true;
         const meta = TreeManager.getActiveTreeMetadata();
         return meta?.isLocked === true;
     }
 
+    /**
+     * A further reason the open tree is read-only now: a device of the home
+     * network away from the computer with the research shows the tree as last
+     * known, nothing edited until it is back (spec 094 §7). Null: none.
+     */
+    setHeldReadOnly(check: (() => boolean) | null): void {
+        this.heldReadOnly = check;
+    }
+
     /** Mark the tree that follows a live research (null = none). */
     setLiveTree(treeId: TreeId | null): void {
+        const changed = this.liveTreeId !== treeId;
         this.liveTreeId = treeId;
+        // Open dialogs that write the tree say at once that it became read-only, or writable again.
+        if (changed && typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(LIVE_FOLLOW_EVENT));
     }
 
     /** The tree that follows a live research, if any. */
@@ -616,9 +1000,37 @@ class DataManagerClass {
         return !this.viewMode && this.currentTreeId !== null && TreeManager.isTreeNewer(this.currentTreeId);
     }
 
-    /** No edits allowed: read-only view of an embedded file, locked data, or a newer app's tree. */
+    /** No edits allowed: read-only view of an embedded file, locked data, a newer app's tree, or view mode (spec 153). */
     isReadOnly(): boolean {
+        return this.isFrozen() || this.isBrowse();
+    }
+
+    /**
+     * Nothing may be stored: an embedded file, locked data or a newer app's
+     * tree. View mode is no such state: the tree it shows is still stored as
+     * it changes from its source (a followed research) and remembers its focus.
+     */
+    private isFrozen(): boolean {
         return this.viewMode || this.isLocked() || this.isNewerData();
+    }
+
+    /**
+     * View mode (spec 153): the tree for reading only, a person's choice —
+     * the open file's (`browseFromFile`) or the open tree's (its metadata).
+     * The UI hides every edit, check and research action; the data layer
+     * refuses edits (beginMutation).
+     */
+    isBrowse(): boolean {
+        if (this.viewMode) return this.browseFromFile;
+        // A satellite window (spec 079): the main window's state, live from its status.
+        const followed = this.windowSink?.browse?.();
+        if (followed !== undefined) return followed;
+        return this.currentTreeId !== null && TreeManager.isViewModeTree(this.currentTreeId);
+    }
+
+    /** View mode of an embedded file (a gift or an export with the switch on), not of a stored tree. */
+    isBrowseFromFile(): boolean {
+        return this.viewMode && this.browseFromFile;
     }
 
     /**
@@ -749,8 +1161,10 @@ class DataManagerClass {
      * Import all embedded trees to storage
      * @returns Number of trees imported
      */
-    async importAllEmbeddedTrees(): Promise<{ imported: number; skipped: number }> {
+    async importAllEmbeddedTrees(opts: { keepBrowse?: boolean } = {}): Promise<{ imported: number; skipped: number }> {
         if (!this.viewMode) return { imported: 0, skipped: 0 };
+        // "Save in this browser" from view mode keeps it on the saved tree (spec 153 §7); Edit saves without.
+        const keepBrowse = opts.keepBrowse === true && this.browseFromFile;
 
         let imported = 0;
         const skipped = 0;
@@ -772,6 +1186,9 @@ class DataManagerClass {
                 if (exportId && embeddedId === this.activeEmbeddedTreeId) {
                     TreeManager.setSourceExportId(newTreeId, exportId);
                 }
+                // Its names show as the author's app showed them (spec 166 C23).
+                if (this.fileNames) TreeManager.setAuthorNames(newTreeId, this.fileNames);
+                if (keepBrowse) TreeManager.setViewModeTree(newTreeId, true);
                 existingNames.add(name.toLowerCase());
                 lastImportedId = newTreeId;
                 imported++;
@@ -781,6 +1198,8 @@ class DataManagerClass {
             const name = this.getUniqueTreeName(this.embeddedEnvelope.treeName, existingNames);
             const newTreeId = TreeManager.createTreeFromImport(this.data, name);
             if (exportId) TreeManager.setSourceExportId(newTreeId, exportId);
+            if (this.fileNames) TreeManager.setAuthorNames(newTreeId, this.fileNames);
+            if (keepBrowse) TreeManager.setViewModeTree(newTreeId, true);
             if (this.embeddedEnvelope.auditLog) {
                 await AuditLogManager.importForTree(newTreeId, this.embeddedEnvelope.auditLog);
             }
@@ -795,6 +1214,7 @@ class DataManagerClass {
 
         // Exit view mode
         this.viewMode = false;
+        this.browseFromFile = false;
         this.embeddedEnvelope = null;
         this.embeddedAllTrees = null;
         this.activeEmbeddedTreeId = null;
@@ -818,10 +1238,12 @@ class DataManagerClass {
     /**
      * Restore an "Export all" backup: every entry becomes a NEW tree (names
      * made unique), with its audit log when the backup carries one. Switches
-     * to the last imported tree. Returns the new tree ids.
+     * to the last imported tree. Returns the new tree ids. Each is a copy of
+     * the tree it was backed up from (`treeId`, its key in the backup)
+     * without research: one research, one tree (spec 139 K5.2).
      */
     async importTreesAsNew(
-        entries: Array<{ name: string; data: StromData; isHidden?: boolean; auditLog?: import('./types.js').AuditLog; viewLinks?: unknown }>
+        entries: Array<{ name: string; data: StromData; isHidden?: boolean; auditLog?: import('./types.js').AuditLog; viewLinks?: unknown; treeId?: string }>
     ): Promise<TreeId[]> {
         if (this.viewMode) return [];
         const existingNames = new Set(TreeManager.getTrees().map(t => t.name.toLowerCase()));
@@ -829,6 +1251,7 @@ class DataManagerClass {
         for (const entry of entries) {
             const name = this.getUniqueTreeName(entry.name || strings.treeManager.importTreeName, existingNames);
             const id = TreeManager.createTreeFromImport(migrateData(entry.data), name);
+            if (entry.treeId) TreeManager.detachAsCopy(id, { treeId: entry.treeId as TreeId, name: entry.name || name });
             if (entry.isHidden) TreeManager.setTreeVisibility(id, true);
             if (entry.auditLog) await AuditLogManager.importForTree(id, entry.auditLog);
             // The view links a backup carried (a device setting of the tree).
@@ -865,6 +1288,7 @@ class DataManagerClass {
                 // Create new tree linked to this export
                 const treeId = TreeManager.createTreeFromImport(data, this.embeddedEnvelope.treeName);
                 TreeManager.setSourceExportId(treeId, this.embeddedEnvelope.exportId);
+                if (this.fileNames) TreeManager.setAuthorNames(treeId, this.fileNames);
                 this.currentTreeId = treeId;
                 // Remove empty default tree(s) after import
                 await this.removeEmptyDefaultTree();
@@ -872,12 +1296,12 @@ class DataManagerClass {
             }
 
             case 'update': {
-                // Update existing tree — a backup of what it held first (as any import over a tree).
+                // Update existing tree — a backup of what it held first (as any import over a tree),
+                // whatever the automatic backups setting (spec 134 K0.4).
                 if (existingTree) {
-                    if (TreeManager.isAutoBackupEnabled(existingTree.id)) {
-                        const before = await TreeManager.getTreeData(existingTree.id);
-                        if (before) await createSnapshot(existingTree.id, before, 'pre-import', Date.now());
-                    }
+                    const before = await TreeManager.getTreeData(existingTree.id);
+                    if (before) await createSnapshot(existingTree.id, before, 'pre-import', Date.now(),
+                        TreeManager.backupResearchBase(existingTree.id, TreeManager.researchBaseOf(existingTree.id)));
                     TreeManager.updateTreeFromImport(existingTree.id, data);
                     this.currentTreeId = existingTree.id;
                     TreeManager.setActiveTree(existingTree.id);
@@ -887,8 +1311,9 @@ class DataManagerClass {
 
             case 'copy': {
                 // Create copy with new name (no sourceExportId - it's a new lineage)
-                const copyName = `${this.embeddedEnvelope.treeName} (${strings.treeManager.duplicateSuffix})`;
+                const copyName = freeCopyName(this.embeddedEnvelope.treeName, TreeManager.getTrees().map(t => t.name));
                 const treeId = TreeManager.createTreeFromImport(data, copyName);
+                if (this.fileNames) TreeManager.setAuthorNames(treeId, this.fileNames);
                 this.currentTreeId = treeId;
                 // Remove empty default tree(s) after import
                 await this.removeEmptyDefaultTree();
@@ -903,6 +1328,7 @@ class DataManagerClass {
 
         // Exit view mode
         this.viewMode = false;
+        this.browseFromFile = false;
         this.embeddedEnvelope = null;
 
         // Notify UI
@@ -921,6 +1347,7 @@ class DataManagerClass {
         if (existingTree) {
             // Exit view mode and switch to stored tree
             this.viewMode = false;
+            this.browseFromFile = false;
             this.embeddedEnvelope = null;
             await this.switchTree(existingTree.id);
         }
@@ -949,10 +1376,10 @@ class DataManagerClass {
     /**
      * Export the newer version data as JSON (for user to import in newer app)
      */
-    exportNewerVersionData(): void {
+    async exportNewerVersionData(): Promise<void> {
         if (!this.pendingNewerVersionData) return;
 
-        const dataStr = JSON.stringify(this.pendingNewerVersionData, null, 2);
+        const dataStr = JSON.stringify(await expandedData(this.pendingNewerVersionData), null, 2);
         const blob = new Blob([dataStr], { type: 'application/json' });
         const a = document.createElement('a');
         a.href = URL.createObjectURL(blob);
@@ -1018,19 +1445,24 @@ class DataManagerClass {
         if (startupTreeId) {
             // Set as active tree
             TreeManager.setActiveTree(startupTreeId);
-            this.currentTreeId = startupTreeId;
 
             // Load audit log cache for startup tree
             await AuditLogManager.loadForTree(startupTreeId);
 
             // Locked / undecryptable data loads as an empty stand-in, but
-            // TreeManager refuses to save over it (review K8).
+            // TreeManager refuses to save over it (review K8). The tree's id
+            // becomes the open one together with its data, never before
+            // (see switchTree).
             const treeData = await TreeManager.getTreeData(startupTreeId);
             if (treeData) {
                 await TreeManager.adoptStoredData(startupTreeId);
+                this.currentTreeId = startupTreeId;
                 this.data = migrateData(treeData);
+                TreeManager.markDemoTree(startupTreeId, this.data);
+                TreeManager.noteTreeContents(startupTreeId, this.data);
                 return;
             }
+            this.currentTreeId = startupTreeId;
             this.data = this.createEmptyData();
             return;
         }
@@ -1048,32 +1480,49 @@ class DataManagerClass {
     /** Collaboration: leave embedded view mode and open a local tree (reply-merge flow). */
     async leaveViewModeToTree(treeId: TreeId): Promise<boolean> {
         this.viewMode = false;
+        this.browseFromFile = false;
         return this.switchTree(treeId);
     }
 
     async switchTree(treeId: TreeId): Promise<boolean> {
         this.rollbackEditSession();   // whole-data replacement ends a staged dialog
-        // Flush pending writes (including the per-tree save queues) before
-        // switching (ensure current tree data is persisted)
-        await TreeManager.flush();
-
-        if (!TreeManager.setActiveTree(treeId)) {
-            return false;
+        // The open tree's id and its data change TOGETHER, in one step after
+        // the new tree is read: until then both stay the previous tree's.
+        // Setting the id first left a window (reading, decrypting, migrating
+        // the new tree) where the id was the new tree's and the data still the
+        // previous one's — a send to the research in it carried the previous
+        // tree under the new one's link, and a save wrote it over the new
+        // tree's storage. An edit made meanwhile stays the previous tree's
+        // and is saved there.
+        const seq = ++this.switchSeq;
+        this.switchingTo = treeId;
+        let treeData: StromData | null;
+        try {
+            // Flush pending writes (including the per-tree save queues) before
+            // switching (ensure current tree data is persisted)
+            await TreeManager.flush();
+            if (!TreeManager.getTreeMetadata(treeId)) return false;
+            treeData = await TreeManager.getTreeData(treeId);
+            if (treeData) await TreeManager.adoptStoredData(treeId);
+            // A later switch took over while this one read: it opens its tree.
+            if (seq !== this.switchSeq) return false;
+            if (!TreeManager.setActiveTree(treeId)) return false;
+            this.rollbackEditSession();   // a dialog staged on the previous tree meanwhile
+            this.currentTreeId = treeId;
+            this.data = treeData ? migrateData(treeData) : this.createEmptyData();
+            // An older sample tree is known by its content (never sent to a research).
+            if (treeData) TreeManager.markDemoTree(treeId, this.data);
+            // The Manage trees row's import source and merges of an older tree (spec 139 §7.2).
+            if (treeData) TreeManager.noteTreeContents(treeId, this.data);
+        } finally {
+            if (seq === this.switchSeq) this.switchingTo = null;
         }
-
-        this.currentTreeId = treeId;
-        const treeData = await TreeManager.getTreeData(treeId);
         if (treeData) {
-            await TreeManager.adoptStoredData(treeId);
             this.announceNewerData(treeId, treeData);
-            this.data = migrateData(treeData);
-        } else {
-            this.data = this.createEmptyData();
+        } else if (TreeManager.isTreeUnreadable(treeId) && typeof window !== 'undefined') {
             // Locked / wrong key: an empty stand-in that is never saved (K8);
             // let the UI offer unlocking.
-            if (TreeManager.isTreeUnreadable(treeId) && typeof window !== 'undefined') {
-                window.dispatchEvent(new CustomEvent('strom:tree-unreadable', { detail: { treeId } }));
-            }
+            window.dispatchEvent(new CustomEvent('strom:tree-unreadable', { detail: { treeId } }));
         }
 
         // Load audit log cache for the new tree
@@ -1132,6 +1581,29 @@ class DataManagerClass {
         return this.currentTreeId;
     }
 
+    /**
+     * The open tree's data when they are tree `treeId`'s, else null. What
+     * goes somewhere as "tree X" (the research, a file) takes its data here,
+     * never getData() beside an id read apart.
+     */
+    getDataFor(treeId: TreeId): StromData | null {
+        return this.currentTreeId === treeId ? this.data : null;
+    }
+
+    /** A switch to another tree is reading it (the open tree is still the previous one). */
+    isSwitchingTree(): boolean {
+        return this.switchingTo !== null;
+    }
+
+    /**
+     * A switch is reading tree `treeId` to open it. Only that tree waits for
+     * the switch: the open tree's data are its own until the switch ends
+     * (getDataFor), and any other tree is read from storage.
+     */
+    isSwitchingTo(treeId: TreeId): boolean {
+        return this.switchingTo === treeId;
+    }
+
     private createEmptyData(): StromData {
         return createEmptyData();
     }
@@ -1139,25 +1611,360 @@ class DataManagerClass {
     /** An edit of the user's reached storage: the tree now differs from its last file copy. */
     private noteUserChange(): void {
         if (this.isReadOnly() || this.editSession || !this.currentTreeId) return;
+        if (this.windowSink) {
+            // A satellite keeps no tree index: only the signal (the table's "saved" mark).
+            if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('strom:user-change', { detail: { treeId: this.currentTreeId } }));
+            return;
+        }
         TreeManager.noteUserChange(this.currentTreeId);
     }
 
     /** Store the open tree again as it is (its research base changed: they are stored together). */
     resaveCurrent(): void {
-        this.save();
+        this.save('state');
     }
 
-    private save(): void {
+    /**
+     * Keep a tree check's report with the open tree (spec 091 D2): it and the
+     * one before it, no undo step and no edit of the user's. False when the
+     * tree is not the open one or cannot be changed (the report then lives
+     * only while its window is open).
+     */
+    storeHealthReport(treeId: TreeId, report: HealthReport): boolean {
+        if (this.currentTreeId !== treeId || this.isReadOnly() || this.windowSink) return false;
+        this.data.healthReports = keepHealthReports(this.data.healthReports, report);
+        this.save('state');
+        return true;
+    }
+
+    /**
+     * Images that came after the tree (spec 116, image-loads.ts) put into
+     * the open tree `treeId` by `apply`: no undo step and no edit of the
+     * user's; not stored here (storeArrivedImages, a part of them at a time).
+     * Null when `treeId` is not the open tree (or it cannot be changed).
+     */
+    applyImageArrivals<T>(treeId: TreeId, apply: (data: StromData) => T): T | null {
+        if (this.currentTreeId !== treeId || this.isReadOnly() || this.windowSink) return null;
+        const out = apply(this.data);
+        this.revision++;
+        this.contentRevision++;
+        return out;
+    }
+
+    /**
+     * Images that came put into the open tree `treeId` (applyImageFills, as
+     * applyImageArrivals) and into the other states of it the user can come
+     * back to: the undo and redo steps recorded since the load began, the
+     * state an open dialog or batch would go back to — going back never
+     * brings the older image or none again (spec 116, I2/I3). The keys
+     * written; null when `treeId` is not the open tree.
+     */
+    writeArrivedImages(treeId: TreeId, fills: readonly ImageFill[]): FieldKey[] | null {
+        const written = this.applyImageArrivals(treeId, d => applyImageFills(d, fills));
+        if (!written?.length) return written;
+        const keys = new Set(written);
+        const done = fills.filter(f => keys.has(f.entry.key));
+        const patch = (d: StromData): void => { if (d !== this.data) applyImageFills(d, done); };
+        const h = this.imageHistory;
+        if (h && h.treeId === treeId) {
+            UndoManager.setActiveTree(treeId);
+            UndoManager.patchHistory(h.since, patch);
+        }
+        if (this.pendingBefore) patch(this.pendingBefore);
+        if (this.editSession && this.editSession.treeId === treeId) patch(this.editSession.before);
+        return written;
+    }
+
+    /**
+     * Images of tree `treeId` were stored (spec 135, D6; image-intern.ts):
+     * every state of the open tree this window holds takes their references
+     * — the data, the undo and redo steps, the state an open dialog or batch
+     * goes back to. The same picture as before, so no undo step, no save,
+     * no new revision; a reference of another kind (the encryption was
+     * switched) is news to the satellite windows, which get the tree again.
+     */
+    internImages(treeId: TreeId, map: ReadonlyMap<string, string>): void {
+        if (this.currentTreeId !== treeId || this.windowSink) return;
+        const n = internImages(this.data, map);
+        UndoManager.patchTree(treeId, d => { internImages(d, map); });
+        internImages(this.pendingBefore, map);
+        if (this.editSession && this.editSession.treeId === treeId) internImages(this.editSession.before, map);
+        if (n > 0 && [...map.keys()].some(k => k.charCodeAt(0) === 0)) {
+            this.revision++;
+            this.contentRevision++;
+            this.notifySaved();
+        }
+    }
+
+    /**
+     * The pooled images every state of the open tree in this window names
+     * (the data, the undo and redo steps, the state a dialog or batch goes
+     * back to): their ids, and the tree's. Null: no tree open, or a satellite
+     * (its states are the main window's) unless `anyWindow`.
+     */
+    imageIdsInMemory(anyWindow = false): { treeId: TreeId; ids: Set<string> } | null {
+        const treeId = this.currentTreeId;
+        if (!treeId || (this.windowSink && !anyWindow)) return null;
+        const ids = new Set<string>();
+        const add = (d: StromData | null | undefined): void => { if (d) for (const id of treeImages(d).refIds) ids.add(id); };
+        add(this.data);
+        UndoManager.patchTree(treeId, add);
+        add(this.pendingBefore);
+        if (this.editSession?.treeId === treeId) add(this.editSession.before);
+        return { treeId, ids };
+    }
+
+    /**
+     * A load of images into the open tree `treeId` begins (spec 116, I3):
+     * the images go into the history recorded from now on (`from: 'all'`:
+     * into all of it — images noted with the stored tree, asked again).
+     * An undo back over this point (to the state before the research's
+     * version came) ends the load.
+     */
+    noteImageLoadStart(treeId: TreeId, from: 'now' | 'all' = 'now'): void {
+        if (this.currentTreeId !== treeId) return;
+        UndoManager.setActiveTree(treeId);
+        this.imageHistory = { treeId, since: from === 'all' ? -Infinity : UndoManager.historyStamp() };
+    }
+
+    /** Where the history takes the images of the current load (noteImageLoadStart). */
+    private imageHistory: { treeId: TreeId; since: number } | null = null;
+
+    /** Images came while a staged dialog held the saves: stored when it ends (also when it is thrown away). */
+    private imagesUnstored = false;
+
+    /**
+     * Store the open tree `treeId` with the images that came so far (a part
+     * of them at a time, and after the last: image-loads.ts). Resolves once
+     * that write landed — the images are then references in memory.
+     */
+    storeArrivedImages(treeId: TreeId): Promise<void> {
+        if (this.currentTreeId !== treeId) return Promise.resolve();
+        if (this.editSession) {
+            this.imagesUnstored = true;
+            return Promise.resolve();
+        }
+        this.save('content');
+        return TreeManager.flush(treeId);
+    }
+
+    /**
+     * The data of tree `treeId` were replaced as a whole (a load, a backup
+     * restored, an undo back over a research's version): the images still on
+     * their way go nowhere, and what was noted for them goes (spec 116).
+     */
+    private imagesReplaced(treeId: TreeId | null): void {
+        imageLoads.onDataReplaced(treeId);
+        if (!treeId) return;
+        if (this.imageHistory?.treeId === treeId) this.imageHistory = null;
+        TreeManager.setPendingImages(treeId, null);
+    }
+
+    /**
+     * Data revision: bumped on every change of the open tree's data (each
+     * mutation ends in save()), so derived caches (the table view's rows and
+     * cells) know when to rebuild. A swapped data object is caught by identity.
+     */
+    private revision = 0;
+
+    /**
+     * Content revision: bumped like `revision`, except by saves that change
+     * no content of the tree — where the work stands (the last focus), the
+     * default person, the default view, a store of the same data. The main
+     * window's registry reads it (spec 079): such a save is no change a
+     * satellite window's edit could conflict with.
+     */
+    private contentRevision = 0;
+
+    /** Current data revision (see `revision`). */
+    getRevision(): number {
+        return this.revision;
+    }
+
+    /** Current content revision (see `contentRevision`). */
+    getContentRevision(): number {
+        return this.contentRevision;
+    }
+
+    /** `state`: a save that changes no content of the tree (see `contentRevision`). */
+    private save(kind: 'content' | 'state' = 'content'): void {
+        this.revision++;
+        if (kind === 'content') this.contentRevision++;
+        // A satellite window never stores: its undoable edits go to the main
+        // window (commitMutation); a save that is no user's edit (the focus
+        // remembered, a rollback to the main window's state) stays here.
+        if (this.windowSink) return;
         // Never save in view mode (read-only), over locked data (the
         // in-memory tree is a stand-in) or over a newer app's tree
-        // (TreeManager would refuse both anyway).
-        if (this.isReadOnly()) return;
+        // (TreeManager would refuse both anyway). View mode (spec 153) saves:
+        // no edit reaches here, only its source's state and the focus.
+        if (this.isFrozen()) return;
         // A staged dialog persists on commit only; a rollback re-saves.
         if (this.editSession) return;
 
         if (this.currentTreeId) {
+            this.refreshCustomSnapshots();
             TreeManager.saveTreeData(this.currentTreeId, this.data);
+            this.notifySaved();
         }
+    }
+
+    /**
+     * The stored people of every list kept up to date by a custom rule
+     * brought up to its people now (spec 136 D3), so an older app shows a
+     * fresh fixed list. Only the lists whose people changed are replaced; no
+     * undo step (nothing a person did). Never stops a save.
+     */
+    private refreshCustomSnapshots(): void {
+        const lists = this.data.personLists;
+        if (!lists?.some(l => l.custom?.auto)) return;
+        try {
+            const index = this.getLineageIndex();
+            let changed = false;
+            const next = lists.map(l => {
+                const n = withCustomSnapshot(index, l);
+                if (!n) return l;
+                changed = true;
+                return n;
+            });
+            if (changed) this.data.personLists = next;
+        } catch (e) {
+            console.warn('Custom list snapshot failed', e);
+        }
+    }
+
+    /**
+     * Listen to every save of the open tree and every undo/redo (the main
+     * window's registry of satellite windows: their copies follow). Returns
+     * the unsubscribe.
+     */
+    onTreeSaved(cb: () => void): () => void {
+        this.saveListeners.add(cb);
+        return () => { this.saveListeners.delete(cb); };
+    }
+
+    private notifySaved(): void {
+        for (const cb of [...this.saveListeners]) {
+            try { cb(); } catch (err) { console.error('save listener failed', err); }
+        }
+    }
+
+    // ==================== WINDOWS (spec 079) ====================
+
+    /** Turn this DataManager into a satellite window's copy (null: back to a normal window). */
+    setWindowSink(sink: WindowEditSink | null): void {
+        this.windowSink = sink;
+    }
+
+    private windowEditContext: unknown = null;
+
+    /**
+     * Satellite: the edits `fn` commits carry `context` to the window sink —
+     * what an editor needs to bring the user's text back when the main window
+     * refuses the edit (spec 079 §3.4: a cell's draft, the person dialog's fields).
+     */
+    runWithEditContext<T>(context: unknown, fn: () => T): T {
+        const prev = this.windowEditContext;
+        this.windowEditContext = context;
+        try {
+            return fn();
+        } finally {
+            this.windowEditContext = prev;
+        }
+    }
+
+    /** This window is a satellite: its tree is a copy of the main window's. */
+    isWindowCopy(): boolean {
+        return this.windowSink !== null;
+    }
+
+    /**
+     * Satellite: take the tree as the main window sent it (the whole data as
+     * the channel cloned it; an older main window's: a JSON string). No
+     * storage is read or written; the undo history stays the main window's.
+     * A staged dialog is not overwritten — the caller holds the data back
+     * until it ends (isEditSessionActive()).
+     */
+    loadFromWindow(treeId: TreeId, data: unknown): void {
+        const raw = typeof data === 'string' ? JSON.parse(data) as StromData : data as StromData;
+        if (!raw || typeof raw !== 'object') throw new Error('no tree data');
+        this.currentTreeId = treeId;
+        this.data = migrateData(raw);
+        this.pendingBefore = null;
+        this.revision++;
+        this.contentRevision++;
+        CrossTree.invalidateCacheForTree(treeId);
+        if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent<DataChangedDetail>('strom:data-changed', { detail: { source: 'window' } }));
+        }
+    }
+
+    /** The open tree's data as one JSON string (what a satellite sends with an edit). */
+    windowDataJson(): string {
+        return JSON.stringify(this.data);
+    }
+
+    /**
+     * Main window: the open tree as stored (what the satellites get), as a
+     * JSON-shaped copy sharing its strings with the data (images included):
+     * the channel clones it without one string of the whole tree. A staged
+     * dialog's changes are not stored yet: its starting state is sent instead.
+     */
+    storedWindowData(): StromData {
+        return cloneTreeDataAsJson(this.editSession ? this.editSession.before : this.data);
+    }
+
+    /** The same as one JSON string. */
+    storedDataJson(): string {
+        return JSON.stringify(this.editSession ? this.editSession.before : this.data);
+    }
+
+    /**
+     * Main window: an edit made in a satellite window (spec 079 §2): the
+     * tree's whole data as the satellite has it after the edit. Saved as an
+     * edit of this window — one undo step named `label`, stored, logged — so
+     * Undo here (or from any satellite) takes it back. Refused (false) when
+     * nothing may be edited now or a staged dialog is open here. Where the
+     * work stands here (the last focus, the default person and view) stays
+     * this window's: the satellite's copy may hold an older one.
+     */
+    applyWindowEdit(json: string, label: string, listsOnly = false): boolean {
+        if (this.windowSink || this.isReadOnly() || !this.currentTreeId) return false;
+        if (this.editSession || this.batchActive) return false;
+        if (listsOnly ? this.listsReadOnly() : this.isTreeLocked()) return false;
+        let next: StromData;
+        try {
+            next = migrateData(JSON.parse(json) as StromData);
+        } catch {
+            return false;
+        }
+        if (listsOnly) {
+            // A change of the lists of people alone (N2): only the lists are taken
+            // from the satellite's copy, also while this window follows a research.
+            this.beginMutation();
+            this.pendingListsOnly = true;
+            if (next.personLists?.length) this.data.personLists = next.personLists; else delete this.data.personLists;
+            if (next.personListsDropped?.length) this.data.personListsDropped = next.personListsDropped; else delete this.data.personListsDropped;
+            this.commitMutation(label, true);
+            AuditLogManager.log(this.currentTreeId, 'window.edit', label);
+            if (typeof window !== 'undefined') {
+                window.dispatchEvent(new CustomEvent<DataChangedDetail>('strom:data-changed', { detail: { source: 'window' } }));
+            }
+            return true;
+        }
+        for (const key of WINDOW_STATE_KEYS) {
+            if (this.data[key] === undefined) delete next[key];
+            else (next as unknown as Record<string, unknown>)[key] = this.data[key];
+        }
+        this.beginMutation();
+        this.data = next;
+        this.commitMutation(label, true);
+        AuditLogManager.log(this.currentTreeId, 'window.edit', label);
+        CrossTree.invalidateCacheForTree(this.currentTreeId);
+        if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent<DataChangedDetail>('strom:data-changed', { detail: { source: 'window' } }));
+        }
+        return true;
     }
 
     // ==================== UNDO / REDO ====================
@@ -1171,7 +1978,19 @@ class DataManagerClass {
         // changed here: refuse before anything changes (defense in depth —
         // the UI hides every edit entry point).
         if (this.isLocked() || this.isNewerData()) throw new DataLockedError();
+        // View mode (spec 153) changes nothing: an edit that got here is a
+        // path the UI forgot to close — named for the e2e test, then refused.
+        if (this.isBrowse()) {
+            console.warn('[browse-mode] edit refused', new Error().stack);
+            throw new DataLockedError();
+        }
         if (this.viewMode) return;
+        // A satellite keeps no undo history (the main window does); its people and unions as they were, for the
+        // time of a change (spec 136 D4).
+        if (this.windowSink) {
+            if (!this.batchActive) this.windowBefore = { persons: structuredClone(this.data.persons), partnerships: structuredClone(this.data.partnerships) } as StromData;
+            return;
+        }
         // Inside a batch the pre-state was captured once by beginBatch; the inner
         // mutations must not re-snapshot (that would split the batch into steps).
         if (this.batchActive) return;
@@ -1184,17 +2003,38 @@ class DataManagerClass {
      * stack with a description, then persist. Replaces this.save() at the end of
      * mutation methods. During a batch this defers to commitBatch (no push/save).
      */
-    private commitMutation(description: string, silent = false): void {
+    private commitMutation(description: string, silent = false, mark?: UndoMark, toast?: MutationToast): void {
+        const listsOnly = this.pendingListsOnly;
+        this.pendingListsOnly = false;
+        const keepChangedAt = this.pendingKeepChangedAt;
+        this.pendingKeepChangedAt = false;
+        // The files' places name only what is still in the tree (a person, couple, event or source deleted).
+        pruneMedia(this.data);
         if (this.batchActive) {
             this.batchDirty = true;
             if (this.batchFirstDescription === null) this.batchFirstDescription = description;
             return;
         }
+        if (this.windowSink) {
+            // A satellite: the main window saves the edit and keeps its undo step. The changed people get the
+            // time here too, so this window's copy counts them (spec 136 D4); the main window writes its own.
+            if (this.windowBefore && !keepChangedAt) stampChangedAt(this.windowBefore, this.data, new Date().toISOString());
+            this.windowBefore = null;
+            this.pendingBefore = null;
+            this.save();
+            this.noteUserChange();
+            this.windowSink.edit(description, this.windowEditContext ?? undefined, listsOnly);
+            this.onUndoRedoChanged?.();
+            if (!silent) this.onMutationCommitted?.(description, toast);
+            return;
+        }
         UndoManager.setActiveTree(this.currentTreeId);
         if (this.pendingBefore) {
+            // The people this step changed get the time of their last change (spec 136 D4).
+            if (!keepChangedAt) stampChangedAt(this.pendingBefore, this.data, new Date().toISOString());
             // Auto-backup the FIRST mutation of the day (state before it).
             this.maybeAutoSnapshot(this.pendingBefore, this.pendingBase);
-            UndoManager.push({ data: this.pendingBefore, description, base: this.pendingBase });
+            UndoManager.push({ data: this.pendingBefore, description, base: this.pendingBase, ...(mark ? { mark } : {}), ...(listsOnly ? { listsOnly } : {}) });
             this.pendingBefore = null;
         }
         this.save();
@@ -1206,13 +2046,20 @@ class DataManagerClass {
         this.onUndoRedoChanged?.();
         // Single user actions raise the Undo toast; bulk flows (import / merge /
         // batch) pass silent — they surface their own result UI instead.
-        if (!silent && !this.viewMode) this.onMutationCommitted?.(description);
+        if (!silent && !this.viewMode) this.onMutationCommitted?.(description, toast);
     }
 
     /** Description a single undo would reverse (for the ⋯ menu label), or null. */
     lastUndoDescription(): string | null {
         UndoManager.setActiveTree(this.currentTreeId);
         return UndoManager.peekUndoDescription();
+    }
+
+    /** The mark of the step a single undo would reverse (a sources' split), or null. */
+    lastUndoMark(): UndoMark | null {
+        if (this.isLocked() || this.isNewerData()) return null;
+        UndoManager.setActiveTree(this.currentTreeId);
+        return UndoManager.peekUndoMark();
     }
 
     /**
@@ -1244,7 +2091,7 @@ class DataManagerClass {
      * for flows with their own result UI such as the family wizard) skips the
      * Undo toast. `description === null` uses the first inner mutation's.
      */
-    commitBatch(description: string | null, silent = true): void {
+    commitBatch(description: string | null, silent = true, toast?: MutationToast): void {
         if (!this.batchActive) return;
         if (--this.batchDepth > 0) return;
         this.batchActive = false;
@@ -1256,7 +2103,7 @@ class DataManagerClass {
             this.pendingBefore = null;   // nothing changed — no undo step
             return;
         }
-        this.commitMutation(desc, silent);
+        this.commitMutation(desc, silent, undefined, toast);
     }
 
     /**
@@ -1264,13 +2111,15 @@ class DataManagerClass {
      * Undo toast (review V12). The batch is closed on every path, including a
      * throw. `description === null` names the step after the first inner
      * mutation (e.g. "adding Jan Novák" for a create-then-edit save).
+     * `toast`: the Undo toast's own sentence when it says more than the
+     * history's entry ("Portrait updated.").
      */
-    runBatch<T>(description: string | null, fn: () => T): T {
+    runBatch<T>(description: string | null, fn: () => T, toast?: MutationToast): T {
         this.beginBatch();
         try {
             return fn();
         } finally {
-            this.commitBatch(description, false);
+            this.commitBatch(description, false, toast);
         }
     }
 
@@ -1333,7 +2182,13 @@ class DataManagerClass {
         }
         AuditLogManager.flushHold();
         this.batchDepth = 1;   // an operation left unbalanced must not keep it open
+        const unstored = this.imagesUnstored;
+        this.imagesUnstored = false;
+        const rev = this.revision;
         this.commitBatch(description, false);
+        // Nothing changed in the dialog (no save of its own): the images that came are stored.
+        if (unstored && this.revision === rev) this.save('content');
+        this.windowSink?.sessionEnded();
     }
 
     /**
@@ -1347,11 +2202,18 @@ class DataManagerClass {
         this.editSession = null;
         this.resetBatchState();
         AuditLogManager.dropHold();
-        if (this.currentTreeId !== s.treeId) return false;
-        if (JSON.stringify(this.data) === JSON.stringify(s.before)) return false;
+        const unstored = this.imagesUnstored;
+        this.imagesUnstored = false;
+        if (this.currentTreeId !== s.treeId || JSON.stringify(this.data) === JSON.stringify(s.before)) {
+            // Images that came meanwhile are in both: stored now (the session held the save).
+            if (unstored && this.currentTreeId === s.treeId) this.save('content');
+            this.windowSink?.sessionEnded();
+            return false;
+        }
         this.data = s.before;
         this.save();
         if (this.currentTreeId) CrossTree.invalidateCacheForTree(this.currentTreeId);
+        this.windowSink?.sessionEnded();
         return true;
     }
 
@@ -1377,7 +2239,14 @@ class DataManagerClass {
         // first edit after every reload does not replace the day's backup
         // with a later state.
         const research = TreeManager.backupResearchBase(treeId, base);
-        void hasAutoSnapshotOnDay(treeId, now)
+        // Images of the tree still on their way: the backup waits for them, and has those that came (spec 116, I5).
+        const load = imageLoads.current();
+        const waiting = load && load.treeId === treeId && !load.isAborted() && load.snapshot().phase === 'running' ? load : null;
+        const ready = waiting
+            ? waiting.whenIdle().then(() => { applyImageFills(before, waiting.fillsWritten()); })
+            : Promise.resolve();
+        void ready
+            .then(() => hasAutoSnapshotOnDay(treeId, now))
             .then(exists => exists ? undefined : createSnapshot(treeId, before, 'auto', now, research))
             .catch(() => {});
     }
@@ -1397,17 +2266,61 @@ class DataManagerClass {
     async snapshotNow(reason: SnapshotReason): Promise<string | null> {
         if (this.viewMode || !this.currentTreeId) return null;
         // Around the research a backup is taken whatever the setting: the app never trusts the research blindly.
-        const always = reason === 'manual' || reason === 'pre-research-load' || reason === 'pre-first-send';
+        // Before a merge or an import too (spec 134 K0.4): "Before merge" and "Before import" are promised whatever the setting.
+        const always = reason === 'manual' || reason === 'pre-research-load' || reason === 'pre-first-send' || reason === 'pre-merge' || reason === 'pre-merge-undo' || reason === 'pre-import';
         if (!always && !TreeManager.isAutoBackupEnabled(this.currentTreeId)) return null;
-        if (reason === 'pre-research-load' || reason === 'pre-first-send') {
+        if (reason === 'pre-research-load' || reason === 'pre-first-send' || reason === 'pre-merge' || reason === 'pre-merge-undo' || reason === 'pre-import') {
             try {
                 return (await createSnapshot(this.currentTreeId, this.data, reason, Date.now(), this.backupBase())).id;
             } catch (err) {
-                console.warn('The backup before the research could not be written', err);
+                console.warn('The backup could not be written', reason, err);
                 return null;
             }
         }
         return (await createSnapshot(this.currentTreeId, this.data, reason, Date.now(), this.backupBase())).id;
+    }
+
+    /**
+     * The backup "Before merge" of a merge's target at the write (spec 134
+     * K0.4, K6.6): the open tree's data, or another tree's as stored, whatever
+     * the automatic backups setting, `keepFor` kept out of the rotation.
+     * Throws when the tree cannot be read or the backup written (§8 8d).
+     * The undo of a merge takes the same backup under its own name
+     * (`reason` 'pre-merge-undo', "Before undoing a merge").
+     */
+    async backupBeforeMerge(treeId: TreeId, opts: SnapshotOptions = {}, reason: 'pre-merge' | 'pre-merge-undo' = 'pre-merge'): Promise<SnapshotMeta> {
+        const open = !this.viewMode && treeId === this.currentTreeId;
+        const data = open ? this.data : await TreeManager.getTreeData(treeId);
+        if (!data) throw new Error('The tree could not be read');
+        const base = open ? this.backupBase() : TreeManager.backupResearchBase(treeId, TreeManager.researchBaseOf(treeId));
+        return createSnapshot(treeId, data, reason, Date.now(), base, opts);
+    }
+
+    /**
+     * A merge written into the open tree (spec 134 §8): its data replace the
+     * tree's as one undo step `label` (K8.5), where the work stands here (the
+     * last focus, the default person and view) staying as it is. The caller
+     * has stored the data already; this save writes the same again. False when
+     * tree `treeId` is not the open one or may not be changed now.
+     * `keepChangedAt`: the data carry the people's time of their last change
+     * already (an undo of a merge, its redo), none is written here.
+     */
+    adoptMergeResult(treeId: TreeId, data: StromData, label: string, keepChangedAt = false): boolean {
+        if (this.currentTreeId !== treeId || this.windowSink || this.isReadOnly() || this.isTreeLocked()) return false;
+        this.rollbackEditSession();   // whole-data replacement ends a staged dialog
+        const next = data;
+        for (const key of WINDOW_STATE_KEYS) {
+            if (this.data[key] === undefined) delete next[key];
+            else (next as unknown as Record<string, unknown>)[key] = this.data[key];
+        }
+        this.imagesReplaced(treeId);
+        this.beginMutation();
+        this.data = next;
+        this.pendingKeepChangedAt = keepChangedAt;
+        this.commitMutation(label, true);
+        CrossTree.invalidateCacheForTree(treeId);
+        if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('strom:data-changed'));
+        return true;
     }
 
     /** The research base a backup of the current data keeps (N61-3). */
@@ -1424,7 +2337,7 @@ class DataManagerClass {
     async restoreSnapshot(snapshotId: string, base: ResearchBase | null = null): Promise<{ missingImages: number } | null> {
         this.rollbackEditSession();   // whole-data replacement ends a staged dialog
         if (this.isReadOnly() || !this.currentTreeId) return null;
-        const payload = await getSnapshotPayload(snapshotId);
+        const payload = await getSnapshotPayload(snapshotId, { images: 'refs' });
         if (!payload) return null;
         let migrated = migrateData(JSON.parse(payload.json));
         // A backup from before data version 12 of a research tree: the sexes the
@@ -1444,7 +2357,9 @@ class DataManagerClass {
             migrated = unknownSex;
         }
         TreeManager.restoreResearchBase(this.currentTreeId, restoredBase);
+        this.imagesReplaced(this.currentTreeId);
         this.data = migrated;
+        this.pendingKeepChangedAt = true;
         this.commitMutation(strings.undo.restoreBackup, true);
         AuditLogManager.log(this.currentTreeId, 'data.load', strings.auditLog.restoredBackup);
         if (this.currentTreeId) CrossTree.invalidateCacheForTree(this.currentTreeId);
@@ -1452,12 +2367,14 @@ class DataManagerClass {
     }
 
     canUndo(): boolean {
+        if (this.windowSink) return this.windowSink.canUndo();
         if (this.isLocked() || this.isNewerData()) return false;
         UndoManager.setActiveTree(this.currentTreeId);
         return UndoManager.canUndo();
     }
 
     canRedo(): boolean {
+        if (this.windowSink) return this.windowSink.canRedo();
         if (this.isLocked() || this.isNewerData()) return false;
         UndoManager.setActiveTree(this.currentTreeId);
         return UndoManager.canRedo();
@@ -1468,14 +2385,22 @@ class DataManagerClass {
      * description (for the toast), or null when there is nothing to undo.
      */
     undo(): { description: string } | null {
+        // A satellite: the main window undoes from its history; the result comes back as its data.
+        if (this.windowSink) {
+            if (!this.editSession) this.windowSink.undo();
+            return null;
+        }
         if (this.isReadOnly() || !this.currentTreeId) return null;
         // A staged dialog is open: its own Save/Discard settle the data.
         if (this.editSession) return null;
         // A locked tree is read-only — undo would rewrite it (review S21).
-        if (this.isTreeLocked()) return null;
+        if (this.undoLocked('undo')) return null;
         UndoManager.setActiveTree(this.currentTreeId);
         const restored = UndoManager.undo(cloneTreeData(this.data), TreeManager.researchBaseOf(this.currentTreeId));
         if (!restored) return null;
+        // Back to before the research's version whose images still come: they go nowhere now.
+        const h = this.imageHistory;
+        if (h && h.treeId === this.currentTreeId && (restored.seq ?? 0) <= h.since) this.imagesReplaced(this.currentTreeId);
         this.applyRestoredData(restored.data, restored.base);
         AuditLogManager.log(this.currentTreeId, 'undo', strings.auditLog.undoAction(restored.description));
         return { description: restored.description };
@@ -1483,16 +2408,34 @@ class DataManagerClass {
 
     /** Replay the last undone snapshot. Symmetric to undo(). */
     redo(): { description: string } | null {
+        if (this.windowSink) {
+            if (!this.editSession) this.windowSink.redo();
+            return null;
+        }
         if (this.isReadOnly() || !this.currentTreeId) return null;
         // A staged dialog is open: its own Save/Discard settle the data.
         if (this.editSession) return null;
-        if (this.isTreeLocked()) return null;
+        if (this.undoLocked('redo')) return null;
         UndoManager.setActiveTree(this.currentTreeId);
         const restored = UndoManager.redo(cloneTreeData(this.data), TreeManager.researchBaseOf(this.currentTreeId));
         if (!restored) return null;
         this.applyRestoredData(restored.data, restored.base);
         AuditLogManager.log(this.currentTreeId, 'redo', strings.auditLog.redoAction(restored.description));
         return { description: restored.description };
+    }
+
+    /**
+     * A locked tree takes no undo or redo (it would rewrite the tree), except
+     * a step of its lists of people while the lock is only that it follows a
+     * research: the research never has the lists, and a version it sends
+     * clears the history, so the step's state is the research's version now.
+     */
+    undoLocked(which: 'undo' | 'redo'): boolean {
+        if (!this.isTreeLocked()) return false;
+        // A satellite window: the main window's history, as its status says.
+        if (this.windowSink) return !(which === 'undo' ? this.windowSink.canUndo() : this.windowSink.canRedo());
+        UndoManager.setActiveTree(this.currentTreeId);
+        return !UndoManager.peekListsOnly(which) || this.listsReadOnly();
     }
 
     /** Swap in restored data and persist it, without recording a new undo step. */
@@ -1505,6 +2448,7 @@ class DataManagerClass {
             TreeManager.saveTreeData(this.currentTreeId, this.data);
             CrossTree.invalidateCacheForTree(this.currentTreeId);
             this.noteUserChange();
+            this.notifySaved();
         }
     }
 
@@ -1661,6 +2605,441 @@ class DataManagerClass {
         this.commitMutation(undoLabel);
         if (audit && this.currentTreeId) AuditLogManager.log(this.currentTreeId, audit.action, audit.text);
         return true;
+    }
+
+    // ==================== TABLE VIEWS ====================
+
+    /**
+     * Save a view of the Table view (spec 073 §9.3): a new one is added, one
+     * with the same id is replaced. One undo step and a change-log entry;
+     * silent (the table shows its own state). False while read-only.
+     */
+    saveTableView(view: TableView, rename = false): boolean {
+        if (this.isReadOnly()) return false;
+        const list = this.data.tableViews ?? [];
+        const at = list.findIndex(v => v.id === view.id);
+        const copy = structuredClone(view);
+        this.beginMutation();
+        this.data.tableViews = at >= 0 ? list.map((v, i) => (i === at ? copy : v)) : [...list, copy];
+        this.commitMutation(rename ? strings.undo.renameTableView(view.name) : strings.undo.saveTableView(view.name), true);
+        if (this.currentTreeId) {
+            AuditLogManager.log(this.currentTreeId, rename ? 'tableView.rename' : 'tableView.save',
+                rename ? strings.auditLog.tableViewRenamed(view.name) : strings.auditLog.tableViewSaved(view.name));
+        }
+        return true;
+    }
+
+    /** Delete a saved view: one undo step (the usual Undo toast) and a change-log entry. */
+    deleteTableView(id: string): boolean {
+        if (this.isReadOnly()) return false;
+        const list = this.data.tableViews ?? [];
+        const view = list.find(v => v.id === id);
+        if (!view) return false;
+        this.beginMutation();
+        const next = list.filter(v => v.id !== id);
+        if (next.length) this.data.tableViews = next;
+        else delete this.data.tableViews;
+        this.commitMutation(strings.undo.deleteTableView(view.name));
+        if (this.currentTreeId) AuditLogManager.log(this.currentTreeId, 'tableView.delete', strings.auditLog.tableViewDeleted(view.name));
+        return true;
+    }
+
+    // ==================== HOUSES (spec 030) ====================
+
+    /**
+     * The houses' own data (names, merges, points, what outputs reveal) may not change now: read-only data, or a
+     * tree locked or followed live (1127: the Houses window, the house page and the map show read-only then).
+     */
+    housesReadOnly(): boolean {
+        return this.isReadOnly() || this.isTreeLocked();
+    }
+
+    /**
+     * Store what was said about one house (its name, houses joined or told
+     * apart, its point, events revealed): `undefined` or an empty record
+     * forgets it. `label` is the house as shown ("Bělokamen čp. 16"). One undo
+     * step and a change-log entry. False while read-only or when nothing changes.
+     */
+    setHouseUserData(id: HouseId, value: HouseUserData | undefined, label: string): boolean {
+        if (this.housesReadOnly() || !isHouseId(id)) return false;
+        const clean = value ? sanitizeHouseUserData(id, value) : null;
+        const before = this.data.houses?.[id];
+        if (JSON.stringify(before ?? null) === JSON.stringify(clean)) return false;
+        this.beginMutation();
+        const next = { ...(this.data.houses ?? {}) };
+        if (clean) next[id] = clean;
+        else delete next[id];
+        if (Object.keys(next).length) this.data.houses = next;
+        else delete this.data.houses;
+        this.commitMutation(strings.undo.houseChange(label));
+        if (this.currentTreeId) AuditLogManager.log(this.currentTreeId, 'house.edit', strings.auditLog.houseChanged(label));
+        return true;
+    }
+
+    /**
+     * Store what was said about several houses at once (houses joined or told
+     * apart touch both sides): `undefined` or an empty record forgets that
+     * house. One undo step and one change-log entry. False while read-only or
+     * when nothing changes.
+     */
+    setHousesUserData(changes: Readonly<Record<HouseId, HouseUserData | undefined>>, label: string): boolean {
+        if (this.housesReadOnly()) return false;
+        const next = { ...(this.data.houses ?? {}) };
+        let changed = false;
+        for (const [id, value] of Object.entries(changes)) {
+            if (!isHouseId(id)) continue;
+            const clean = value ? sanitizeHouseUserData(id, value) : null;
+            if (JSON.stringify(next[id] ?? null) === JSON.stringify(clean)) continue;
+            if (clean) next[id] = clean;
+            else delete next[id];
+            changed = true;
+        }
+        if (!changed) return false;
+        this.beginMutation();
+        if (Object.keys(next).length) this.data.houses = next;
+        else delete this.data.houses;
+        this.commitMutation(strings.undo.houseChange(label));
+        if (this.currentTreeId) AuditLogManager.log(this.currentTreeId, 'house.edit', strings.auditLog.houseChanged(label));
+        return true;
+    }
+
+    // ==================== LISTS OF PEOPLE (spec 084) ====================
+
+    private lineageIndexCache: { data: StromData; revision: number; index: LineageIndex } | null = null;
+
+    /** The lineage index of the open tree, built once per state of the data (lists, rods, selections). */
+    getLineageIndex(): LineageIndex {
+        const c = this.lineageIndexCache;
+        if (c && c.data === this.data && c.revision === this.revision) return c.index;
+        const index = buildLineages(this.data);
+        this.lineageIndexCache = { data: this.data, revision: this.revision, index };
+        return index;
+    }
+
+    /**
+     * Lists cannot be changed (Q1): a read-only or locked tree, a newer app's
+     * data; in a satellite window as the main window says (its lists open
+     * while it follows a research, N2). A tree that follows a research
+     * keeps its lists open (N2): they are the tree's own, the research never
+     * has them nor sends them back (keepPersonListData).
+     */
+    listsReadOnly(): boolean {
+        if (this.isReadOnly()) return true;
+        // A satellite window (spec 079): as the main window says.
+        if (this.windowSink) return this.windowSink.listsReadOnly?.() ?? this.windowSink.readOnly();
+        if (!this.isTreeLocked()) return false;
+        return !this.isLiveFollowing() || TreeManager.getActiveTreeMetadata()?.isLocked === true;
+    }
+
+    /** The tree's lists, the ready-made "Added in the last 30 days" first while it is not stored. */
+    getPersonLists(): PersonList[] {
+        return personListsOf(this.data);
+    }
+
+    getPersonList(id: string): PersonList | undefined {
+        return personListsOf(this.data).find(l => l.id === id);
+    }
+
+    /** The people of a list in its order (none for an unknown id). */
+    getPersonListIds(id: string, env: ListEnv = {}): PersonId[] {
+        const list = this.getPersonList(id);
+        return list ? listPersonIds(this.getLineageIndex(), list, env) : [];
+    }
+
+    /** Whether another list has this name (without diacritics and case). */
+    isPersonListNameTaken(name: string, exceptId?: string): boolean {
+        return isListNameTaken(personListsOf(this.data), name, exceptId, listDisplayName);
+    }
+
+    /** The name itself when free, else "{name} (2)" with the next free number. */
+    suggestPersonListName(name: string, exceptId?: string): string {
+        return suggestListName(personListsOf(this.data), name, exceptId, listDisplayName);
+    }
+
+    /** Stores a changed list (the ready-made one is stored the first time it changes) in one undo step. */
+    private storePersonList(list: PersonList, description: string, silent: boolean, toast?: MutationToast, audit = false): void {
+        this.beginMutation();
+        this.pendingListsOnly = true;
+        const stored = this.data.personLists ?? [];
+        const at = stored.findIndex(l => l.id === list.id);
+        const copy = structuredClone(list);
+        this.data.personLists = at >= 0 ? stored.map((l, i) => (i === at ? copy : l))
+            : list.builtin ? [copy, ...stored] : [...stored, copy];
+        this.commitMutation(description, silent, undefined, toast);
+        if (audit && this.currentTreeId) AuditLogManager.log(this.currentTreeId, 'personList.save', strings.lists.audit.saved(listDisplayName(list)));
+    }
+
+    /** One change of a list: `change` gets the list and returns it changed (the same object = nothing to do). */
+    private changePersonList(id: string, change: (list: PersonList, now: string) => PersonList,
+        opts: { silent?: boolean; toast?: (next: PersonList) => MutationToast | undefined; audit?: boolean } = {}): PersonList | null {
+        if (this.listsReadOnly()) return null;
+        const list = this.getPersonList(id);
+        if (!list) return null;
+        const next = change(list, new Date().toISOString());
+        if (next === list) return list;
+        this.storePersonList(next, strings.lists.undo.edit(listDisplayName(next)), opts.silent ?? true, opts.toast?.(next), opts.audit);
+        return next;
+    }
+
+    /**
+     * A new list (spec 084 §6). A fixed list made from a rule takes the
+     * rule's people now (`personIds` given: those, e.g. the Table's rows in
+     * its order); a name already used gets the next free "(2)". The default
+     * order: by generation for ancestors / descendants, by date added for the
+     * "added" rule, manual for a fixed list of given people, else oldest first.
+     */
+    createPersonList(input: { name: string; dynamic: boolean; rule?: PersonListRule; personIds?: PersonId[]; sort?: PersonListSort; checklist?: boolean; origin?: PersonListOrigin }, env: ListEnv = {}): PersonList | null {
+        if (this.listsReadOnly()) return null;
+        const rule = input.rule ? sanitizePersonListRule(input.rule) : null;
+        if (input.dynamic && !rule) return null;
+        const name = this.suggestPersonListName(input.name.trim() || (rule ? ruleLabel(rule, this.getLineageIndex()) : ''));
+        if (!name) return null;
+        const index = this.getLineageIndex();
+        if (rule && (rule.kind === 'ancestors' || rule.kind === 'descendants') && !rule.personName) {
+            const p = this.data.persons[rule.personId];
+            if (p) rule.personName = shownName(p);
+        }
+        const sort: PersonListSort = input.sort
+            ?? (rule?.kind === 'ancestors' || rule?.kind === 'descendants' ? 'gen'
+                : rule?.kind === 'added' ? 'added'
+                : !input.dynamic && input.personIds ? 'manual' : 'old');
+        const list: PersonList = {
+            id: newPersonListId(personListsOf(this.data)), name, dynamic: input.dynamic,
+            sort: input.dynamic && sort === 'manual' ? 'old' : sort,
+            updated: new Date().toISOString(),
+        };
+        if (rule) list.rule = rule;
+        const origin = input.origin ? sanitizeListOrigin(input.origin) : null;
+        if (origin) list.origin = origin;
+        if (!input.dynamic) {
+            const ids = input.personIds ?? (rule ? sortListIds(index, list, rulePersonIds(index, rule, env), sort === 'manual' ? 'old' : sort, env) : []);
+            list.personIds = [...new Set(ids)].filter(id => !!this.data.persons[id] && !this.data.persons[id].isPlaceholder);
+            if (input.checklist) list.checklist = true;
+        }
+        this.storePersonList(list, strings.lists.undo.create(name), false, { text: strings.lists.toast.saved(name) }, true);
+        return list;
+    }
+
+    /**
+     * A new list from a custom rule (spec 136 D3). A rule the tiles know (one
+     * plain condition, customToRule) is stored as a one-condition rule, as
+     * before; any other is stored as `custom` with `dynamic: false` and its
+     * people now in `personIds` (what an older app shows), automatic or
+     * fixed by `custom.auto`. Null when the lists cannot change or the rule
+     * has an issue (ruleIssues: incomplete, too deep, a loop…).
+     */
+    createCustomPersonList(input: { name: string; custom: CustomRule & { auto: boolean }; origin?: PersonListOrigin; sort?: PersonListSort; checklist?: boolean }, env: ListEnv = {}): PersonList | null {
+        if (this.listsReadOnly()) return null;
+        const custom = sanitizeCustomRule(input.custom);
+        if (!custom || ruleIssues(custom.root, { lists: personListsOf(this.data) }).length) return null;
+        const simple = customToRule(custom);
+        if (simple) {
+            return this.createPersonList({ name: input.name, dynamic: custom.auto, rule: simple, sort: input.sort, checklist: input.checklist, origin: input.origin }, env);
+        }
+        const index = this.getLineageIndex();
+        const name = this.suggestPersonListName(input.name.trim() || customLabel(custom, index));
+        if (!name) return null;
+        const sort: PersonListSort = input.sort && !(custom.auto && input.sort === 'manual') ? input.sort : 'old';
+        const list: PersonList = {
+            id: newPersonListId(personListsOf(this.data)), name, dynamic: false, sort, custom,
+            updated: new Date().toISOString(),
+        };
+        const origin = input.origin ? sanitizeListOrigin(input.origin) : null;
+        if (origin) list.origin = origin;
+        list.personIds = sortListIds(index, list, customPersonIds(index, custom, env, list.id), sort === 'manual' ? 'old' : sort, env);
+        if (input.checklist && !custom.auto) list.checklist = true;
+        this.storePersonList(list, strings.lists.undo.create(name), false, { text: strings.lists.toast.saved(name) }, true);
+        return list;
+    }
+
+    /**
+     * A list's rule changed in the rule dialog (spec 136 §5): a custom rule,
+     * automatic or fixed by `custom.auto`; one the tiles know is stored as a
+     * one-condition rule. An automatic list takes its people now; a fixed
+     * one keeps its people (a list that was automatic keeps the people it
+     * had: "Add from the rule" brings the rest). The origin stays. False
+     * when nothing could change (read-only, unknown list, a rule with an issue).
+     */
+    setPersonListCustomRule(id: string, input: CustomRule & { auto: boolean }, env: ListEnv = {}): boolean {
+        if (this.listsReadOnly()) return false;
+        const custom = sanitizeCustomRule(input);
+        if (!custom || ruleIssues(custom.root, { lists: personListsOf(this.data), listId: id }).length) return false;
+        const index = this.getLineageIndex();
+        return !!this.changePersonList(id, (l, now) => {
+            const was = l.custom ? l.custom.auto : !!l.dynamic;
+            const had = was ? listPersonIds(index, l, env) : (l.personIds ?? []);
+            const next: PersonList = { ...l, updated: now, name: listDisplayName(l) };
+            // The rule set here replaces one of a newer app kept as it came (K1.8).
+            delete next.customUnknown;
+            const simple = customToRule(custom);
+            if (simple) {
+                delete next.custom;
+                next.rule = simple;
+                next.dynamic = custom.auto;
+                if (custom.auto) { delete next.personIds; delete next.removed; delete next.checklist; delete next.done; }
+                else next.personIds = had.slice();
+            } else {
+                delete next.rule;
+                next.custom = custom;
+                next.dynamic = false;
+                if (custom.auto) {
+                    delete next.removed; delete next.checklist; delete next.done;
+                    next.personIds = [];
+                    next.personIds = listPersonIds(index, next, env).slice();
+                } else next.personIds = had.slice();
+            }
+            if (custom.auto && next.sort === 'manual') next.sort = 'old';
+            return next;
+        }, { silent: false, audit: true });
+    }
+
+    /** A new name; false when another list has it (or it is empty). */
+    renamePersonList(id: string, name: string): boolean {
+        const clean = name.trim();
+        if (!clean || this.isPersonListNameTaken(clean, id)) return false;
+        return !!this.changePersonList(id, (l, now) => (l.name === clean ? l : { ...l, name: clean, updated: now }), { audit: true });
+    }
+
+    /** A copy under the next free name ("… (2)"), with its people and what is done; never a ready-made one. */
+    duplicatePersonList(id: string): PersonList | null {
+        if (this.listsReadOnly()) return null;
+        const list = this.getPersonList(id);
+        if (!list) return null;
+        const copy: PersonList = structuredClone(list);
+        delete copy.builtin;
+        copy.id = newPersonListId(personListsOf(this.data));
+        copy.name = this.suggestPersonListName(listDisplayName(list));
+        copy.updated = new Date().toISOString();
+        this.storePersonList(copy, strings.lists.undo.create(copy.name), true, undefined, true);
+        return copy;
+    }
+
+    /** Deletes a list with an Undo toast; the ready-made one is never made again (Q3). */
+    deletePersonList(id: string): boolean {
+        if (this.listsReadOnly()) return false;
+        const list = this.getPersonList(id);
+        if (!list) return false;
+        const name = listDisplayName(list);
+        this.beginMutation();
+        const next = (this.data.personLists ?? []).filter(l => l.id !== id);
+        if (next.length) this.data.personLists = next; else delete this.data.personLists;
+        if (list.builtin && !this.data.personListsDropped?.includes(list.builtin)) {
+            this.data.personListsDropped = [...(this.data.personListsDropped ?? []), list.builtin];
+        }
+        this.pendingListsOnly = true;
+        this.commitMutation(strings.lists.undo.delete(name), false, undefined, { text: strings.lists.toast.deleted(name) });
+        if (this.currentTreeId) AuditLogManager.log(this.currentTreeId, 'personList.delete', strings.lists.audit.deleted(name));
+        return true;
+    }
+
+    /**
+     * People added to a fixed list by hand (§4): those already in it are not
+     * added twice; nothing new = no change (false). The toast names one
+     * person, else says how many came.
+     */
+    addPersonsToList(id: string, ids: PersonId[]): boolean {
+        const list = this.getPersonList(id);
+        // An automatic list takes nobody by hand (its rule fills it).
+        if (!list || listIsAuto(list)) return false;
+        const have = new Set(list.personIds ?? []);
+        const real = [...new Set(ids)].filter(pid => !!this.data.persons[pid] && !this.data.persons[pid].isPlaceholder && !have.has(pid));
+        if (!real.length) return false;
+        return !!this.changePersonList(id, (l, now) => withPersonsAdded(l, real, now), {
+            silent: false,
+            toast: next => {
+                if (real.length !== 1) return { text: strings.lists.toast.addedN(real.length, listDisplayName(next)) };
+                const p = personToastName(this.data, real[0]);
+                return { text: strings.lists.toast.added(p.name, listDisplayName(next), p.gender) };
+            },
+        });
+    }
+
+    /** People taken out of a fixed list (Undo toast; one person: named). */
+    removePersonsFromList(id: string, ids: PersonId[]): boolean {
+        return !!this.changePersonList(id, (l, now) => withPersonsRemoved(l, ids, now), {
+            silent: false,
+            toast: () => {
+                if (ids.length !== 1) return undefined;
+                const p = personToastName(this.data, ids[0]);
+                return { text: strings.lists.toast.removed(p.name, p.gender) };
+            },
+        });
+    }
+
+    /** A person moved in a fixed list's manual order (Alt+↑/↓, Move up / down). */
+    movePersonInList(id: string, personId: PersonId, delta: number): boolean {
+        return !!this.changePersonList(id, (l, now) => withPersonMoved(l, personId, delta, now));
+    }
+
+    /** A new manual order of a fixed list (drag and drop). */
+    setPersonListOrder(id: string, ids: PersonId[]): boolean {
+        return !!this.changePersonList(id, (l, now) => withManualOrder(l, ids, now));
+    }
+
+    setPersonListSort(id: string, sort: PersonListSort): boolean {
+        return !!this.changePersonList(id, (l, now) => withSort(l, sort, now));
+    }
+
+    /** A new rule (Edit rule…); `dynamic` switches between automatic and fixed (a fixed one takes the rule's people now). */
+    setPersonListRule(id: string, rule: PersonListRule, dynamic: boolean, env: ListEnv = {}): boolean {
+        const clean = sanitizePersonListRule(rule);
+        if (!clean) return false;
+        const index = this.getLineageIndex();
+        if ((clean.kind === 'ancestors' || clean.kind === 'descendants') && !clean.personName) {
+            const p = this.data.persons[clean.personId];
+            if (p) clean.personName = shownName(p);
+        }
+        return !!this.changePersonList(id, (l, now) => {
+            const next: PersonList = { ...l, rule: clean, dynamic, updated: now };
+            // A one-condition rule replaces a custom one (spec 136 D3), a newer app's kept one too.
+            delete next.custom;
+            delete next.customUnknown;
+            if (dynamic) {
+                delete next.personIds; delete next.removed; delete next.checklist;
+                if (next.sort === 'manual') next.sort = 'old';
+            } else if (listIsAuto(l)) {
+                next.personIds = sortListIds(index, next, rulePersonIds(index, clean, env), l.sort, env);
+            }
+            return next;
+        }, { audit: true });
+    }
+
+    /** "Freeze" (§7): fixed with the people it has now (toast with Undo). */
+    freezePersonList(id: string, env: ListEnv = {}): boolean {
+        return !!this.changePersonList(id, (l, now) => withFrozen(this.getLineageIndex(), l, now, env), {
+            silent: false, toast: () => ({ text: strings.lists.toast.frozen }), audit: true,
+        });
+    }
+
+    /** "Keep by the rule" (spec 136 §10): a fixed list with a rule automatic again (toast with Undo). */
+    keepPersonListByRule(id: string, env: ListEnv = {}): boolean {
+        return !!this.changePersonList(id, (l, now) => withKeptByRule(this.getLineageIndex(), l, now, env), {
+            silent: false, toast: () => ({ text: strings.lists.toast.keptByRule }), audit: true,
+        });
+    }
+
+    /**
+     * "Add from the rule" (§7): how many people came (toast with Undo); 0 =
+     * the list is complete (nothing changes: the caller shows `lists.toast.full`).
+     */
+    fillPersonList(id: string, env: ListEnv = {}): number {
+        let added = 0;
+        this.changePersonList(id, (l, now) => {
+            const r = withRuleFilled(this.getLineageIndex(), l, now, env);
+            added = r.added;
+            return r.list;
+        }, { silent: false, toast: () => ({ text: strings.lists.toast.filled(added) }) });
+        return added;
+    }
+
+    /** "Tick off done" on or off (a fixed list only; off keeps what is done). */
+    setPersonListChecklist(id: string, on: boolean): boolean {
+        return !!this.changePersonList(id, (l, now) => withChecklist(l, on, now));
+    }
+
+    /** A person of a checklist ticked off or back: one undo step, no toast (§13). */
+    togglePersonListDone(id: string, personId: PersonId, done?: boolean): boolean {
+        return !!this.changePersonList(id, (l, now) => withDoneToggled(l, personId, now, done));
     }
 
     // ==================== DATA QUALITY ====================
@@ -1940,6 +3319,8 @@ class DataManagerClass {
         }
         // Which surname the person goes by: only with a married surname.
         if (person.marriedSurname && isPrimaryName(personData.primaryName)) person.primaryName = personData.primaryName;
+        // When the person came into the tree (spec 084 §8); a placeholder gets it once it becomes a person.
+        if (!isPlaceholder) person.addedAt = new Date().toISOString();
 
         this.data.persons[person.id] = person;
         this.commitMutation(strings.undo.addPerson(auditPersonName(person)));
@@ -2094,8 +3475,8 @@ class DataManagerClass {
         if (this.isPersonLocked(id)) {
             if (updates.isLocked !== undefined) {
                 this.commitMutation(strings.undo.editPerson(auditPersonName(person)));
-            } else {
-                this.pendingBefore = null;
+            } else if (!this.batchActive) {
+                this.pendingBefore = null;   // inside a batch the snapshot is the batch's
             }
             return person;
         }
@@ -2137,6 +3518,9 @@ class DataManagerClass {
         if (updates.question !== undefined && (updates.question || undefined) !== person.question) diff(strings.labels.question, person.question, updates.question);
 
         const lastNameBefore = person.lastName ?? '';
+        const firstNameBefore = person.firstName;
+        const marriedBefore = person.marriedSurname?.trim() ?? '';
+        const marriedFirstBefore = person.marriedFirstName?.trim() ?? '';
         if (updates.firstName !== undefined) person.firstName = updates.firstName;
         if (updates.lastName !== undefined) person.lastName = updates.lastName;
         // A placeholder that got a real name — first OR last — is a person now
@@ -2149,6 +3533,7 @@ class DataManagerClass {
             if ((first && first !== '?') || (last && person.lastName !== lastNameBefore)) {
                 person.isPlaceholder = false;
                 if (first === '?') person.firstName = '';
+                if (!person.addedAt) person.addedAt = new Date().toISOString();
             }
         }
         if (updates.gender !== undefined) person.gender = updates.gender;
@@ -2160,6 +3545,9 @@ class DataManagerClass {
         }
         if (primaryAfter) person.primaryName = primaryAfter;
         else delete person.primaryName;
+        // The married name's own given names go with its surname, and give way
+        // to a given name edited here (the editor shows only that one).
+        if (!person.marriedSurname || (updates.firstName !== undefined && updates.firstName !== firstNameBefore)) delete person.marriedFirstName;
         // The married-surname suggestion hidden in the editor (app-local, no
         // audit line: it is not a fact about the person).
         if (updates.dismissedMarriedSuggestion !== undefined) {
@@ -2184,10 +3572,42 @@ class DataManagerClass {
             person.refn = updates.refn || undefined;
         }
         if (updates.question !== undefined) person.question = updates.question || undefined;
+        // The contact (spec 134 K0.10): the addresses as typed, each once; none = no contact.
+        if (updates.emails !== undefined) {
+            const emails = cleanEmails(updates.emails);
+            const was = person.emails ?? [];
+            if ((emails ?? []).join('\n') !== was.join('\n')) diff(strings.labels.emails, was.join(', '), (emails ?? []).join(', '));
+            person.emails = emails;
+        }
         // Empty list means none — do not keep an empty array around.
         if (updates.nameVariants !== undefined) {
             const kept = updates.nameVariants.map(v => v.trim()).filter(Boolean);
             person.nameVariants = kept.length > 0 ? kept : undefined;
+        }
+        // A married surname changed for another one (an earlier marriage's
+        // name made the current one, spec 010 K4.2) keeps the one it replaces
+        // as another spelling of the name: nothing the research has is lost.
+        // The one chosen leaves the spellings: the field holds it now.
+        const marriedNow = person.marriedSurname?.trim() ?? '';
+        if (marriedNow && surnameKey(marriedBefore) !== surnameKey(marriedNow)) {
+            // Given names of the married name went with the one replaced.
+            if (marriedBefore) delete person.marriedFirstName;
+            const key = (v: string): string => v.replace(/\s+/g, ' ').trim().normalize('NFC').toLocaleLowerCase();
+            const chosen = key(`${person.marriedFirstName?.trim() || person.firstName || ''} ${marriedNow}`);
+            let variants = (person.nameVariants ?? []).filter(v => key(v) !== chosen);
+            const spelled = `${marriedFirstBefore || firstNameBefore || ''} ${marriedBefore}`.replace(/\s+/g, ' ').trim();
+            if (marriedBefore && !variants.some(v => key(v) === key(spelled))) variants = [...variants, spelled];
+            person.nameVariants = variants.length > 0 ? variants : undefined;
+        }
+        // The research's status of the married name belongs to the value its file
+        // gave (066 K6.3): that name written otherwise here (its surname, or the
+        // given names it is written with), or taken away, ends it, as a change of
+        // a value ends its confirmation.
+        if (person.marriedNameStatus) {
+            const marriedName = (first: string | undefined, surname: string): string => `${first ?? ''}\u001f${surname}`;
+            const was = marriedName(marriedFirstBefore || firstNameBefore, marriedBefore);
+            const now = marriedName(person.marriedFirstName?.trim() || person.firstName, marriedNow);
+            if (!marriedNow || now !== was) delete person.marriedNameStatus;
         }
         // The narrative: an empty text means there is none.
         if ('story' in updates) {
@@ -2195,10 +3615,28 @@ class DataManagerClass {
         }
         // isDeceased is tri-state (true / false / undefined); apply verbatim when provided.
         if ('isDeceased' in updates) person.isDeceased = updates.isDeceased;
-        if ('photo' in updates) person.photo = updates.photo || undefined;
+        if ('photo' in updates) {
+            const photo = updates.photo || undefined;
+            // The date from the file belongs to the picture it came with, and
+            // so does the original it was cut from (spec 107): a new or
+            // removed portrait drops it unless it comes with its own.
+            if (photo !== person.photo) {
+                delete person.photoDate;
+                if (!('photoSource' in updates)) delete person.photoSource;
+            }
+            person.photo = photo;
+            if (!photo) delete person.photoSource;
+        }
+        if ('photoSource' in updates) {
+            // The original of the portrait from the crop editor: only a
+            // well-formed one beside a portrait (a load drops one whose
+            // attachment or union photo is gone, see cleanPortraitSources).
+            if (person.photo && isPortraitSourceShape(updates.photoSource)) person.photoSource = structuredClone(updates.photoSource);
+            else delete person.photoSource;
+        }
 
         if (JSON.stringify(person) === personBefore) {
-            this.pendingBefore = null;   // nothing changed — no undo step, no toast
+            if (!this.batchActive) this.pendingBefore = null;   // nothing changed — no undo step, no toast (inside a batch the snapshot is the batch's)
             return person;
         }
         this.commitMutation(strings.undo.editPerson(auditPersonName(person)));
@@ -2235,6 +3673,13 @@ class DataManagerClass {
         return newEvent;
     }
 
+    /**
+     * Change a person's event. A shared event (spec 085 §4, "edit from
+     * anywhere") takes the common fields given (type, date, place, house,
+     * note, sources, citations) into every copy and the rest (age, role,
+     * participants…) into this copy alone, as one undo step; refused when a
+     * copy's person is locked or the type cannot be shared.
+     */
     updateLifeEvent(personId: PersonId, eventId: string, updates: Partial<Omit<LifeEvent, 'id'>>): boolean {
         const person = this.data.persons[personId];
         if (!person?.events) return false;
@@ -2245,12 +3690,29 @@ class DataManagerClass {
         if (nextType === 'birth' || nextType === 'death') return false;
         const nextLabel = updates.customLabel ?? ev.customLabel;
         if (nextType === 'custom' && !nextLabel?.trim()) return false;
+        const others = ev.shareId ? shareCopiesOf(this.data, ev.shareId).filter(c => c.event !== ev) : [];
+        if (others.length > 0) {
+            if (!eventIsShareable(nextType)) return false;
+            if (others.some(c => this.isPersonLocked(c.personId))) return false;
+        }
 
         this.beginMutation();
+        if (others.length > 0) {
+            const common: SharedEventCommon = {};
+            for (const f of SHARED_EVENT_COMMON_FIELDS) {
+                if (f in updates) (common as Record<string, unknown>)[f] = updates[f];
+            }
+            for (const c of others) {
+                applyEventFields(c.event, common);
+                cleanCitationMain(c.event, ['sourceIds']);
+            }
+        }
         Object.assign(ev, updates);
         // An explicit undefined means "field emptied" — drop the key, or the
         // old value would survive the save (Object.assign never removes keys).
         dropUndefinedKeys(ev);
+        // A main citation of a source no longer cited goes.
+        cleanCitationMain(ev, ['sourceIds']);
         // An empty participants array means "all participants removed" — drop the
         // property so exported JSON stays clean (Object.assign would keep []).
         if (Array.isArray(updates.participants) && updates.participants.length === 0) {
@@ -2265,13 +3727,403 @@ class DataManagerClass {
         const person = this.data.persons[personId];
         if (!person?.events) return false;
         if (this.isPersonLocked(personId)) return false;
-        if (!person.events.some(e => e.id === eventId)) return false;
+        const gone = person.events.find(e => e.id === eventId);
+        if (!gone) return false;
 
         this.beginMutation();
         person.events = person.events.filter(e => e.id !== eventId);
         if (person.events.length === 0) delete person.events;
+        // The last other copy of a shared event is an ordinary event again (spec 085 §3).
+        if (gone.shareId) tidyShares(this.data, [gone.shareId]);
         this.commitMutation(strings.undo.removeEvent(auditPersonName(person)));
         AuditLogManager.log(this.currentTreeId, 'event.remove', strings.auditLog.removedEvent(auditPersonName(person)));
+        return true;
+    }
+
+    // ==================== SHARED EVENTS (spec 085) ====================
+
+    private sharedIndexCache: { data: StromData; revision: number; index: SharedEventIndex } | null = null;
+
+    /**
+     * The index of shared events and linked participants of the open tree
+     * (src/shared-events.ts), built once per state of the data: when the
+     * tree is read or changed, never per drawing.
+     */
+    getSharedEventIndex(): SharedEventIndex {
+        const c = this.sharedIndexCache;
+        if (c && c.data === this.data && c.revision === this.revision) return c.index;
+        const index = buildSharedEventIndex(this.data);
+        this.sharedIndexCache = { data: this.data, revision: this.revision, index };
+        return index;
+    }
+
+    private nameIndexCache: { data: StromData; revision: number; index: PersonNameIndex } | null = null;
+
+    /** The tree's persons by their folded names (src/participant-match.ts), built once per state of the data. */
+    getPersonNameIndex(): PersonNameIndex {
+        const c = this.nameIndexCache;
+        if (c && c.data === this.data && c.revision === this.revision) return c.index;
+        const index = buildPersonNameIndex(this.data);
+        this.nameIndexCache = { data: this.data, revision: this.revision, index };
+        return index;
+    }
+
+    /** A new share id no event of the open tree carries (`[A-Za-z0-9]{8}`, opaque). */
+    newShareId(): string {
+        return newShareIdFor(this.data);
+    }
+
+    /**
+     * Add a new event to a person's life shared at once with others (spec 085
+     * §1): the event and every copy saveSharedEvent makes of it in ONE undo
+     * step, or nothing at all when that edit is refused (no ordinary event is
+     * left behind).
+     */
+    addSharedEvent(personId: PersonId, event: Omit<LifeEvent, 'id'>, edit: SharedEventEdit): { event: LifeEvent; result: SharedEventSaveResult } | null {
+        const person = this.data.persons[personId];
+        if (!person || this.isReadOnly() || this.isPersonLocked(personId)) return null;
+        this.beginBatch();
+        const newEvent: LifeEvent = { ...event, id: generateLifeEventId() };
+        let result: SharedEventSaveResult | null = null;
+        try {
+            // Into the life without a step of its own: saveSharedEvent records
+            // the one step (from the batch's state before the event) or nothing.
+            (person.events ??= []).push(newEvent);
+            result = this.saveSharedEvent(personId, newEvent.id, edit);
+        } finally {
+            if (!result) {
+                person.events = (person.events ?? []).filter(e => e !== newEvent);
+                if (person.events.length === 0) delete person.events;
+            }
+            this.commitBatch(null, false);
+        }
+        if (!result) return null;
+        AuditLogManager.log(this.currentTreeId, 'event.add', strings.auditLog.addedEvent(auditPersonName(person)));
+        return { event: newEvent, result };
+    }
+
+    /** A person's events shared with others (type, year, the other persons): the delete confirmation lists them. */
+    personSharedEvents(personId: PersonId): PersonSharedEvent[] {
+        return personSharedEvents(this.data, this.getSharedEventIndex(), personId);
+    }
+
+    /** The copies an event stands for: every copy of its share, else itself. */
+    private eventCopies(personId: PersonId, eventId: string): { personId: PersonId; event: LifeEvent }[] | null {
+        const ev = this.data.persons[personId]?.events?.find(e => e.id === eventId);
+        if (!ev) return null;
+        return ev.shareId ? shareCopiesOf(this.data, ev.shareId) : [{ personId, event: ev }];
+    }
+
+    /** Take copies out of the persons' events (by identity). */
+    private dropEventCopies(copies: readonly { personId: PersonId; event: LifeEvent }[]): void {
+        for (const c of copies) {
+            const person = this.data.persons[c.personId];
+            if (!person?.events) continue;
+            person.events = person.events.filter(e => e !== c.event);
+            if (person.events.length === 0) delete person.events;
+        }
+    }
+
+    /**
+     * Save an event edited with the persons it is shared with (spec 085 §1,
+     * §3), as ONE undo step. `common` goes to every copy kept (only the
+     * fields given: a field another copy has otherwise is not overwritten
+     * unless given); `own` to each person's copy (age, role…). Each person of
+     * `add` gets a new copy (a new event id, no research status, no origin:
+     * entered by hand) with the common fields as the edited copy has them;
+     * the copy of each person of `remove` is deleted; the copy of each person
+     * of `separate` loses the share and keeps its values from before this
+     * edit. A person of `add` who has the same event of their own already
+     * (ownSameEvent, spec 085 K1.6 a) gets no new copy: that record joins
+     * the share with its own common fields (a difference stays until Unify,
+     * only a house written at some records alone reaches the others) and the
+     * values `own` gives written to it (an empty one keeps the record's). An event not shared yet gets a new share id when a person is
+     * added; a share left with one copy is gone (an ordinary event).
+     *
+     * Refused (null): no such event, a birth or death, a custom event without
+     * a label, a type that cannot be shared for two copies or more, a locked
+     * person among those it would change.
+     */
+    saveSharedEvent(viewerPersonId: PersonId, eventId: string, edit: SharedEventEdit): SharedEventSaveResult | null {
+        const viewer = this.data.persons[viewerPersonId];
+        const group = this.eventCopies(viewerPersonId, eventId);
+        if (!viewer || !group) return null;
+        const viewerCopy = group.find(c => c.personId === viewerPersonId && c.event.id === eventId)!;
+        const removeSet = new Set(edit.remove ?? []);
+        const separateSet = new Set((edit.separate ?? []).filter(pid => !removeSet.has(pid)));
+        const removed = group.filter(c => removeSet.has(c.personId));
+        const separated = group.filter(c => separateSet.has(c.personId));
+        const kept = group.filter(c => !removeSet.has(c.personId) && !separateSet.has(c.personId));
+        const inGroup = new Set(group.map(c => c.personId));
+        const added: PersonId[] = [];
+        for (const pid of edit.add ?? []) {
+            if (!this.data.persons[pid] || inGroup.has(pid) || removeSet.has(pid) || added.includes(pid)) continue;
+            added.push(pid);
+        }
+
+        const nextType = edit.common.type ?? viewerCopy.event.type;
+        if (nextType === 'birth' || nextType === 'death') return null;
+        const nextLabel = 'customLabel' in edit.common ? edit.common.customLabel : viewerCopy.event.customLabel;
+        if (nextType === 'custom' && !nextLabel?.trim()) return null;
+        if (kept.length + added.length >= 2 && !eventIsShareable(nextType)) return null;
+        const touched = new Set<PersonId>([...group.map(c => c.personId), ...added]);
+        for (const pid of touched) if (this.isPersonLocked(pid)) return null;
+
+        this.beginMutation();
+        this.dropEventCopies(removed);
+        for (const c of separated) {
+            delete c.event.shareId;
+            delete c.event.shareRole;
+        }
+        for (const c of kept) {
+            applyEventFields(c.event, edit.common);
+            const own = edit.own?.get(c.personId);
+            if (own) applyEventFields(c.event, own);
+        }
+        const base = kept.find(c => c === viewerCopy) ?? kept[0];
+        const common = base ? commonFieldsOf(base.event) : { ...commonFieldsOf(viewerCopy.event), ...edit.common };
+        const final: { personId: PersonId; event: LifeEvent }[] = [...kept];
+        const attached: PersonId[] = [];
+        const sameAs: SameEventFields = { ...common, type: nextType };
+        for (const pid of added) {
+            const person = this.data.persons[pid];
+            const own = edit.own?.get(pid);
+            // K1.6 a: the same event already in their life joins (its common
+            // fields stay as they are: a difference is for Unify), no new copy;
+            // its own fields (age, role…) stay unless the edit gives a value.
+            const same = ownSameEvent(person, sameAs);
+            if (same) {
+                if (own) applyEventFields(same, Object.fromEntries(Object.entries(own).filter(([, v]) => v !== undefined)));
+                final.push({ personId: pid, event: same });
+                attached.push(pid);
+                continue;
+            }
+            const event: LifeEvent = { id: generateLifeEventId(), type: nextType };
+            applyEventFields(event, common);
+            if (own) applyEventFields(event, own);
+            (person.events ??= []).push(event);
+            final.push({ personId: pid, event });
+        }
+        // A house written at some of the joined records only reaches the others (as a person merge does).
+        if (attached.length > 0) fillSameEventAddress(final.map(c => c.event));
+        let shareId: string | null = null;
+        if (final.length >= 2) {
+            shareId = viewerCopy.event.shareId ?? final.find(c => c.event.shareId)?.event.shareId ?? newShareIdFor(this.data);
+            for (const c of final) c.event.shareId = shareId;
+        } else {
+            for (const c of final) {
+                delete c.event.shareId;
+                delete c.event.shareRole;
+            }
+        }
+        this.commitMutation(strings.undo.editEvent(auditPersonName(viewer)));
+        AuditLogManager.log(this.currentTreeId, 'event.update', strings.auditLog.updatedEvent(auditPersonName(viewer)));
+        const personIds: PersonId[] = [];
+        for (const c of final) if (!personIds.includes(c.personId)) personIds.push(c.personId);
+        return { shareId, personIds, attached };
+    }
+
+    /**
+     * Join an event recorded separately at several persons (Data quality,
+     * spec 085 K1.6 b): the group of findSeparateSameEvents with this key, as
+     * the tree has it now, becomes one shared event — its records get one
+     * share id (the share there already, else a new one), each keeping its
+     * age and own fields; common fields that differ stay for Unify, only a
+     * house written at some records alone reaches the others. One undo step
+     * (saveSharedEvent). Null: no such group now, or the save was refused (a
+     * locked person).
+     */
+    joinSeparateSameEvent(key: string): SharedEventSaveResult | null {
+        const group = findSeparateSameEvents(this.data).find(g => g.key === key);
+        if (!group) return null;
+        return this.saveSharedEvent(group.target.personId, group.target.event.id, {
+            common: {}, add: group.records.map(r => r.personId),
+        });
+    }
+
+    /**
+     * Take a person's copy out of its shared event (spec 085 §3 "Separate"):
+     * it stays the person's ordinary event, with `ownEdits` (the editor's
+     * unsaved changes) written to it alone. A share left with one copy is
+     * gone. One undo step; false when there is no such event or the person
+     * is locked.
+     */
+    separateFromShared(personId: PersonId, eventId: string, ownEdits?: Partial<Omit<LifeEvent, 'id' | 'shareId'>>): boolean {
+        const person = this.data.persons[personId];
+        const ev = person?.events?.find(e => e.id === eventId);
+        if (!person || !ev || this.isPersonLocked(personId)) return false;
+        const nextType = ownEdits?.type ?? ev.type;
+        if (nextType === 'birth' || nextType === 'death') return false;
+        const nextLabel = ownEdits && 'customLabel' in ownEdits ? ownEdits.customLabel : ev.customLabel;
+        if (nextType === 'custom' && !nextLabel?.trim()) return false;
+        const shareId = ev.shareId;
+        this.beginMutation();
+        delete ev.shareId;
+        delete ev.shareRole;
+        if (ownEdits) applyEventFields(ev, ownEdits);
+        if (shareId) tidyShares(this.data, [shareId]);
+        this.commitMutation(strings.undo.editEvent(auditPersonName(person)));
+        AuditLogManager.log(this.currentTreeId, 'event.update', strings.auditLog.updatedEvent(auditPersonName(person)));
+        return true;
+    }
+
+    /**
+     * Delete a person's copy of a shared event (spec 085 §3 "Remove"); the
+     * other copies stay as they are, a share left with one copy is gone.
+     * One undo step.
+     */
+    removeFromShared(personId: PersonId, eventId: string): boolean {
+        const person = this.data.persons[personId];
+        const ev = person?.events?.find(e => e.id === eventId);
+        if (!person || !ev || this.isPersonLocked(personId)) return false;
+        const shareId = ev.shareId;
+        this.beginMutation();
+        this.dropEventCopies([{ personId, event: ev }]);
+        if (shareId) tidyShares(this.data, [shareId]);
+        this.commitMutation(strings.undo.removeEvent(auditPersonName(person)));
+        AuditLogManager.log(this.currentTreeId, 'event.remove', strings.auditLog.removedEvent(auditPersonName(person)));
+        return true;
+    }
+
+    /** Delete every copy of a shared event (spec 085 §3 "Delete for all"); one undo step, the number of copies deleted. */
+    deleteSharedForAll(shareId: string): number {
+        const copies = shareCopiesOf(this.data, shareId);
+        if (copies.length === 0 || copies.some(c => this.isPersonLocked(c.personId))) return 0;
+        const first = this.data.persons[copies[0].personId];
+        this.beginMutation();
+        this.dropEventCopies(copies);
+        this.commitMutation(strings.undo.removeEvent(auditPersonName(first)));
+        AuditLogManager.log(this.currentTreeId, 'event.remove', strings.auditLog.removedEvent(auditPersonName(first)));
+        return copies.length;
+    }
+
+    /**
+     * Make the copies of a shared event the same again (spec 085 §4
+     * "Unify"): `values` (the common fields chosen) are written to every
+     * copy. One undo step; the number of copies, 0 when refused.
+     */
+    unifySharedCopies(shareId: string, values: SharedEventCommon): number {
+        const copies = shareCopiesOf(this.data, shareId);
+        if (copies.length === 0 || copies.some(c => this.isPersonLocked(c.personId))) return 0;
+        if (values.type !== undefined && (values.type === 'birth' || values.type === 'death' || !eventIsShareable(values.type))) return 0;
+        const first = this.data.persons[copies[0].personId];
+        this.beginMutation();
+        for (const c of copies) {
+            applyEventFields(c.event, values);
+            cleanCitationMain(c.event, ['sourceIds']);
+        }
+        this.commitMutation(strings.undo.editEvent(auditPersonName(first)));
+        AuditLogManager.log(this.currentTreeId, 'event.update', strings.auditLog.updatedEvent(auditPersonName(first)));
+        return copies.length;
+    }
+
+    /**
+     * Take the copies of these persons out of a shared event (spec 085 §4
+     * "Separate copies"): each stays its person's ordinary event as it is;
+     * a share left with one copy is gone. One undo step; the number of
+     * copies separated.
+     */
+    separateCopies(shareId: string, personIds: readonly PersonId[]): number {
+        const ids = new Set(personIds);
+        const copies = shareCopiesOf(this.data, shareId).filter(c => ids.has(c.personId));
+        if (copies.length === 0 || copies.some(c => this.isPersonLocked(c.personId))) return 0;
+        const first = this.data.persons[copies[0].personId];
+        this.beginMutation();
+        for (const c of copies) {
+            delete c.event.shareId;
+            delete c.event.shareRole;
+        }
+        tidyShares(this.data, [shareId]);
+        this.commitMutation(strings.undo.editEvent(auditPersonName(first)));
+        AuditLogManager.log(this.currentTreeId, 'event.update', strings.auditLog.updatedEvent(auditPersonName(first)));
+        return copies.length;
+    }
+
+    /**
+     * Write one common field of a person's event (a Table cell, a quick
+     * edit): to every copy when it is shared, else to that event alone. One
+     * undo step; the number of copies written, 0 when refused (a type that
+     * cannot be shared for a shared event, a custom event without a label…).
+     */
+    updateSharedCommonField<F extends SharedEventCommonField>(personId: PersonId, eventId: string, field: F, value: LifeEvent[F] | undefined): number {
+        const person = this.data.persons[personId];
+        const copies = this.eventCopies(personId, eventId);
+        if (!person || !copies) return 0;
+        if (copies.some(c => this.isPersonLocked(c.personId))) return 0;
+        const ev = copies.find(c => c.personId === personId && c.event.id === eventId)!.event;
+        const nextType = field === 'type' ? value as LifeEvent['type'] | undefined : ev.type;
+        if (!nextType || nextType === 'birth' || nextType === 'death') return 0;
+        if (copies.length >= 2 && !eventIsShareable(nextType)) return 0;
+        const nextLabel = field === 'customLabel' ? value as string | undefined : ev.customLabel;
+        if (nextType === 'custom' && !nextLabel?.trim()) return 0;
+        this.beginMutation();
+        for (const c of copies) {
+            applyEventFields(c.event, { [field]: value } as SharedEventCommon);
+            cleanCitationMain(c.event, ['sourceIds']);
+        }
+        this.commitMutation(strings.undo.editEvent(auditPersonName(person)));
+        AuditLogManager.log(this.currentTreeId, 'event.update', strings.auditLog.updatedEvent(auditPersonName(person)));
+        return copies.length;
+    }
+
+    // ==================== FACT CONFIRMATION (spec 065) ====================
+
+    /** The person or couple a fact belongs to, with its name for the undo label and the audit log. */
+    private confirmTarget(target: FactTarget): { holder: FactHolder; name: string; locked: boolean } | null {
+        if ('personId' in target) {
+            const person = this.data.persons[target.personId];
+            if (!person) return null;
+            return { holder: person, name: auditPersonName(person), locked: this.isPersonLocked(target.personId) };
+        }
+        const ps = this.data.partnerships[target.partnershipId];
+        if (!ps) return null;
+        const name = `${auditPersonName(this.data.persons[ps.person1Id])} & ${auditPersonName(this.data.persons[ps.person2Id])}`;
+        return { holder: ps, name, locked: this.isTreeLocked() };
+    }
+
+    /**
+     * "Verified from the scan": a person confirms a fact by hand. It holds
+     * while the fact keeps its current value (a later change ends it). Only a
+     * fact with a value; false when nothing changed (already confirmed so).
+     */
+    confirmFact(target: FactTarget, fact: string, at: string = localIsoDay()): boolean {
+        const t = this.confirmTarget(target);
+        if (!t || t.locked || !/^\d{4}-\d{2}-\d{2}$/.test(at)) return false;
+        if (!factsOf(t.holder).includes(fact)) return false;
+        const value = factValueSignature(t.holder, fact);
+        if (!value) return false;
+        const now = factConfirmation(t.holder, fact);
+        if (now && now.at === at && now.value === value) return false;
+
+        this.beginMutation();
+        (t.holder.confirmed ??= {})[fact] = { at, value };
+        this.commitMutation(strings.undo.confirmFact(t.name));
+        AuditLogManager.log(this.currentTreeId, 'fact.confirm', strings.auditLog.confirmedFact(t.name));
+        return true;
+    }
+
+    /**
+     * "Take back" the confirmation of a fact: a hand confirmation of the app
+     * (also one no longer valid) goes; else the research's confirmation, while
+     * valid (its value unchanged here), is taken back here
+     * (FactConfirmation.withdrawn), so the fact goes to the research without
+     * it. False when there is nothing to take back.
+     */
+    unconfirmFact(target: FactTarget, fact: string): boolean {
+        const t = this.confirmTarget(target);
+        if (!t || t.locked) return false;
+        const own = t.holder.confirmed?.[fact];
+        const ownLive = !!own && !own.withdrawn;
+        const research = researchConfirmation(t.holder, fact);
+        const takeBackResearch = !ownLive && !!research && !researchConfirmationWithdrawn(t.holder, fact);
+        if (!ownLive && !takeBackResearch) return false;
+
+        this.beginMutation();
+        if (takeBackResearch) (t.holder.confirmed ??= {})[fact] = { at: research!, withdrawn: true };
+        else delete t.holder.confirmed![fact];
+        if (t.holder.confirmed && Object.keys(t.holder.confirmed).length === 0) delete t.holder.confirmed;
+        this.commitMutation(strings.undo.unconfirmFact(t.name));
+        AuditLogManager.log(this.currentTreeId, 'fact.unconfirm', strings.auditLog.unconfirmedFact(t.name));
         return true;
     }
 
@@ -2298,12 +4150,34 @@ class DataManagerClass {
         if (updates.title !== undefined && !updates.title.trim()) return false;
 
         this.beginMutation();
+        // An image changed by hand is no longer the one the research found from its scans.
+        if ('image' in updates && (updates.image ?? '').trim() !== (src.image ?? '').trim()) updates = { ...updates, imageDerived: undefined };
         Object.assign(src, updates);
         // Explicit undefined = field emptied (see updateLifeEvent).
         dropUndefinedKeys(src);
         this.commitMutation(strings.undo.editSource(src.title));
         AuditLogManager.log(this.currentTreeId, 'source.update', strings.auditLog.updatedSource(src.title));
         return true;
+    }
+
+    /**
+     * Split the older locations of several sources into their fields (spec 075 §5):
+     * each source replaced by its new form (same id), ONE undo step marked as the
+     * split (its dialog offers to undo it while it is the last step), no Undo toast
+     * of its own (the split's toast has one). Returns the undo step's mark, or null
+     * when nothing changed.
+     */
+    splitSourcePlaces(next: readonly Source[]): UndoMark | null {
+        if (this.isTreeLocked() || this.isReadOnly()) return null;
+        const sources = this.data.sources;
+        const changed = next.filter(s => sources?.[s.id]);
+        if (!sources || changed.length === 0) return null;
+        this.beginMutation();
+        for (const s of changed) sources[s.id] = { ...s };
+        const mark: UndoMark = { kind: 'sourcesSplit', at: Date.now(), count: changed.length };
+        this.commitMutation(strings.undo.splitSources(changed.length), true, mark);
+        AuditLogManager.log(this.currentTreeId, 'source.update', strings.auditLog.splitSources(changed.length));
+        return mark;
     }
 
     /** Remove a source and cascade-delete every citation of it (persons + events). */
@@ -2315,6 +4189,8 @@ class DataManagerClass {
         this.beginMutation();
         delete this.data.sources![sourceId];
         if (Object.keys(this.data.sources!).length === 0) delete this.data.sources;
+        // A file that was the source's document stays where else it is (a person's attachment).
+        dropMediaPlaces(this.data, place => 'sourceId' in place && place.sourceId === sourceId);
         for (const person of Object.values(this.data.persons)) {
             for (const field of PERSON_CITATION_FIELDS) {
                 const ids = person[field];
@@ -2323,22 +4199,30 @@ class DataManagerClass {
                 if (kept.length > 0) person[field] = kept;
                 else delete person[field];
             }
+            cleanCitationQuay(person, PERSON_CITATION_FIELDS);
             for (const ev of person.events ?? []) {
                 if (ev.sourceIds) {
                     ev.sourceIds = ev.sourceIds.filter(id => id !== sourceId);
                     if (ev.sourceIds.length === 0) delete ev.sourceIds;
                 }
+                cleanCitationQuay(ev, ['sourceIds']);
             }
-            for (const att of person.attachments ?? []) {
-                if (att.sourceId === sourceId) delete att.sourceId;
-            }
+            rewriteStorySources(person.story, ids => ids.filter(id => id !== sourceId));
         }
         for (const partnership of Object.values(this.data.partnerships)) {
-            for (const holder of [partnership, ...(partnership.events ?? [])]) {
+            for (const field of PARTNERSHIP_CITATION_FIELDS) {
+                const kept = partnership[field]?.filter(id => id !== sourceId);
+                if (kept?.length) partnership[field] = kept;
+                else delete partnership[field];
+            }
+            cleanCitationQuay(partnership, PARTNERSHIP_CITATION_FIELDS);
+            for (const holder of partnership.events ?? []) {
                 if (!holder.sourceIds) continue;
                 holder.sourceIds = holder.sourceIds.filter(id => id !== sourceId);
                 if (holder.sourceIds.length === 0) delete holder.sourceIds;
+                cleanCitationQuay(holder, ['sourceIds']);
             }
+            rewriteStorySources(partnership.story, ids => ids.filter(id => id !== sourceId));
         }
         this.commitMutation(strings.undo.removeSource(src.title));
         AuditLogManager.log(this.currentTreeId, 'source.remove', strings.auditLog.removedSource(src.title));
@@ -2364,6 +4248,9 @@ class DataManagerClass {
             if (partnership.sourceIds?.includes(sourceId)) {
                 out.push({ kind: 'partnership', partnershipId: partnership.id });
             }
+            if (partnership.divorceSourceIds?.includes(sourceId)) {
+                out.push({ kind: 'partnership', partnershipId: partnership.id, fact: 'divorce' });
+            }
             for (const ev of partnership.events ?? []) {
                 if (ev.sourceIds?.includes(sourceId)) {
                     out.push({ kind: 'coupleEvent', partnershipId: partnership.id, eventId: ev.id });
@@ -2382,10 +4269,12 @@ class DataManagerClass {
         for (const person of Object.values(this.data.persons)) {
             for (const field of PERSON_CITATION_FIELDS) add(person[field]);
             for (const ev of person.events ?? []) add(ev.sourceIds);
+            add(storySourceIds(person.story));
         }
         for (const partnership of Object.values(this.data.partnerships)) {
-            add(partnership.sourceIds);
+            for (const field of PARTNERSHIP_CITATION_FIELDS) add(partnership[field]);
             for (const ev of partnership.events ?? []) add(ev.sourceIds);
+            add(storySourceIds(partnership.story));
         }
         return counts;
     }
@@ -2397,12 +4286,14 @@ class DataManagerClass {
             for (const ev of person.events ?? []) {
                 if (ev.sourceIds?.includes(sourceId)) count++;
             }
+            if (storySourceIds(person.story).includes(sourceId)) count++;
         }
         for (const partnership of Object.values(this.data.partnerships)) {
-            if (partnership.sourceIds?.includes(sourceId)) count++;
+            for (const field of PARTNERSHIP_CITATION_FIELDS) if (partnership[field]?.includes(sourceId)) count++;
             for (const ev of partnership.events ?? []) {
                 if (ev.sourceIds?.includes(sourceId)) count++;
             }
+            if (storySourceIds(partnership.story).includes(sourceId)) count++;
         }
         return count;
     }
@@ -2423,7 +4314,7 @@ class DataManagerClass {
     }
 
     /** Remove a citation of `sourceId` from a person (or from their birth / death). */
-    uncitePerson(personId: PersonId, sourceId: string, fact?: CitedFact): boolean {
+    uncitePerson(personId: PersonId, sourceId: string, fact?: CitedFact, toast?: MutationToast): boolean {
         const person = this.data.persons[personId];
         const field = personCitationField(fact);
         if (!person?.[field]?.includes(sourceId)) return false;
@@ -2433,39 +4324,87 @@ class DataManagerClass {
         const kept = person[field]!.filter(id => id !== sourceId);
         if (kept.length > 0) person[field] = kept;
         else delete person[field];
-        this.commitMutation(strings.undo.uncite(auditPersonName(person)));
+        // The citation's own QUAY and its being the main one go with it.
+        cleanCitationQuay(person, PERSON_CITATION_FIELDS);
+        this.commitMutation(strings.undo.uncite(auditPersonName(person)), false, undefined, toast);
         AuditLogManager.log(this.currentTreeId, 'source.uncite', strings.auditLog.uncitedSource(auditPersonName(person)));
         return true;
     }
 
-    /** Add a citation of `sourceId` on a partnership (marriage record etc.). */
-    citePartnership(partnershipId: PartnershipId, sourceId: string): boolean {
+    /** Add a citation of `sourceId` on a partnership (marriage record etc.), or on its divorce. */
+    citePartnership(partnershipId: PartnershipId, sourceId: string, fact?: 'divorce'): boolean {
         const partnership = this.data.partnerships[partnershipId];
         if (!partnership || !this.data.sources?.[sourceId]) return false;
         if (this.isTreeLocked()) return false;
-        if (partnership.sourceIds?.includes(sourceId)) return false;
+        const field = fact === 'divorce' ? 'divorceSourceIds' : 'sourceIds';
+        if (partnership[field]?.includes(sourceId)) return false;
 
         this.beginMutation();
-        if (!partnership.sourceIds) partnership.sourceIds = [];
-        partnership.sourceIds.push(sourceId);
+        partnership[field] = [...(partnership[field] ?? []), sourceId];
         const names = this.partnershipNames(partnership);
         this.commitMutation(strings.undo.cite(names));
         AuditLogManager.log(this.currentTreeId, 'source.cite', strings.auditLog.citedSource(names));
         return true;
     }
 
-    /** Remove a citation of `sourceId` from a partnership. */
-    uncitePartnership(partnershipId: PartnershipId, sourceId: string): boolean {
+    /** Remove a citation of `sourceId` from a partnership (or from its divorce). */
+    uncitePartnership(partnershipId: PartnershipId, sourceId: string, fact?: 'divorce', toast?: MutationToast): boolean {
         const partnership = this.data.partnerships[partnershipId];
-        if (!partnership?.sourceIds?.includes(sourceId)) return false;
+        const field = fact === 'divorce' ? 'divorceSourceIds' : 'sourceIds';
+        if (!partnership?.[field]?.includes(sourceId)) return false;
         if (this.isTreeLocked()) return false;
 
         this.beginMutation();
-        partnership.sourceIds = partnership.sourceIds.filter(id => id !== sourceId);
-        if (partnership.sourceIds.length === 0) delete partnership.sourceIds;
+        const kept = partnership[field]!.filter(id => id !== sourceId);
+        if (kept.length > 0) partnership[field] = kept;
+        else delete partnership[field];
+        cleanCitationQuay(partnership, PARTNERSHIP_CITATION_FIELDS);
         const names = this.partnershipNames(partnership);
-        this.commitMutation(strings.undo.uncite(names));
+        this.commitMutation(strings.undo.uncite(names), false, undefined, toast);
         AuditLogManager.log(this.currentTreeId, 'source.uncite', strings.auditLog.uncitedSource(names));
+        return true;
+    }
+
+    /**
+     * The main citation of a fact (spec 095, data v21): the source id the
+     * fact's list marks as its main citation, if it is still cited there.
+     * Undefined for a person's own citations (no fact) or none marked.
+     */
+    citationMainAt(ref: CitationRef): string | undefined {
+        const info = citationFact(this.data, ref);
+        return info?.isFact ? citationMainOf(info.holder as CitationHolder & Partial<Record<string, string[]>>, info.field) : undefined;
+    }
+
+    /**
+     * Mark a fact's citation of `sourceId` as its main citation, or (null)
+     * take the mark away: one undo step. A fact has at most one main citation
+     * (a new one replaces the old); the stored order of the citations is not
+     * changed. A shared event's main citation is common to its copies (a
+     * locked person's copy is left as it is, as citeEvent). False when
+     * nothing changed or it is refused (a locked person or tree, a source not
+     * cited there, a person's own citations).
+     */
+    setCitationMain(ref: CitationRef, sourceId: string | null, toast?: MutationToast): boolean {
+        const info = citationFact(this.data, ref);
+        if (!info?.isFact) return false;
+        if (sourceId !== null && !info.sourceIds.includes(sourceId)) return false;
+        const now = citationMainOf(info.holder as CitationHolder & Partial<Record<string, string[]>>, info.field);
+        if ((now ?? null) === sourceId) return false;
+        if ('personId' in ref ? this.isPersonLocked(ref.personId) : this.isTreeLocked()) return false;
+
+        this.beginMutation();
+        const holders: CitationHolder[] = [info.holder];
+        if ('personId' in ref && ref.eventId) {
+            for (const c of this.eventCopies(ref.personId, ref.eventId) ?? []) {
+                if (c.event === info.event || this.isPersonLocked(c.personId)) continue;
+                if (sourceId !== null && !c.event.sourceIds?.includes(sourceId)) continue;
+                holders.push(c.event);
+            }
+        }
+        for (const h of holders) putCitationMain(h, info.field, sourceId);
+        const name = info.person ? auditPersonName(info.person) : this.partnershipNames(info.partnership!);
+        const fact = info.label ?? (info.word ? strings.events.typesOf[info.word] : '');
+        this.commitMutation(sourceId !== null ? strings.undo.citeMain(fact, name) : strings.undo.citeMainClear(fact, name), false, undefined, toast);
         return true;
     }
 
@@ -2516,6 +4455,7 @@ class DataManagerClass {
                 ...(p.personId ? { personId: p.personId } : {}),
                 ...(p.name?.trim() ? { name: p.name.trim() } : {}),
                 ...(p.note?.trim() ? { note: p.note.trim() } : {}),
+                ...(!p.personId && p.linkRejected?.length ? { linkRejected: [...p.linkRejected] } : {}),
             }));
         if (JSON.stringify(next) === JSON.stringify(partnership.participants ?? [])) return false;
 
@@ -2527,6 +4467,81 @@ class DataManagerClass {
         this.commitMutation(strings.undo.editPartnership(p1, p2));
         AuditLogManager.log(this.currentTreeId, 'partnership.update',
             strings.auditLog.updatedPartnership(p1, p2));
+        return true;
+    }
+
+    /**
+     * The copies of one participant recorded by name (spec 085 §6): at a
+     * person's event (every copy of a shared event, matched by the
+     * participant's id, else by its role and name), at a couple's event or
+     * among a wedding's witnesses. Null when the event or its holder cannot
+     * be changed (a locked person, a locked tree).
+     */
+    private namedParticipantCopies(ref: ParticipantRef): { parts: EventParticipant[]; undo: string } | null {
+        if (ref.ownerPersonId) {
+            const person = this.data.persons[ref.ownerPersonId];
+            const ev = person?.events?.find(e => e.id === ref.eventId);
+            const part = ev?.participants?.find(p => p.id === ref.participantId);
+            if (!person || !ev || !part || this.isPersonLocked(person.id)) return null;
+            const parts = [part];
+            if (ev.shareId) {
+                const same = (p: EventParticipant): boolean => p.id === part.id
+                    || (!p.personId && p.role === part.role && foldName(p.name ?? '') === foldName(part.name ?? ''));
+                for (const c of shareCopiesOf(this.data, ev.shareId)) {
+                    if (c.event === ev) continue;
+                    if (this.isPersonLocked(c.personId)) return null;
+                    const other = c.event.participants?.find(same);
+                    if (other) parts.push(other);
+                }
+            }
+            return { parts, undo: strings.undo.editEvent(auditPersonName(person)) };
+        }
+        const union = ref.partnershipId ? this.data.partnerships[ref.partnershipId] : undefined;
+        if (!union || this.isTreeLocked()) return null;
+        const list = ref.eventId === MARRIAGE_EVENT_ID ? union.participants : union.events?.find(e => e.id === ref.eventId)?.participants;
+        const part = list?.find(p => p.id === ref.participantId);
+        if (!part) return null;
+        return { parts: [part], undo: ref.eventId === MARRIAGE_EVENT_ID
+            ? strings.undo.editPartnership(auditPersonName(this.data.persons[union.person1Id]), auditPersonName(this.data.persons[union.person2Id]))
+            : strings.undo.editEvent(this.partnershipNames(union)) };
+    }
+
+    /**
+     * Link a participant recorded by name to a person of the tree (spec 085
+     * §6, K1.4): the name as written stays beside the link. One undo step.
+     */
+    linkNamedParticipant(ref: ParticipantRef, personId: PersonId): boolean {
+        if (!this.data.persons[personId]) return false;
+        const found = this.namedParticipantCopies(ref);
+        if (!found || found.parts.every(p => p.personId)) return false;
+        this.beginMutation();
+        for (const part of found.parts) {
+            if (part.personId) continue;
+            part.personId = personId;
+            delete part.linkRejected;
+        }
+        this.commitMutation(found.undo);
+        return true;
+    }
+
+    /**
+     * "Not this person" / "None of them" (spec 085 §6): the participant
+     * recorded by name is not these persons, and they are not offered again.
+     */
+    rejectNamedParticipant(ref: ParticipantRef, personIds: readonly PersonId[]): boolean {
+        const found = this.namedParticipantCopies(ref);
+        if (!found || personIds.length === 0) return false;
+        const add = (part: EventParticipant): boolean => {
+            const next = [...new Set([...(part.linkRejected ?? []), ...personIds])];
+            return next.length !== (part.linkRejected?.length ?? 0);
+        };
+        if (!found.parts.some(p => !p.personId && add(p))) return false;
+        this.beginMutation();
+        for (const part of found.parts) {
+            if (part.personId) continue;
+            part.linkRejected = [...new Set([...(part.linkRejected ?? []), ...personIds])];
+        }
+        this.commitMutation(found.undo);
         return true;
     }
 
@@ -2554,7 +4569,11 @@ class DataManagerClass {
             .join(' & ');
     }
 
-    /** Add a citation of `sourceId` on a person's life event. */
+    /**
+     * Add a citation of `sourceId` on a person's life event. Sources are
+     * common to a shared event (spec 085): every copy of its share gets the
+     * citation (a locked person's copy is left as it is).
+     */
     citeEvent(personId: PersonId, eventId: string, sourceId: string): boolean {
         const person = this.data.persons[personId];
         const ev = person?.events?.find(e => e.id === eventId);
@@ -2563,25 +4582,72 @@ class DataManagerClass {
         if (ev.sourceIds?.includes(sourceId)) return false;
 
         this.beginMutation();
-        if (!ev.sourceIds) ev.sourceIds = [];
-        ev.sourceIds.push(sourceId);
+        for (const c of this.eventCopies(personId, eventId) ?? [{ personId, event: ev }]) {
+            if (c.event !== ev && this.isPersonLocked(c.personId)) continue;
+            if (c.event.sourceIds?.includes(sourceId)) continue;
+            (c.event.sourceIds ??= []).push(sourceId);
+        }
         this.commitMutation(strings.undo.cite(auditPersonName(person)));
         AuditLogManager.log(this.currentTreeId, 'source.cite', strings.auditLog.citedSource(auditPersonName(person)));
         return true;
     }
 
-    /** Remove a citation of `sourceId` from a person's life event. */
-    unciteEvent(personId: PersonId, eventId: string, sourceId: string): boolean {
+    /** Remove a citation of `sourceId` from a person's life event (from every copy of a shared one, as citeEvent). */
+    unciteEvent(personId: PersonId, eventId: string, sourceId: string, toast?: MutationToast): boolean {
         const person = this.data.persons[personId];
         const ev = person?.events?.find(e => e.id === eventId);
         if (!person || !ev?.sourceIds?.includes(sourceId)) return false;
         if (this.isPersonLocked(personId)) return false;
 
         this.beginMutation();
-        ev.sourceIds = ev.sourceIds.filter(id => id !== sourceId);
-        if (ev.sourceIds.length === 0) delete ev.sourceIds;
-        this.commitMutation(strings.undo.uncite(auditPersonName(person)));
+        for (const c of this.eventCopies(personId, eventId) ?? [{ personId, event: ev }]) {
+            if (c.event !== ev && this.isPersonLocked(c.personId)) continue;
+            if (!c.event.sourceIds?.includes(sourceId)) continue;
+            c.event.sourceIds = c.event.sourceIds.filter(id => id !== sourceId);
+            if (c.event.sourceIds.length === 0) delete c.event.sourceIds;
+            cleanCitationQuay(c.event, ['sourceIds']);
+        }
+        this.commitMutation(strings.undo.uncite(auditPersonName(person)), false, undefined, toast);
         AuditLogManager.log(this.currentTreeId, 'source.uncite', strings.auditLog.uncitedSource(auditPersonName(person)));
+        return true;
+    }
+
+    /**
+     * The persons whose copy of a person's event loses the citation of
+     * `sourceId` when unciteEvent removes it (a shared event: every copy
+     * citing it that is not locked; 0 when nothing would be removed).
+     */
+    unciteEventReach(personId: PersonId, eventId: string, sourceId: string): number {
+        const ev = this.data.persons[personId]?.events?.find(e => e.id === eventId);
+        if (!ev?.sourceIds?.includes(sourceId)) return 0;
+        const persons = new Set<PersonId>();
+        for (const c of this.eventCopies(personId, eventId) ?? [{ personId, event: ev }]) {
+            if (c.event !== ev && this.isPersonLocked(c.personId)) continue;
+            if (c.event.sourceIds?.includes(sourceId)) persons.add(c.personId);
+        }
+        return persons.size;
+    }
+
+    /**
+     * Set the quality (QUAY 0–3, undefined: none given) of the citation of
+     * `sourceId` on a person's life event. Citations are common to a shared
+     * event (spec 085): every copy citing the source gets the same quality,
+     * in one undo step (a locked person's copy is left as it is, as citeEvent).
+     */
+    setEventCitationQuality(personId: PersonId, eventId: string, sourceId: string, quay: number | undefined): boolean {
+        const person = this.data.persons[personId];
+        const ev = person?.events?.find(e => e.id === eventId);
+        if (!person || !ev?.sourceIds?.includes(sourceId)) return false;
+        if (this.isPersonLocked(personId)) return false;
+        if (quay !== undefined && !(Number.isInteger(quay) && quay >= 0 && quay <= 3)) return false;
+
+        this.beginMutation();
+        for (const c of this.eventCopies(personId, eventId) ?? [{ personId, event: ev }]) {
+            if (c.event !== ev && this.isPersonLocked(c.personId)) continue;
+            if (!c.event.sourceIds?.includes(sourceId)) continue;
+            setCitationQuality(c.event, 'sourceIds', sourceId, quay, this.data.sources);
+        }
+        this.commitMutation(strings.undo.cite(auditPersonName(person)));
         return true;
     }
 
@@ -2621,6 +4687,7 @@ class DataManagerClass {
         this.beginMutation();
         Object.assign(ev, updates);
         dropUndefinedKeys(ev);
+        cleanCitationMain(ev, ['sourceIds']);
         if (ev.participants?.length === 0) delete ev.participants;
         if (ev.ages && Object.keys(ev.ages).length === 0) delete ev.ages;
         const names = this.partnershipNames(partnership);
@@ -2657,7 +4724,7 @@ class DataManagerClass {
         return true;
     }
 
-    unciteCoupleEvent(partnershipId: PartnershipId, eventId: string, sourceId: string): boolean {
+    unciteCoupleEvent(partnershipId: PartnershipId, eventId: string, sourceId: string, toast?: MutationToast): boolean {
         const partnership = this.data.partnerships[partnershipId];
         const ev = partnership?.events?.find(e => e.id === eventId);
         if (!partnership || !ev?.sourceIds?.includes(sourceId) || this.isTreeLocked()) return false;
@@ -2665,40 +4732,58 @@ class DataManagerClass {
         this.beginMutation();
         ev.sourceIds = ev.sourceIds.filter(id => id !== sourceId);
         if (ev.sourceIds.length === 0) delete ev.sourceIds;
+        cleanCitationQuay(ev, ['sourceIds']);
         const names = this.partnershipNames(partnership);
-        this.commitMutation(strings.undo.uncite(names));
+        this.commitMutation(strings.undo.uncite(names), false, undefined, toast);
         AuditLogManager.log(this.currentTreeId, 'source.uncite', strings.auditLog.uncitedSource(names));
         return true;
     }
 
     // ==================== ATTACHMENTS ====================
 
-    /** Attach a document to a person. Returns the created attachment, or null. */
-    addAttachment(personId: PersonId, attachment: Omit<Attachment, 'id'>): Attachment | null {
+    /**
+     * Attach a document to a person: a new file record with the person's
+     * place (and the source's, `sourceId`: the person's scan of that source).
+     * Returns the created record, or null.
+     */
+    addAttachment(personId: PersonId, attachment: Omit<Attachment, 'id' | 'places'> & { places?: MediaPlace[] }, sourceId?: string): Attachment | null {
         const person = this.data.persons[personId];
         if (!person) return null;
         if (this.isPersonLocked(personId)) return null;
 
         this.beginMutation();
-        const newAttachment: Attachment = { ...attachment, id: generateAttachmentId() };
-        if (!person.attachments) person.attachments = [];
-        person.attachments.push(newAttachment);
+        const places: MediaPlace[] = [{ personId }];
+        if (sourceId && this.data.sources?.[sourceId]) places.push({ sourceId });
+        const newAttachment: Attachment = { ...attachment, id: generateAttachmentId(), places, addedAt: attachment.addedAt ?? new Date().toISOString() };
+        putMedia(this.data, newAttachment);
         this.commitMutation(strings.undo.addAttachment(auditPersonName(person)));
         AuditLogManager.log(this.currentTreeId, 'attachment.add', strings.auditLog.addedAttachment(auditPersonName(person)));
         return newAttachment;
     }
 
+    /**
+     * Take a document off a person: their places go, with the source's place
+     * it came with when the person was its only one; a file left nowhere goes
+     * from the tree (as an attachment did before data v24).
+     */
     removeAttachment(personId: PersonId, attachmentId: string): boolean {
         const person = this.data.persons[personId];
-        if (!person?.attachments?.some(a => a.id === attachmentId)) return false;
+        const att = findMedia(this.data, attachmentId);
+        if (!person || !att?.places.some(p => placePersonId(p) === personId)) return false;
         if (this.isPersonLocked(personId)) return false;
 
         this.beginMutation();
-        person.attachments = person.attachments.filter(a => a.id !== attachmentId);
-        if (person.attachments.length === 0) delete person.attachments;
-        // Excerpts cut from this page keep their image; they just can no
-        // longer be re-cropped.
-        unlinkExcerptsFromAttachment(this.data, attachmentId);
+        const othersHold = att.places.some(p => (placePersonId(p) !== undefined && placePersonId(p) !== personId) || 'partnershipId' in p);
+        const gone = dropMediaPlaces(this.data, (place, a) => a.id === attachmentId
+            && (placePersonId(place) === personId || (!othersHold && 'sourceId' in place)));
+        if (gone.includes(attachmentId)) {
+            // Excerpts cut from this page keep their image; they just can no
+            // longer be re-cropped.
+            unlinkExcerptsFromAttachment(this.data, attachmentId);
+        }
+        // The portrait cut from it stays, without its original (spec 107 §4d).
+        if (person.photoSource?.attachmentId === attachmentId) delete person.photoSource;
+        if (gone.includes(attachmentId)) unlinkPortraitFromAttachment(this.data, attachmentId);
         this.commitMutation(strings.undo.removeAttachment(auditPersonName(person)));
         AuditLogManager.log(this.currentTreeId, 'attachment.remove', strings.auditLog.removedAttachment(auditPersonName(person)));
         return true;
@@ -2706,8 +4791,8 @@ class DataManagerClass {
 
     updateAttachmentNote(personId: PersonId, attachmentId: string, note: string): boolean {
         const person = this.data.persons[personId];
-        const att = person?.attachments?.find(a => a.id === attachmentId);
-        if (!person || !att) return false;
+        const att = findMedia(this.data, attachmentId);
+        if (!person || !att?.places.some(p => placePersonId(p) === personId)) return false;
         if (this.isPersonLocked(personId)) return false;
 
         this.beginMutation();
@@ -2716,6 +4801,367 @@ class DataManagerClass {
         this.commitMutation(strings.undo.editAttachment(auditPersonName(person)));
         AuditLogManager.log(this.currentTreeId, 'attachment.update', strings.auditLog.updatedAttachment(auditPersonName(person)));
         return true;
+    }
+
+    // ==================== FILES OF THE TREE (data v24, spec 102 §0) ====================
+
+    /** A file of the tree by its id (also one taken out of it). */
+    getMedia(id: string): Attachment | undefined {
+        return findMedia(this.data, id);
+    }
+
+    /** The files at exactly this place, in their order. */
+    mediaOf(place: MediaPlace): Attachment[] {
+        return mediaOf(this.data, place);
+    }
+
+    /** The person's files: those with any place of theirs (themselves, a fact, an event), in their order. */
+    personMedia(personId: PersonId): Attachment[] {
+        return personMedia(this.data, personId);
+    }
+
+    /** Every person a file is with may be changed (a file of no person: the tree). */
+    private mediaEditable(att: Attachment, opts: LockCheck = {}): boolean {
+        if (this.isTreeLocked(opts)) return false;
+        return att.places.every(p => { const pid = placePersonId(p); return !pid || !this.isPersonLocked(pid, opts); });
+    }
+
+    /** Change a file's detail as one undo step. */
+    private editMedia(id: string, label: (name: string) => string, change: (att: Attachment) => boolean): boolean {
+        const att = findMedia(this.data, id);
+        if (!att || !this.mediaEditable(att)) return false;
+        const before = JSON.stringify(att);
+        const probe = cloneTreeData(att);
+        if (!change(probe) || JSON.stringify(probe) === before) return false;
+        this.beginMutation();
+        change(att);
+        const name = att.title || att.name;
+        this.commitMutation(label(name));
+        AuditLogManager.log(this.currentTreeId, 'attachment.update', label(name));
+        return true;
+    }
+
+    /** A file's title ('' = none, its name stands for it); `by` the agent's (spec 102 §13). */
+    setMediaTitle(id: string, title: string, by: MediaBy = 'user'): boolean {
+        const text = title.trim();
+        return this.editMedia(id, strings.undo.mediaTitle, att => {
+            if (text) att.title = text; else delete att.title;
+            if (text && by === 'agent') att.titleBy = 'agent'; else delete att.titleBy;
+            return true;
+        });
+    }
+
+    /** A file's kind (undefined = none). */
+    setMediaKind(id: string, kind: MaterialKind | undefined, by: MediaBy = 'user'): boolean {
+        return this.editMedia(id, strings.undo.mediaKind, att => {
+            if (kind) att.kind = kind; else delete att.kind;
+            if (kind && by === 'agent') att.kindBy = 'agent'; else delete att.kindBy;
+            return true;
+        });
+    }
+
+    /**
+     * The file's title, kind, date and note may be changed here (not read-only,
+     * every person of it unlocked). `exceptFollow`: as if the tree did not
+     * follow a live research — Link to… is offered then (1123).
+     */
+    canEditMedia(id: string, opts: LockCheck = {}): boolean {
+        const att = findMedia(this.data, id);
+        return !!att && !this.isReadOnly() && this.mediaEditable(att, opts);
+    }
+
+    /**
+     * A file's title, kind, date and note at once (spec 102 §2: the viewer's
+     * and the Attachment dialog's Save) as one undo step. A field left out
+     * stays; '' / null clears it.
+     */
+    setMediaDetails(id: string, details: { title?: string; kind?: MaterialKind | null; date?: string; note?: string }): boolean {
+        if (this.isReadOnly()) return false;
+        return this.editMedia(id, strings.undo.mediaDetails, att => {
+            if (details.title !== undefined) {
+                const text = details.title.trim();
+                if (text !== (att.title ?? '')) delete att.titleBy;
+                if (text) att.title = text; else delete att.title;
+            }
+            if (details.kind !== undefined) {
+                if ((details.kind ?? undefined) !== att.kind) delete att.kindBy;
+                if (details.kind) att.kind = details.kind; else delete att.kind;
+            }
+            if (details.date !== undefined) {
+                const text = details.date.trim();
+                if (text !== (att.date ?? '')) delete att.dateBy;
+                if (text) att.date = text; else delete att.date;
+            }
+            if (details.note !== undefined) {
+                const text = details.note.trim();
+                if (text) att.note = text; else delete att.note;
+            }
+            return true;
+        });
+    }
+
+    /**
+     * Title, kind or date of many files at once (spec 102 §8: Title… / Kind… /
+     * Date… for a selection) as one undo step. Files that cannot change here
+     * (locked person, missing) are left out; returns the ids changed.
+     */
+    setMediaDetailsMany(changes: readonly { id: string; details: { title?: string; kind?: MaterialKind | null; date?: string } }[]): string[] {
+        if (this.isReadOnly()) return [];
+        const apply = (att: Attachment, d: { title?: string; kind?: MaterialKind | null; date?: string }): void => {
+            if (d.title !== undefined) {
+                const text = d.title.trim();
+                if (text !== (att.title ?? '')) delete att.titleBy;
+                if (text) att.title = text; else delete att.title;
+            }
+            if (d.kind !== undefined) {
+                if ((d.kind ?? undefined) !== att.kind) delete att.kindBy;
+                if (d.kind) att.kind = d.kind; else delete att.kind;
+            }
+            if (d.date !== undefined) {
+                const text = d.date.trim();
+                if (text !== (att.date ?? '')) delete att.dateBy;
+                if (text) att.date = text; else delete att.date;
+            }
+        };
+        const todo: { att: Attachment; details: { title?: string; kind?: MaterialKind | null; date?: string } }[] = [];
+        for (const c of changes) {
+            const att = findMedia(this.data, c.id);
+            if (!att || !this.mediaEditable(att)) continue;
+            const probe = cloneTreeData(att);
+            apply(probe, c.details);
+            if (JSON.stringify(probe) !== JSON.stringify(att)) todo.push({ att, details: c.details });
+        }
+        if (!todo.length) return [];
+        this.beginMutation();
+        for (const t of todo) apply(t.att, t.details);
+        const label = todo.length === 1 ? strings.undo.mediaDetails(todo[0].att.title || todo[0].att.name) : strings.undo.mediaDetailsN(todo.length);
+        this.commitMutation(label);
+        AuditLogManager.log(this.currentTreeId, 'attachment.update', label);
+        return todo.map(t => t.att.id);
+    }
+
+    /** A file's date as written (GEDCOM-like text; '' = none). */
+    setMediaDate(id: string, date: string, by: MediaBy = 'user'): boolean {
+        const text = date.trim();
+        return this.editMedia(id, strings.undo.mediaDate, att => {
+            if (text) att.date = text; else delete att.date;
+            if (text && by === 'agent') att.dateBy = 'agent'; else delete att.dateBy;
+            return true;
+        });
+    }
+
+    /**
+     * A file of the tree that is the same file (spec 102 §12h): the same
+     * original (SHA-256), else the same copy; only one with a place in the tree.
+     */
+    sameFileMedia(file: { original?: { sha256: string } | null; dataUrl?: string; originalOnly?: boolean }): Attachment | undefined {
+        const sha = file.original?.sha256?.toLowerCase();
+        const url = !file.originalOnly && file.dataUrl ? file.dataUrl : '';
+        if (!sha && !url) return undefined;
+        // The tree's copy may be a pooled image's reference by now (spec 135): the same picture by the image catalog.
+        return treeMedia(this.data).find(a => (sha ? a.original?.sha256?.toLowerCase() === sha : !a.originalOnly && sameImageByCatalog(a.dataUrl, url)));
+    }
+
+    /** Put a file at one more place (a person, a fact, an event, a couple, a source that is in the tree). */
+    addMediaPlace(id: string, place: MediaPlace): boolean {
+        const att = findMedia(this.data, id);
+        if (!att || mediaAt(att, place) || !this.placeExists(place)) return false;
+        const pid = placePersonId(place);
+        if (!this.mediaEditable(att) || (pid && this.isPersonLocked(pid))) return false;
+        this.beginMutation();
+        att.places.push(place);
+        const name = att.title || att.name;
+        this.commitMutation(strings.undo.mediaPlaceAdd(name));
+        AuditLogManager.log(this.currentTreeId, 'attachment.update', strings.undo.mediaPlaceAdd(name));
+        return true;
+    }
+
+    /**
+     * Link files to places as one undo step (spec 102 §4 "Link to…"): a file
+     * of the tree (`id`) gets the places it does not have yet; material
+     * outside the tree (`record`) becomes a file of the tree with them, the
+     * archive's original named in `record.original`. A file taken out of the
+     * tree comes back with the new places only. Returns the ids of the files
+     * that changed (none: nothing was written). `toast`: the Undo toast's sentence.
+     */
+    linkMedia(files: Array<{ id: string } | { record: Omit<Attachment, 'id' | 'places'> }>, places: MediaPlace[], opts: { toast?: string } = {}): string[] {
+        if (this.isReadOnly()) return [];
+        const targets = places.filter(p => this.placeExists(p) && !(placePersonId(p) && this.isPersonLocked(placePersonId(p)!)));
+        if (!targets.length) return [];
+        const plan: Array<{ att?: Attachment; record?: Omit<Attachment, 'id' | 'places'>; add: MediaPlace[] }> = [];
+        for (const f of files) {
+            if ('id' in f) {
+                const att = findMedia(this.data, f.id);
+                if (!att || !this.mediaEditable(att)) continue;
+                const add = targets.filter(p => !mediaAt(att, p));
+                if (add.length) plan.push({ att, add });
+            } else {
+                plan.push({ record: f.record, add: [...targets] });
+            }
+        }
+        if (!plan.length) return [];
+        this.beginMutation();
+        const changed: string[] = [];
+        for (const step of plan) {
+            if (step.att) {
+                if (step.att.removed) delete step.att.removed;
+                step.att.places.push(...step.add.map(p => ({ ...p })));
+                changed.push(step.att.id);
+            } else if (step.record) {
+                const att: Attachment = { ...step.record, id: generateAttachmentId(), places: step.add.map(p => ({ ...p })), addedAt: step.record.addedAt ?? new Date().toISOString() };
+                putMedia(this.data, att);
+                changed.push(att.id);
+            }
+        }
+        const first = findMedia(this.data, changed[0]);
+        const name = changed.length === 1 && first ? (first.title || first.name) : String(changed.length);
+        this.commitMutation(strings.undo.mediaPlaceAdd(name), false, undefined, opts.toast ? { text: opts.toast } : undefined);
+        AuditLogManager.log(this.currentTreeId, 'attachment.update', strings.undo.mediaPlaceAdd(name));
+        return changed;
+    }
+
+    /**
+     * Take a file off one place. Its last place: the file goes from the tree
+     * (a tree without an archive, spec 102 §9) unless `keep`, which takes it
+     * out as removeMedia does. `toast`: the Undo toast's sentence (§3's ×).
+     */
+    removeMediaPlace(id: string, place: MediaPlace, opts: { keep?: boolean; toast?: string } = {}): boolean {
+        const att = findMedia(this.data, id);
+        if (!att || !mediaAt(att, place) || !this.mediaEditable(att)) return false;
+        this.beginMutation();
+        const key = mediaPlaceKey(place);
+        const last = att.places.length === 1;
+        if (last && opts.keep) att.removed = { at: new Date().toISOString(), places: [...att.places] };
+        const gone = dropMediaPlaces(this.data, (p, a) => a.id === id && mediaPlaceKey(p) === key);
+        const pid = placePersonId(place);
+        const person = pid ? this.data.persons[pid] : undefined;
+        if (person?.photoSource?.attachmentId === id && !att.places.some(p => placePersonId(p) === pid)) delete person.photoSource;
+        if (gone.includes(id)) this.forgetMediaLinks(id);
+        const name = att.title || att.name;
+        this.commitMutation(strings.undo.mediaPlaceRemove(name), false, undefined, opts.toast ? { text: opts.toast } : undefined);
+        AuditLogManager.log(this.currentTreeId, 'attachment.remove', strings.undo.mediaPlaceRemove(name));
+        return true;
+    }
+
+    /**
+     * Take a file out of the tree (spec 102 §9): with `keep` (a tree with an
+     * archive) the record stays with the places it had for "Restore"
+     * (`removed`); without it the record goes (O1). One undo step.
+     */
+    removeMedia(id: string, opts: { keep?: boolean; reason?: 'unrelated' | 'duplicate'; toast?: string } = {}): boolean {
+        const att = findMedia(this.data, id);
+        if (!att || (!att.places.length && opts.keep) || !this.mediaEditable(att)) return false;
+        this.beginMutation();
+        if (opts.keep) {
+            att.removed = { at: new Date().toISOString(), ...(opts.reason ? { reason: opts.reason } : {}), places: [...att.places] };
+            att.places = [];
+            for (const person of Object.values(this.data.persons)) {
+                if (person.photoSource?.attachmentId === id) delete person.photoSource;
+            }
+        } else {
+            deleteMedia(this.data, [id]);
+            this.forgetMediaLinks(id);
+        }
+        const name = att.title || att.name;
+        this.commitMutation(strings.undo.mediaRemove(name), false, undefined, opts.toast ? { text: opts.toast } : undefined);
+        AuditLogManager.log(this.currentTreeId, 'attachment.remove', strings.undo.mediaRemove(name));
+        return true;
+    }
+
+    /**
+     * Take several files out of the tree in one undo step (spec 102 §8, the
+     * selection's Remove from the tree…): as removeMedia for each — `keep`
+     * says which stay taken out (kept by an archive), the rest go. Files that
+     * cannot change here are skipped. Returns the ids taken out.
+     */
+    removeMediaMany(ids: readonly string[], opts: { keep?: boolean | ((id: string) => boolean); reason?: 'unrelated' | 'duplicate'; toast?: string } = {}): string[] {
+        const keeps = (id: string) => typeof opts.keep === 'function' ? opts.keep(id) : !!opts.keep;
+        const atts = [...new Set(ids)].map(id => findMedia(this.data, id))
+            .filter((a): a is Attachment => !!a && a.places.length > 0 && this.mediaEditable(a));
+        if (!atts.length) return [];
+        this.beginMutation();
+        const at = new Date().toISOString();
+        const kept = new Set<string>();
+        const gone: string[] = [];
+        for (const att of atts) {
+            if (keeps(att.id)) {
+                att.removed = { at, ...(opts.reason ? { reason: opts.reason } : {}), places: [...att.places] };
+                att.places = [];
+                kept.add(att.id);
+            } else {
+                gone.push(att.id);
+            }
+        }
+        for (const person of Object.values(this.data.persons)) {
+            if (person.photoSource?.attachmentId && kept.has(person.photoSource.attachmentId)) delete person.photoSource;
+        }
+        if (gone.length) {
+            deleteMedia(this.data, gone);
+            for (const id of gone) this.forgetMediaLinks(id);
+        }
+        const label = atts.length === 1 ? strings.undo.mediaRemove(atts[0].title || atts[0].name) : strings.undo.mediaRemoveMany(atts.length);
+        this.commitMutation(label, false, undefined, opts.toast ? { text: opts.toast } : undefined);
+        AuditLogManager.log(this.currentTreeId, 'attachment.remove', label);
+        return atts.map(a => a.id);
+    }
+
+    /**
+     * Take a person off several files in one undo step (spec 102 §8, the
+     * selection's Remove a person…): every place of the files at that person.
+     * A file left without a place goes from the tree as §3's × does (kept by
+     * an archive it stays there; otherwise it is deleted, O1). `silent`: no
+     * Undo toast of its own (the caller's toast undoes it with its other
+     * part). Returns the ids changed.
+     */
+    removeMediaPerson(ids: readonly string[], personId: PersonId, opts: { toast?: string; silent?: boolean } = {}): string[] {
+        const atts = [...new Set(ids)].map(id => findMedia(this.data, id))
+            .filter((a): a is Attachment => !!a && this.mediaEditable(a) && a.places.some(p => placePersonId(p) === personId));
+        if (!atts.length) return [];
+        const set = new Set(atts.map(a => a.id));
+        this.beginMutation();
+        const gone = dropMediaPlaces(this.data, (p, a) => set.has(a.id) && placePersonId(p) === personId);
+        const person = this.data.persons[personId];
+        if (person?.photoSource?.attachmentId && set.has(person.photoSource.attachmentId)) delete person.photoSource;
+        for (const id of gone) this.forgetMediaLinks(id);
+        const name = person ? (`${person.firstName} ${person.lastName}`.trim() || personId) : personId;
+        const label = strings.undo.mediaPersonRemove(name, atts.length);
+        this.commitMutation(label, !!opts.silent, undefined, opts.toast ? { text: opts.toast } : undefined);
+        AuditLogManager.log(this.currentTreeId, 'attachment.remove', label);
+        return atts.map(a => a.id);
+    }
+
+    /** Bring a file taken out back to the places it had that are still in the tree (spec 102 §9). */
+    restoreMedia(id: string, opts: { toast?: string } = {}): boolean {
+        const att = findMedia(this.data, id);
+        if (!att?.removed || this.isTreeLocked()) return false;
+        const places = att.removed.places.filter(p => this.placeExists(p));
+        if (!places.length) return false;
+        this.beginMutation();
+        att.places = places;
+        delete att.removed;
+        const name = att.title || att.name;
+        this.commitMutation(strings.undo.mediaRestore(name), false, undefined, opts.toast ? { text: opts.toast } : undefined);
+        AuditLogManager.log(this.currentTreeId, 'attachment.add', strings.undo.mediaRestore(name));
+        return true;
+    }
+
+    /** The place names what is in the tree. */
+    private placeExists(place: MediaPlace): boolean {
+        if ('personId' in place) {
+            const person = this.data.persons[place.personId];
+            return !!person && (!place.eventId || !!person.events?.some(e => e.id === place.eventId));
+        }
+        if ('partnershipId' in place) {
+            const union = this.data.partnerships[place.partnershipId];
+            return !!union && (!place.eventId || !!union.events?.some(e => e.id === place.eventId));
+        }
+        return !!this.data.sources?.[place.sourceId];
+    }
+
+    /** A file gone from the tree: excerpts cut from it and portraits cut from it keep their image, not the link. */
+    private forgetMediaLinks(id: string): void {
+        unlinkExcerptsFromAttachment(this.data, id);
+        unlinkPortraitFromAttachment(this.data, id);
     }
 
     // ==================== PARENT-CHILD RELATIONSHIP TYPE ====================
@@ -2787,6 +5233,7 @@ class DataManagerClass {
                     delete child.parentRelTypes[id];
                     if (Object.keys(child.parentRelTypes).length === 0) delete child.parentRelTypes;
                 }
+                dropImportedParent(child, id);
             }
         }
 
@@ -2812,10 +5259,18 @@ class DataManagerClass {
             for (const part of partnershipParticipants(union)) unlinkParticipant(part);
         }
 
+        // Its copies of shared events go with it; a share left with one copy
+        // is an ordinary event again (spec 085 §3).
+        const shareIds = (person.events ?? []).flatMap(e => e.shareId ? [e.shareId] : []);
         delete this.data.persons[id];
         // A stand-in left with nothing to stand for goes; a child left with one real parent gets its "?" family.
         tidyPlaceholders(this.data, others);
-        this.commitMutation(strings.undo.deletePerson(deletedName));
+        // …and the own records of a part at another's event lose the link to it.
+        tidyShares(this.data, shareIds);
+        // …and it leaves the lists of people; the toast then says from how many (spec 084 §7).
+        const inLists = onPersonDeleted(this.data, id);
+        this.commitMutation(strings.undo.deletePerson(deletedName), false, undefined,
+            inLists > 0 ? { text: strings.lists.toast.personDeleted(deletedName, inLists) } : undefined);
         // Audit log
         AuditLogManager.log(this.currentTreeId, 'person.delete', strings.auditLog.deletedPerson(deletedName));
         // Invalidate cross-tree cache when person is deleted
@@ -2869,6 +5324,8 @@ class DataManagerClass {
         if (partnership.status === status) return true;
         this.beginMutation();
         partnership.status = status;
+        // A status set here is said, not the file's default: it is written (spec 066).
+        delete partnership.marriageUnrecorded;
         const sp1 = this.data.persons[partnership.person1Id];
         const sp2 = this.data.persons[partnership.person2Id];
         this.commitMutation(strings.undo.editPartnership(auditPersonName(sp1), auditPersonName(sp2)));
@@ -2883,7 +5340,7 @@ class DataManagerClass {
 
         // Track actual changes
         let changed = false;
-        if (updates.status !== undefined && updates.status !== partnership.status) { partnership.status = updates.status; changed = true; }
+        if (updates.status !== undefined && updates.status !== partnership.status) { partnership.status = updates.status; delete partnership.marriageUnrecorded; changed = true; }
         if (updates.startDate !== undefined && (updates.startDate || undefined) !== partnership.startDate) { partnership.startDate = updates.startDate || undefined; changed = true; }
         if (updates.startPlace !== undefined && (updates.startPlace || undefined) !== partnership.startPlace) { partnership.startPlace = updates.startPlace || undefined; changed = true; }
         if (updates.endDate !== undefined && (updates.endDate || undefined) !== partnership.endDate) { partnership.endDate = updates.endDate || undefined; changed = true; }
@@ -2900,9 +5357,39 @@ class DataManagerClass {
         }
         if (updates.note !== undefined && (updates.note || undefined) !== partnership.note) { partnership.note = updates.note || undefined; changed = true; }
         if (updates.isPrimary !== undefined && (updates.isPrimary || undefined) !== partnership.isPrimary) { partnership.isPrimary = updates.isPrimary || undefined; changed = true; }
+        if (updates.photo !== undefined && (updates.photo || undefined) !== partnership.photo
+            && (!updates.photo || isSafePhotoDataUrl(updates.photo))) {
+            // The couple's photo (spec 107): a new or removed one takes its name
+            // and date along, and the portraits cut from it lose their original.
+            const photo = updates.photo || undefined;
+            if (photo) partnership.photo = photo; else delete partnership.photo;
+            delete partnership.photoOriginalName;
+            delete partnership.photoDate;
+            delete partnership.photoOriginal;
+            unlinkPortraitsFromUnion(this.data, partnership.id);
+            changed = true;
+        }
+        if (partnership.photo) {
+            if (updates.photoOriginalName !== undefined && (updates.photoOriginalName || undefined) !== partnership.photoOriginalName) {
+                if (updates.photoOriginalName) partnership.photoOriginalName = updates.photoOriginalName; else delete partnership.photoOriginalName;
+                changed = true;
+            }
+            if (updates.photoDate !== undefined && (updates.photoDate || undefined) !== partnership.photoDate) {
+                if (updates.photoDate) partnership.photoDate = updates.photoDate; else delete partnership.photoDate;
+                changed = true;
+            }
+            // The original behind the photo (spec 108 K2.4), set with the photo it belongs to.
+            const sha = normalizeSha256(updates.photoOriginal?.sha256);
+            if (updates.photoOriginal !== undefined && sha && sha !== partnership.photoOriginal?.sha256) {
+                partnership.photoOriginal = { ...updates.photoOriginal, sha256: sha };
+                changed = true;
+            }
+        }
 
         if (!changed) {
-            this.pendingBefore = null;   // nothing changed — no undo step
+            // Nothing changed — no undo step. Inside a batch (the relationships editor's Save) the snapshot
+            // is the batch's: dropping it would lose the step of what else the batch changes.
+            if (!this.batchActive) this.pendingBefore = null;
             return partnership;
         }
 
@@ -2941,7 +5428,9 @@ class DataManagerClass {
             partner.partnerships = partner.partnerships.filter(pid => pid !== partnershipId);
         }
 
+        unlinkPortraitsFromUnion(this.data, partnershipId);
         delete this.data.partnerships[partnershipId];
+        this.tidyMarriageOrderMarks([partnerId]);
     }
 
     getPartnerships(personId: PersonId): Partnership[] {
@@ -2970,6 +5459,60 @@ class DataManagerClass {
 
     getAllPartners(personId: PersonId): Person[] {
         return this.getPartners(personId);
+    }
+
+    // ==================== ORDER OF MARRIAGES (spec 152) ====================
+
+    /**
+     * Set the order of a person's marriages by hand: `order` must hold each
+     * of the person's unions that is not a "?" stand-in family exactly once;
+     * the stand-in families follow in their present order. The person is
+     * marked as ordered by hand (Person.marriageOrderManual). One undo step
+     * named "Order of marriages: {name}" (joins a running batch). False while
+     * read-only, for a locked person, for an order that is not such a
+     * permutation, or when nothing changes.
+     */
+    setMarriageOrder(personId: PersonId, order: readonly PartnershipId[]): boolean {
+        const person = this.data.persons[personId];
+        if (!person || this.isReadOnly() || this.isPersonLocked(personId)) return false;
+        const marriages = new Set(marriageOrder(this.data, personId));
+        if (order.length !== marriages.size || new Set(order).size !== order.length || order.some(id => !marriages.has(id))) return false;
+        const next = [...order, ...person.partnerships.filter(id => !marriages.has(id))];
+        if (person.marriageOrderManual === true && next.length === person.partnerships.length
+            && next.every((id, i) => person.partnerships[i] === id)) return false;
+        this.beginMutation();
+        person.partnerships = next;
+        person.marriageOrderManual = true;
+        this.commitMutation(strings.undo.marriageOrder(auditPersonName(person)));
+        this.logMarriageOrder(person);
+        return true;
+    }
+
+    /**
+     * Back to the order by dates: the mark of an order set by hand goes, the
+     * list of unions stays as it is (it only breaks ties of the dates then).
+     * One undo step; false when the person has no order set by hand, while
+     * read-only or for a locked person.
+     */
+    clearMarriageOrder(personId: PersonId): boolean {
+        const person = this.data.persons[personId];
+        if (!person || person.marriageOrderManual !== true || this.isReadOnly() || this.isPersonLocked(personId)) return false;
+        this.beginMutation();
+        delete person.marriageOrderManual;
+        this.commitMutation(strings.undo.marriageOrder(auditPersonName(person)));
+        this.logMarriageOrder(person);
+        return true;
+    }
+
+    /** The change log's line of an order of marriages set or cleared: "Updated {name}: Order of marriages". */
+    private logMarriageOrder(person: Person): void {
+        AuditLogManager.log(this.currentTreeId, 'person.update',
+            strings.auditLog.updatedPerson(auditPersonName(person), strings.marriageOrder.title));
+    }
+
+    /** After unions went: a person with at most one marriage left has no order set by hand (spec 152 §6). */
+    private tidyMarriageOrderMarks(personIds: Iterable<PersonId | undefined>): void {
+        for (const id of personIds) if (id) tidyMarriageOrderMark(this.data, id);
     }
 
     // ==================== PARENT-CHILD OPERATIONS ====================
@@ -3150,6 +5693,7 @@ class DataManagerClass {
             delete child.parentRelTypes[parentId];
             if (Object.keys(child.parentRelTypes).length === 0) delete child.parentRelTypes;
         }
+        dropImportedParent(child, parentId);
 
         // Also remove from any partnership's childIds
         for (const partnership of Object.values(this.data.partnerships)) {
@@ -3193,7 +5737,10 @@ class DataManagerClass {
             p2.partnerships = p2.partnerships.filter(pid => pid !== partnership.id);
         }
 
+        // The couple's photo goes with the union; portraits cut from it stay (spec 107, 10d).
+        unlinkPortraitsFromUnion(this.data, partnership.id);
         delete this.data.partnerships[partnership.id];
+        this.tidyMarriageOrderMarks([person1Id, person2Id]);
         this.commitMutation(strings.undo.removePartnership(p1Name, p2Name));
         // Audit log
         AuditLogManager.log(
@@ -3404,7 +5951,7 @@ class DataManagerClass {
             this.data.defaultPersonId = value;
         }
 
-        this.save();
+        this.save('state');
     }
 
     /**
@@ -3422,7 +5969,7 @@ class DataManagerClass {
         if (!this.currentTreeId || this.isLocked() || this.isNewerData()) return;
         if (value === undefined) delete this.data.defaultView;
         else this.data.defaultView = value;
-        this.save();
+        this.save('state');
     }
 
     /** The view the current tree opens in (undefined = the family view). */
@@ -3441,7 +5988,7 @@ class DataManagerClass {
             this.data.lastFocusPersonId = personId;
             this.data.lastFocusDepthUp = depthUp;
             this.data.lastFocusDepthDown = depthDown;
-            this.save();
+            this.save('state');
         }
     }
 
@@ -3450,33 +5997,13 @@ class DataManagerClass {
      * Returns { personId, depthUp, depthDown } or null for "use first person with default depths"
      */
     getStartupFocus(): { personId: PersonId; depthUp?: number; depthDown?: number } | null {
-        const setting = this.data.defaultPersonId;
-
-        if (setting === undefined) {
-            // First person
-            return null;
+        // One rule with the target of "Focus default person" (src/default-person.ts).
+        const start = startupPerson(this.data);
+        if (!start || start.reason === 'first' || start.reason === 'fallbackFirst') return null;
+        if (start.reason === 'last') {
+            return { personId: start.id, depthUp: this.data.lastFocusDepthUp, depthDown: this.data.lastFocusDepthDown };
         }
-
-        if (setting === LAST_FOCUSED) {
-            // Last focused, with depths
-            if (this.data.lastFocusPersonId && this.data.persons[this.data.lastFocusPersonId]) {
-                return {
-                    personId: this.data.lastFocusPersonId,
-                    depthUp: this.data.lastFocusDepthUp,
-                    depthDown: this.data.lastFocusDepthDown
-                };
-            }
-            // Fallback to first person
-            return null;
-        }
-
-        // Specific person ID - check if valid
-        if (this.data.persons[setting]) {
-            return { personId: setting };
-        }
-
-        // Fallback to first person
-        return null;
+        return { personId: start.id };
     }
 
     /**
@@ -3486,6 +6013,8 @@ class DataManagerClass {
         this.rollbackEditSession();   // whole-data replacement ends a staged dialog
         // Undo choke point (see clearData) — an accidental import-over is
         // now one Ctrl+Z away instead of silently corrupting the stack.
+        // Images still on their way into the data replaced go nowhere (spec 116).
+        this.imagesReplaced(this.currentTreeId);
         this.beginMutation();
         this.data = migrateData(newData);
         this.commitMutation(strings.undo.loadedData, true);
@@ -3506,16 +6035,26 @@ class DataManagerClass {
      * research bridge). Not an edit of the user's: no undo step — the history
      * before it described a state that no longer exists, so it is dropped.
      */
-    replaceWithSourceData(newData: StromData): void {
+    replaceWithSourceData(treeId: TreeId, newData: StromData): boolean {
+        // Data of tree `treeId` only ever replace that tree: another one open
+        // by now (a switch while they were fetched) is left as it is.
+        if (this.currentTreeId !== treeId) return false;
         this.rollbackEditSession();   // whole-data replacement ends a staged dialog
-        if (this.isReadOnly() || !this.currentTreeId) return;
+        // View mode (spec 153) keeps following its research: not an edit.
+        if (this.isFrozen() || !this.currentTreeId) return false;
+        // The tree shown until now: the drawing goes from it to the new one (spec 055).
+        const previous = this.data;
+        this.imagesReplaced(treeId);
         this.data = migrateData(newData);
         this.save();
         UndoManager.setActiveTree(this.currentTreeId);
         UndoManager.clear();
         this.onUndoRedoChanged?.();
         CrossTree.invalidateCacheForTree(this.currentTreeId);
-        if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('strom:data-changed'));
+        if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent<DataChangedDetail>('strom:data-changed', { detail: { source: 'live', previous } }));
+        }
+        return true;
     }
 
     /**
@@ -3539,12 +6078,15 @@ class DataManagerClass {
      * Import data as a new tree
      * @param data The data to import
      * @param treeName Name for the new tree
+     * @param opts.fromTree Made of a selection of another tree (not a file; spec 139 §4.2)
      * @returns The new tree's ID
      */
-    async importAsNewTree(data: StromData, treeName: string): Promise<TreeId> {
+    async importAsNewTree(data: StromData, treeName: string, opts: { fromTree?: TreeMetadata['fromTree'] } = {}): Promise<TreeId> {
         this.rollbackEditSession();   // whole-data replacement ends a staged dialog
         const migratedData = migrateData(data);
-        const treeId = TreeManager.createTreeFromImport(migratedData, treeName);
+        const treeId = TreeManager.createTreeFromImport(migratedData, treeName, !opts.fromTree, opts.fromTree);
+        // A copy of the sample tree (its JSON) is the sample tree too.
+        TreeManager.markDemoTree(treeId, migratedData);
         this.currentTreeId = treeId;
         this.data = migratedData;
         // Remove empty default tree(s) after import
@@ -3593,11 +6135,11 @@ class DataManagerClass {
 
     // ==================== EXPORT/IMPORT ====================
 
-    exportJSON(privacyMode: PrivacyMode = 'full', content: boolean | ContentOptions = false): void {
-        let out = applyLivingPrivacy(this.data, privacyMode);
+    async exportJSON(privacyMode: PrivacyMode = 'full', content: boolean | ContentOptions = false): Promise<void> {
+        // The pooled images are read as the file is written (image-stream.ts), never the tree expanded.
+        let out = protectForOutput(this.data, privacyMode, 'html');
         out = applyContentOptions(out, content);
-        const dataStr = JSON.stringify(out, null, 2);
-        const blob = new Blob([dataStr], { type: 'application/json' });
+        const { blob } = await jsonFileWithImages(out, { indent: 2 });
         const a = document.createElement('a');
         a.href = URL.createObjectURL(blob);
         a.download = 'family-tree.json';
@@ -3619,26 +6161,37 @@ class DataManagerClass {
      * the same as a full JSON download.
      */
     async buildAttachedFileJson(treeId: TreeId): Promise<string> {
-        const data = await storedTreeForExport(treeId);
+        const body = (await this.buildAttachedFile(treeId)).body;
+        return typeof body === 'string' ? body : body.text();
+    }
+
+    /**
+     * buildAttachedFileJson as the file's body with the data the file carries
+     * (its pictures count as copied; their pooled references kept). Without
+     * encryption a Blob whose images are read as it is written
+     * (image-stream.ts); encrypted, the text sealed whole (images expanded).
+     */
+    async buildAttachedFile(treeId: TreeId): Promise<{ body: string | Blob; data: StromData }> {
+        const data = await storedTreeWithRefs(treeId);
         if (!data) throw new Error('no tree data');
-        const json = JSON.stringify(data, null, 2);
 
         const { SettingsManager } = await import('./settings.js');
         if (SettingsManager.isEncryptionEnabled()) {
             const { CryptoSession } = await import('./crypto.js');
             if (!CryptoSession.isUnlocked()) throw new Error('locked');
-            const encrypted = await CryptoSession.encrypt(json);
-            return JSON.stringify(encrypted, null, 2);
+            const encrypted = await CryptoSession.encrypt(JSON.stringify(await expandedData(data), null, 2));
+            return { body: JSON.stringify(encrypted, null, 2), data };
         }
-        return json;
+        return { body: (await jsonFileWithImages(data, { indent: 2 })).blob, data };
     }
 
     /** Download a tree as JSON; returns the file name (null when there is no tree). */
     async exportTreeJSON(treeId: TreeId, password?: string | null, privacyMode: PrivacyMode = 'full', content: boolean | ContentOptions = false): Promise<string | null> {
-        const rawTreeData = await storedTreeForExport(treeId);
+        // The pooled images stay references until the file is written (image-stream.ts).
+        const rawTreeData = await storedTreeWithRefs(treeId);
         if (!rawTreeData) return null;
 
-        const treeData = applyContentOptions(applyLivingPrivacy(rawTreeData, privacyMode), content);
+        const treeData = applyContentOptions(protectForOutput(rawTreeData, privacyMode, 'html'), content);
         // Ensure version is set
         treeData.version = STROM_DATA_VERSION;
 
@@ -3656,48 +6209,52 @@ class DataManagerClass {
         const treeName = treeMeta?.name || 'family-tree';
         const safeName = safeFileName(treeName, 'family-tree');
 
-        let dataStr: string;
+        let blob: Blob;
         if (password) {
+            // Sealed whole: the text encrypted at once, its images expanded.
             const { encrypt } = await import('./crypto.js');
-            const encrypted = await encrypt(JSON.stringify(treeData), password);
-            dataStr = JSON.stringify(encrypted, null, 2);
+            const encrypted = await encrypt(JSON.stringify(await expandedData(treeData)), password);
+            blob = new Blob([JSON.stringify(encrypted, null, 2)], { type: 'application/json' });
         } else {
-            dataStr = JSON.stringify(treeData, null, 2);
+            blob = (await jsonFileWithImages(treeData, { indent: 2 })).blob;
         }
 
-        const blob = new Blob([dataStr], { type: 'application/json' });
         const a = document.createElement('a');
         a.href = URL.createObjectURL(blob);
         a.download = `${safeName || 'family-tree'}.json`;
         a.click();
         URL.revokeObjectURL(a.href);
-        if (privacyMode === 'full') TreeManager.noteFileCopy([treeId]);
+        if (privacyMode === 'full') TreeManager.noteFileCopy([treeId], { [treeId]: treeData });
         return a.download;
     }
 
-    async exportFocusedJSON(visiblePersonIds: Set<PersonId>, password?: string | null, privacyMode: PrivacyMode = 'full', content: boolean | ContentOptions = false): Promise<void> {
+    async exportFocusedJSON(visiblePersonIds: Set<PersonId>, password?: string | null, privacyMode: PrivacyMode = 'full', content: boolean | ContentOptions = false, fileName = 'family-tree-focus.json', defaultPersonId?: PersonId): Promise<void> {
         // Self-consistent slice (glue + cleaned relations + pruned sources),
         // shared with "make a tree from this view".
+        // The pooled images stay references until the file is written (image-stream.ts).
         const sliced = extractSubtree(this.data, visiblePersonIds);
-        let focusedData: StromData = applyLivingPrivacy({
+        // A person's family tree (spec 093 §10) opens on the person.
+        if (defaultPersonId && sliced.persons[defaultPersonId]) sliced.defaultPersonId = defaultPersonId;
+        // The research texts of the cut name no living person of the tree outside it either (spec 163 K1.4).
+        let focusedData: StromData = protectForOutput({
             version: STROM_DATA_VERSION,
             ...sliced,
-        }, privacyMode);
+        }, privacyMode, 'html', { whole: this.data });
         focusedData = applyContentOptions(focusedData, content);
 
-        let dataStr: string;
+        let blob: Blob;
         if (password) {
+            // Sealed whole: the text encrypted at once, its images expanded.
             const { encrypt } = await import('./crypto.js');
-            const encrypted = await encrypt(JSON.stringify(focusedData), password);
-            dataStr = JSON.stringify(encrypted, null, 2);
+            const encrypted = await encrypt(JSON.stringify(await expandedData(focusedData)), password);
+            blob = new Blob([JSON.stringify(encrypted, null, 2)], { type: 'application/json' });
         } else {
-            dataStr = JSON.stringify(focusedData, null, 2);
+            blob = (await jsonFileWithImages(focusedData, { indent: 2 })).blob;
         }
 
-        const blob = new Blob([dataStr], { type: 'application/json' });
         const a = document.createElement('a');
         a.href = URL.createObjectURL(blob);
-        a.download = 'family-tree-focus.json';
+        a.download = fileName;
         a.click();
         URL.revokeObjectURL(a.href);
     }
@@ -3714,7 +6271,8 @@ class DataManagerClass {
         keepId: PersonId,
         removeId: PersonId,
         resolvedFields: { [key: string]: string | undefined },
-        partnershipResolutions: Map<PartnershipId, 'merge' | 'keep_both'>
+        partnershipResolutions: Map<PartnershipId, 'merge' | 'keep_both'>,
+        sharedChoices: PersonMergeShareChoices = {},
     ): boolean {
         const keepPerson = this.data.persons[keepId];
         const removePerson = this.data.persons[removeId];
@@ -3722,6 +6280,9 @@ class DataManagerClass {
         if (!keepPerson || !removePerson || keepId === removeId) {
             return false;
         }
+        // Shared events both are in, or one is in while the other has the same
+        // event of its own (spec 085 §7) — read before anything moves.
+        const shareRows = personMergeShares(this.data, keepId, removeId);
 
         this.beginMutation();
 
@@ -3736,6 +6297,10 @@ class DataManagerClass {
         if (resolvedFields.deathDate !== undefined && resolvedFields.deathDate !== (keepPerson.deathDate || '')) mergeDetails.push(`${strings.labels.deathDate}: ${resolvedFields.deathDate || '–'}`);
         if (resolvedFields.deathPlace !== undefined && resolvedFields.deathPlace !== (keepPerson.deathPlace || '')) mergeDetails.push(`${strings.labels.deathPlace}: ${resolvedFields.deathPlace || '–'}`);
 
+        // The kept person as it was: a fact taken over from the removed one
+        // keeps that one's import mark (carryMergedImports below).
+        const keepBefore = structuredClone(keepPerson);
+
         // 1. Apply resolved field values
         if (resolvedFields.firstName !== undefined) keepPerson.firstName = resolvedFields.firstName;
         if (resolvedFields.lastName !== undefined) keepPerson.lastName = resolvedFields.lastName;
@@ -3743,11 +6308,17 @@ class DataManagerClass {
         if (resolvedFields.birthPlace !== undefined) keepPerson.birthPlace = resolvedFields.birthPlace || undefined;
         if (resolvedFields.deathDate !== undefined) keepPerson.deathDate = resolvedFields.deathDate || undefined;
         if (resolvedFields.deathPlace !== undefined) keepPerson.deathPlace = resolvedFields.deathPlace || undefined;
+        // The note: the value chosen in the dialog, else both texts, each part once.
+        const notes = resolvedFields.notes !== undefined
+            ? resolvedFields.notes || undefined
+            : mergeNoteText(keepPerson.notes, removePerson.notes);
+        if (notes) keepPerson.notes = notes;
+        else delete keepPerson.notes;
         // What the register adds to the birth and death: the kept person's own
         // wins, the removed one's fills a gap.
         // The titles of the name and the surname after marriage likewise.
         const keptMarried = keepPerson.marriedSurname;
-        for (const key of ['birthAddress', 'deathCause', 'deathAge', 'deathAddress', 'titleBefore', 'titleAfter', 'marriedSurname'] as const) {
+        for (const key of ['birthAddress', 'birthAge', 'deathCause', 'deathAge', 'deathAddress', 'titleBefore', 'titleAfter', 'marriedSurname'] as const) {
             if (!keepPerson[key] && removePerson[key]) keepPerson[key] = removePerson[key];
         }
         // Which surname the person goes by travels with the married surname:
@@ -3755,6 +6326,8 @@ class DataManagerClass {
         // or is the kept one's too and the kept one made no choice.
         keepPerson.primaryName = mergedPrimaryName(keepPerson, removePerson, keptMarried);
         if (!keepPerson.primaryName) delete keepPerson.primaryName;
+        // The married name's own given names come with the married surname they belong to.
+        if (!keptMarried && keepPerson.marriedSurname && removePerson.marriedFirstName) keepPerson.marriedFirstName = removePerson.marriedFirstName;
 
         // Clear placeholder status if we have a real name now
         if (keepPerson.firstName && keepPerson.firstName !== '?') {
@@ -3815,6 +6388,9 @@ class DataManagerClass {
             }
         }
 
+        // The removed person's partners, for their order of marriages after the merge (spec 152 §6).
+        const mergedPartnerIds = removePerson.partnerships.map(uid => this.data.partnerships[uid])
+            .filter((u): u is Partnership => !!u).map(u => (u.person1Id === removeId ? u.person2Id : u.person1Id));
         for (const removePartnershipId of [...removePerson.partnerships]) {
             const removePartnership = this.data.partnerships[removePartnershipId];
             if (!removePartnership) continue;
@@ -3864,19 +6440,24 @@ class DataManagerClass {
                             const key = pid === removeId ? keepId : pid;
                             if (!existingPartnership.ages?.[key]) existingPartnership.ages = { ...(existingPartnership.ages ?? {}), [key]: age };
                         }
-                        if (!existingPartnership.note && removePartnership.note) {
-                            existingPartnership.note = removePartnership.note;
-                        }
+                        // The couple's note: both texts, each part once.
+                        const note = mergeNoteText(existingPartnership.note, removePartnership.note);
+                        if (note !== existingPartnership.note) existingPartnership.note = note;
                         // The couple's events (banns, a census…) come along.
                         if (removePartnership.events?.length) {
                             existingPartnership.events = [...(existingPartnership.events ?? []), ...removePartnership.events];
                         }
+                        // The family's ids in the loaded files: those of both records.
+                        mergeOriginalIds(existingPartnership, removePartnership);
                     }
                     // Delete the duplicate partnership
                     const partner = this.data.persons[partnerId];
                     if (partner) {
                         partner.partnerships = partner.partnerships.filter(pid => pid !== removePartnershipId);
                     }
+                    // The couple's photo: the kept union's, else the removed one's (spec 107).
+                    if (existingPartnership) foldUnionPhoto(this.data, removePartnership, existingPartnership);
+                    else unlinkPortraitsFromUnion(this.data, removePartnershipId);
                     delete this.data.partnerships[removePartnershipId];
                 } else {
                     // keep_both - transfer the partnership to keepPerson (rare case)
@@ -3943,16 +6524,19 @@ class DataManagerClass {
                 if (!seen.has(ev.id)) keepPerson.events.push(ev);
             }
         }
-        for (const field of PERSON_CITATION_FIELDS) {
-            const ids = removePerson[field];
-            if (ids && ids.length > 0) keepPerson[field] = [...new Set([...(keepPerson[field] ?? []), ...ids])];
-        }
-        if (removePerson.attachments && removePerson.attachments.length > 0) {
-            if (!keepPerson.attachments) keepPerson.attachments = [];
-            const seenAtt = new Set(keepPerson.attachments.map(a => a.id));
-            for (const att of removePerson.attachments) {
-                if (!seenAtt.has(att.id)) keepPerson.attachments.push(att);
+        // The merged person is in a shared event once; an own record of the
+        // same event joins it unless the merge was told to keep it apart.
+        const touchedShares = applyPersonMergeShares(this.data, keepPerson, shareRows, sharedChoices);
+        // A citation only the removed person had keeps its own QUAY.
+        for (const field of PERSON_CITATION_FIELDS) unionCitations(keepPerson, removePerson, field);
+        // The removed person's files become the kept one's (a file both had is there once).
+        for (const att of personMedia(this.data, removePerson.id)) {
+            const moved: MediaPlace[] = [];
+            for (const place of att.places) {
+                const now: MediaPlace = placePersonId(place) === removePerson.id ? { ...place, personId: keepPerson.id } as MediaPlace : place;
+                if (!moved.some(q => mediaPlaceKey(q) === mediaPlaceKey(now))) moved.push(now);
             }
+            att.places = moved;
         }
         // Carry the removed person's own parent relationship types for parents
         // the kept person actually ended up with (keep's own entry wins).
@@ -3976,6 +6560,11 @@ class DataManagerClass {
         ];
         for (const parts of participantLists) {
             if (!parts) continue;
+            for (const part of parts) {
+                if (part.linkRejected?.includes(removeId)) {
+                    part.linkRejected = [...new Set(part.linkRejected.map(pid => pid === removeId ? keepId : pid))];
+                }
+            }
             for (let i = parts.length - 1; i >= 0; i--) {
                 if (parts[i].personId !== removeId) continue;
                 const dupe = parts.some((q, j) =>
@@ -3985,8 +6574,46 @@ class DataManagerClass {
             }
         }
 
+        // An own record of a part at the removed person's event (spec 085 §6)
+        // now points at the kept one; a link to a couple merged away goes.
+        for (const p of Object.values(this.data.persons)) {
+            for (const ev of p.events ?? []) if (ev.roleAt?.personId === removeId) ev.roleAt.personId = keepId;
+        }
+
+        // 6d. Origin from a GEDCOM import (spec 066): facts and parent links
+        // taken over from the removed person keep its marks; the children's
+        // marks of the removed parent now name the kept one.
+        carryMergedImports(keepPerson, keepBefore, removePerson, new Map());
+        if (!keepPerson.importId && removePerson.importId) keepPerson.importId = removePerson.importId;
+        for (const [pid, from] of Object.entries(removePerson.importedParents ?? {})) {
+            if (keepPerson.parentIds.includes(pid as PersonId) && !keepBefore.parentIds.includes(pid as PersonId)) {
+                (keepPerson.importedParents ??= {})[pid] = from;
+            }
+        }
+        for (const child of Object.values(this.data.persons)) {
+            const from = child?.importedParents?.[removeId];
+            if (!from) continue;
+            delete child.importedParents![removeId];
+            if (child.parentIds.includes(keepId) && !child.importedParents![keepId]) child.importedParents![keepId] = from;
+        }
+        pruneImportOrigin(this.data);
+
+        // 6e. Lists of people (spec 084 §7): the removed person's place in a
+        // list passes to the kept one; the earlier date of coming into the tree stays.
+        const addedAt = earlierAddedAt(keepPerson.addedAt, removePerson.addedAt);
+        if (addedAt) keepPerson.addedAt = addedAt;
+        onPersonsMerged(this.data, keepId, removeId);
+
         // 7. Delete the removed person
         delete this.data.persons[removeId];
+        // The order of marriages (spec 152 §6): the kept person keeps its own,
+        // the removed one's unions after it (never its order set by hand); a
+        // partner left with one marriage has no order set by hand.
+        this.tidyMarriageOrderMarks([keepId, ...mergedPartnerIds]);
+        // A link of an own record of a part at a couple's event merged away goes (spec 085).
+        // A share the merge left with one copy (the two persons were its only
+        // ones) is an ordinary event.
+        tidyShares(this.data, touchedShares);
 
         // Person merge has its own completion toast — no Undo toast.
         this.commitMutation(strings.undo.mergePersons(keptName), true);
@@ -4017,22 +6644,24 @@ class DataManagerClass {
 
                     // Show password prompt for decryption
                     window.Strom?.UI?.showPasswordPrompt(async (password: string) => {
+                        let data: StromData;
                         try {
-                            const decrypted = await decrypt(imported, password);
-                            const data = JSON.parse(decrypted) as StromData;
-
-                            // Check version compatibility
-                            if (!window.Strom?.UI?.checkJsonVersionBeforeImport(data)) {
-                                return;
-                            }
-
-                            this.beginMutation();
-                            this.data = migrateData(data);
-                            this.commitMutation(strings.undo.loadedData, true);
-                            if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('strom:data-changed'));
-                        } catch {
-                            window.Strom?.UI?.showAlert(strings.encryption.wrongPassword, 'error');
+                            data = JSON.parse(await decrypt(imported, password)) as StromData;
+                        } catch (err) {
+                            // Wrong password only when AES-GCM refused it (GitHub #13).
+                            window.Strom?.UI?.showAlert(cryptoErrorText(err), 'error');
+                            return;
                         }
+
+                        // Check version compatibility
+                        if (!window.Strom?.UI?.checkJsonVersionBeforeImport(data)) {
+                            return;
+                        }
+
+                        this.beginMutation();
+                        this.data = migrateData(data);
+                        this.commitMutation(strings.undo.loadedData, true);
+                        if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('strom:data-changed'));
                     });
                     return;
                 }
@@ -4140,7 +6769,9 @@ class DataManagerClass {
                 const p2 = this.data.persons[partnership.person2Id];
                 if (p1) p1.partnerships = p1.partnerships.filter(id => id !== partnershipId);
                 if (p2) p2.partnerships = p2.partnerships.filter(id => id !== partnershipId);
+                unlinkPortraitsFromUnion(this.data, partnershipId);
                 delete this.data.partnerships[partnershipId];
+                this.tidyMarriageOrderMarks([p1?.id, p2?.id]);
                 repaired = true;
                 break;
             }
@@ -4261,6 +6892,7 @@ class DataManagerClass {
                 if (person) {
                     person.partnerships = person.partnerships.filter(id => id !== partnershipId);
                 }
+                unlinkPortraitsFromUnion(this.data, partnershipId);
                 delete this.data.partnerships[partnershipId];
                 repaired = true;
                 break;
@@ -4286,7 +6918,9 @@ class DataManagerClass {
                 const dp2 = this.data.persons[duplicate.person2Id];
                 if (dp1) dp1.partnerships = dp1.partnerships.filter(id => id !== duplicateId);
                 if (dp2) dp2.partnerships = dp2.partnerships.filter(id => id !== duplicateId);
+                foldUnionPhoto(this.data, duplicate, kept);
                 delete this.data.partnerships[duplicateId];
+                this.tidyMarriageOrderMarks([dp1?.id, dp2?.id]);
                 repaired = true;
                 break;
             }
@@ -4306,7 +6940,7 @@ class DataManagerClass {
                 strings.auditLog.repairedIssue(desc)
             );
         } else {
-            this.pendingBefore = null;   // nothing changed — drop the snapshot
+            if (!this.batchActive) this.pendingBefore = null;   // nothing changed — drop the snapshot (inside a batch it is the batch's)
         }
 
         return repaired;
@@ -4330,3 +6964,10 @@ class DataManagerClass {
 
 // Export singleton instance
 export const DataManager = new DataManagerClass();
+// Names show by the shown tree's own default before Settings (spec 166 C23).
+setTreeNameDisplaySource(() => DataManager.treeNameDisplay());
+
+// The open tree's states take the references of its images once they are stored (spec 135, D6).
+onImagesInterned((treeId, map) => DataManager.internImages(treeId as TreeId, map));
+// The pool's cleanup keeps what those states name (spec 135, D7; a satellite's are asked by the main window).
+registerMemoryImages(() => DataManager.imageIdsInMemory(true)?.ids ?? []);

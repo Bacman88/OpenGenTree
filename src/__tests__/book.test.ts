@@ -279,6 +279,21 @@ describe('the text', () => {
         expect(buildFamilyBook(d, { lang: 'cs', privacy: 'full' }, ENV)).not.toContain('class="book-notes');
     });
 
+    it('a story\'s sources: nothing under the text, numbered in the list at the end; a bare code reads as the title; none without the Sources part (1104)', () => {
+        const d = ostruznik();
+        d.sources!['s4'].refn = 'S0004';
+        d.partnerships['u2' as PartnershipId].story = { status: 'final', text: 'Svatba byla v zimě [S0004].', sources: ['s4', 's3'], facts: ['MARR 1878 Lhota [S0004]'] };
+        const html = buildFamilyBook(d, { lang: 'cs', privacy: 'full' }, ENV);
+        expect(html).toContain('Svatba byla v zimě (Nikým necitovaný pramen).');
+        // No block, no facts, no section under the story's text.
+        expect(html).not.toMatch(/book-story-src|Z čeho text vychází|Opírá se o prameny|MARR 1878/);
+        // The source only the story rests on is in the list at the end under a number.
+        expect(html).toMatch(/<span class="book-pn">P\d+<\/span>Nikým necitovaný pramen/);
+        const off = buildFamilyBook(d, { lang: 'cs', privacy: 'full', parts: { ...defaultBookOptions('cs').parts, sources: false } }, ENV);
+        expect(off).not.toContain('Nikým necitovaný pramen<');
+        expect(off).toContain('Svatba byla v zimě (Nikým necitovaný pramen).');
+    });
+
     it('escapes the text before it renders emphasis', () => {
         const d = ostruznik();
         d.persons['v' as PersonId].story = { status: 'final', text: '<script>alert(1)</script> a **tučně**' };
@@ -541,7 +556,7 @@ describe('typesetting helpers', () => {
         const index = buildLineages(d);
         const rod = rods(index).find(r => r.surname === 'Ostružník')!;
         const spans = rodPlaceSpans(index, rod.id);
-        expect(spans[0]).toEqual({ name: 'Lhota', from: 1850, to: 1880, persons: 2 });
+        expect(spans[0]).toMatchObject({ name: 'Lhota', from: 1850, to: 1880, persons: 2 });
         expect(spans.map(s => s.name)).toContain('Brno');
         const living = new Set(['z', 'zw', 'o']);
         expect(rodPlaceSpans(index, rod.id, id => living.has(id)).map(s => s.name)).toEqual(['Lhota']);
@@ -582,3 +597,115 @@ function generatedTree(lines: number): StromData {
     for (let l = 0; l < lines; l++) grow(`L${l}_`, 1, 1700 + l, `Linie${String.fromCharCode(65 + (l % 26))}${l}`, []);
     return tree(persons, unions);
 }
+
+describe('Family together (spec 085 §2h)', () => {
+    /** The census of 1890 at Bohumil, Ludmila and their children Vojtěch and Anna; `extra`: one more person in it. */
+    function census(extra?: Person): StromData {
+        const d = ostruznik();
+        const ages: Record<string, string> = { f: '40', fw: '35', v: '10', a: '7' };
+        if (extra) { d.persons[extra.id] = extra; ages[extra.id] = '60'; }
+        for (const [pid, age] of Object.entries(ages)) {
+            d.persons[pid as PersonId].events = [{
+                id: `c_${pid}`, type: 'census', date: '1890-12-31', place: 'Lhota', address: 'č. 12', age, shareId: 'sh_c1890', sourceIds: ['s4'],
+            }];
+        }
+        return d;
+    }
+    const chapterOf = (html: string, no: number): string => {
+        const a = html.indexOf(`id="kap-${no}"`);
+        return a < 0 ? '' : html.slice(a, html.indexOf('</article>', a));
+    };
+
+    it('lists an event of the whole family once, with the ages and its footnote, and the partners do not repeat it', () => {
+        const html = buildFamilyBook(census(), { lang: 'cs', privacy: 'full', detail: 'all' }, ENV);
+        const ch = chapterOf(html, 1);
+        expect(ch).toContain('<div class="book-section book-together"><h3 class="book-sub">Rodina spolu</h3>');
+        expect(ch).toMatch(/<strong>Sčítání lidu 1890<\/strong>, 31\. 12\. 1890, Lhota č\. 12: Bohumil 40 let, Ludmila 35, Vojtěch 10, Anna 7\.<sup class="book-p">/);
+        // Once in the text (the life charts keep their tick, titled, as for any event).
+        expect(ch.match(/(?<!title=")Sčítání lidu/g)).toHaveLength(1);
+        expect(ch).not.toContain('class="shared-line');
+    });
+
+    it('a person outside the family among most of it: the block names that person whole (K-D3), the partners do not repeat it', () => {
+        const cizi = p('cizi', 'Ctimír', 'Pokusník', 'male', { birthDate: '1830', deathDate: '1900' });
+        const html = buildFamilyBook(census(cizi), { lang: 'cs', privacy: 'full', detail: 'all' }, ENV);
+        const ch = chapterOf(html, 1);
+        expect(ch).toContain('book-together');
+        expect(ch).toMatch(/Bohumil 40 let, Ludmila 35, Vojtěch 10, Anna 7, Ctimír Pokusník 60\./);
+        expect(ch).not.toContain('class="shared-line');
+    });
+
+    it('a household most of which is outside the family: no block, each partner gets the "with" line with whole names', () => {
+        const d = census();
+        // Four more outside: four of the family among eight is only half.
+        for (const [id, name] of [['cizi1', 'Ctimír'], ['cizi2', 'Radimír'], ['cizi3', 'Florentýn'], ['cizi4', 'Ingomar']] as const) {
+            d.persons[id as PersonId] = p(id, name, 'Pokusník', 'male', { birthDate: '1830', deathDate: '1900' });
+            d.persons[id as PersonId].events = [{ id: `c_${id}`, type: 'census', date: '1890-12-31', place: 'Lhota', address: 'č. 12', age: '60', shareId: 'sh_c1890' }];
+        }
+        const html = buildFamilyBook(d, { lang: 'cs', privacy: 'full', detail: 'all' }, ENV);
+        const ch = chapterOf(html, 1);
+        expect(ch).not.toContain('book-together');
+        expect(ch.replace(/<span class="shared-line-item">([^<]*)<\/span>/g, '$1')).toContain('spolu: Ludmila Sejková, Vojtěch Ostružník <span class="shared-line-more">a další 5</span>');
+        expect(ch).not.toContain('shared-line-mark');
+    });
+});
+
+describe('a person’s family tree as the book’s choice (spec 093 §10)', () => {
+    it('tells the gift’s cut of the person, named after them', async () => {
+        const { giftCutIds } = await import('../gift-tree.js');
+        const { autoBookTitle } = await import('../book-options.js');
+        const d = getDemoTree();
+        const index = buildLineages(d);
+        const personId = (d.defaultPersonId ?? Object.keys(d.persons)[0]) as PersonId;
+        const cut = giftCutIds(index, { recipients: [personId], depth: 1, branches: {} });
+        const model = buildBookModel(d, { kind: 'gift', personId, depth: 1 }, index);
+        expect([...model.personIds].sort()).toEqual([...cut].sort());
+        expect(model.personIds.size).toBeLessThan(Object.keys(d.persons).length);
+        // A deeper cut never has fewer people.
+        expect(buildBookModel(d, { kind: 'gift', personId, depth: 'all' }, index).personIds.size).toBeGreaterThanOrEqual(model.personIds.size);
+        expect(autoBookTitle(d, { kind: 'gift', personId, depth: 1 }, 'en')).toMatch(/^Family tree of /);
+        // Its chapters count the generations from the oldest ancestors, the oldest family first.
+        const gens = model.chapters.map(c => c.gen);
+        expect(Math.max(...gens)).toBeGreaterThan(1);
+        expect(gens[0]).toBe(1);
+    });
+});
+
+describe('the book\'s Normal detail knows a census, military service, naturalization (spec 166 B-N3)', () => {
+    /** Vojtěch's census, service, naturalization, and a fire brigade's feast shared with Hostivít Pečivál, a neighbour outside the family. */
+    function data(): StromData {
+        const d = ostruznik();
+        d.persons['h' as PersonId] = p('h', 'Hostivít', 'Pečivál', 'male', { birthDate: '1878', deathDate: '1945' });
+        d.persons['v' as PersonId].events = [
+            { id: 'vc', type: 'census', date: '1910-12-31', place: 'Kapradinov' },
+            { id: 'vm', type: 'military', date: '1914', place: 'Hrbolatov', note: 'pěší pluk' },
+            { id: 'vn', type: 'naturalization', date: '1921', place: 'Vídeň' },
+            { id: 'vf', type: 'custom', customLabel: 'Hasičská slavnost', date: '1912', place: 'Lhota', shareId: 'sh_f' },
+            { id: 'vs', type: 'education', date: '1894', place: 'Škola Šťovíkov' },
+        ] as never;
+        d.persons['h' as PersonId].events = [{ id: 'hf', type: 'custom', customLabel: 'Hasičská slavnost', date: '1912', place: 'Lhota', shareId: 'sh_f' }] as never;
+        return d;
+    }
+    const chapterOfV = (html: string): string => {
+        const a = html.indexOf('<h3>Vojtěch Ostružník');
+        return html.slice(a, html.indexOf('</section>', a));
+    };
+
+    it('the facts list them as "place (year)"', () => {
+        const v = chapterOfV(buildFamilyBook(data(), { lang: 'en', privacy: 'full', detail: 'brief' }, ENV));
+        expect(v).toContain('<dt>Census</dt><dd>Kapradinov (1910)</dd>');
+        expect(v).toContain('<dt>Military service</dt><dd>Hrbolatov (1914)</dd>');
+        expect(v).toContain('<dt>Naturalization</dt><dd>Vídeň (1921)</dd>');
+    });
+
+    it('the Normal timeline keeps them and an event shared with someone outside the family; schooling stays for All', () => {
+        const normal = chapterOfV(buildFamilyBook(data(), { lang: 'en', privacy: 'full', detail: 'normal' }, ENV));
+        for (const place of ['Kapradinov', 'Hrbolatov', 'Vídeň']) expect(normal).toMatch(new RegExp(`class="pp-row pp-row--own">[\\s\\S]*?${place}`));
+        expect(normal).toContain('Hasičská slavnost');
+        expect(normal).toContain('Hostivít Pečivál');
+        // The chart above the timeline draws every move; the timeline's rows leave the schooling out.
+        expect(normal.slice(normal.indexOf('<div class="pp-seg">'))).not.toContain('Škola Šťovíkov');
+        const all = chapterOfV(buildFamilyBook(data(), { lang: 'en', privacy: 'full', detail: 'all' }, ENV));
+        expect(all.slice(all.indexOf('<div class="pp-seg">'))).toContain('Škola Šťovíkov');
+    });
+});

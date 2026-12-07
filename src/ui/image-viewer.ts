@@ -11,9 +11,18 @@
  * The page disables browser zoom (viewport user-scalable=no), so the viewer
  * does its own: the stage takes all touches (touch-action: none) and the math
  * lives in src/image-zoom.ts.
+ *
+ * An image is a data URL (or another address) or a pooled image's reference
+ * (`\u0000sm:…`, image-src.ts): the viewer reads such an image into an
+ * object URL of its own, revoked when it closes or goes to another item.
  */
 
 import { strings } from '../strings.js';
+import { iconSvg } from '../icons.js';
+import { busySpinHtml } from './busy.js';
+import { poolKeyOf } from '../image-ref.js';
+import { imageBlob } from '../image-src.js';
+import { parseDeviceBridge } from '../research-link.js';
 import {
     ZoomView, ZoomBox, fitView, clampView, zoomAt, panBy, zoomPercent, isFitted, scaleLimits, ZOOM_STEP,
 } from '../image-zoom.js';
@@ -226,6 +235,14 @@ function onKey(e: KeyboardEvent): void {
     if (!isOpen()) return;
     // A dialog opened from the viewer (assigning, hiding) takes its own keys.
     if (document.querySelector('[data-over-viewer]')) return;
+    // A form in the panel (a material's title being edited) takes its own keys too.
+    if (e.target instanceof Element && e.target.closest('[data-own-keys]')) return;
+    if (list?.key?.(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        return;
+    }
     const browse = !!list && (isFitted(view, box) || isCard());
     const handled = (() => {
         switch (e.key) {
@@ -305,12 +322,65 @@ let originalAbort: AbortController | null = null;
 
 function mediaBar(): HTMLElement | null { return el('image-viewer-media'); }
 
+// ==================== POOLED IMAGES ====================
+
+/** Pool key (a turned crop's with its orientation) → the object URL the viewer made for it (revoked by releaseHeld). */
+const heldUrls = new Map<string, string>();
+/** Bumped by releaseHeld: a read still running when the viewer moved on makes no URL. */
+let heldEpoch = 0;
+/** Bumped by every image put on the stage: a late read of an earlier one is dropped. */
+let stageToken = 0;
+
+/** Let the object URLs the viewer made go (it closed, or went to another item). */
+function releaseHeld(): void {
+    heldEpoch++;
+    for (const url of heldUrls.values()) URL.revokeObjectURL(url);
+    heldUrls.clear();
+}
+
+/**
+ * The address to show `value` from: itself, or for a pooled image (or a file
+ * of the bridge on a device) an object URL of the viewer's own (at once when
+ * it has one, else once read; '' when the pool or the bridge gives none).
+ */
+function viewerSrc(value: string): string | Promise<string> {
+    // A file of the research's bridge on a device of the home network (spec 094 P3): its bytes through
+    // the gateway's tunnel (the page's fetch), never asked of that address itself.
+    const device = parseDeviceBridge(value) ? `device:${value}` : null;
+    const id = device ?? poolKeyOf(value);
+    if (!id) return value;
+    const have = heldUrls.get(id);
+    if (have) return have;
+    const epoch = heldEpoch;
+    const read = device ? fetch(value).then(r => (r.ok ? r.blob() : null)) : imageBlob(value);
+    return read.then((blob) => {
+        if (!blob || epoch !== heldEpoch) return '';
+        const again = heldUrls.get(id);
+        if (again) return again;
+        const url = URL.createObjectURL(blob);
+        heldUrls.set(id, url);
+        return url;
+    }, () => '');
+}
+
+/** The object URLs the viewer holds now (tests). */
+export function viewerHeldUrls(): string[] {
+    return [...heldUrls.values()];
+}
+
 /** Show an image in the stage, keeping the view fitted. */
 function showSrc(src: string): void {
     const image = img();
     if (!image) return;
-    image.onload = () => { measure(); fit(); image.style.visibility = ''; };
-    image.src = src;
+    const token = ++stageToken;
+    const put = (url: string): void => {
+        if (!url || token !== stageToken || !isOpen()) return;
+        image.onload = () => { measure(); fit(); image.style.visibility = ''; };
+        image.src = url;
+    };
+    const at = viewerSrc(src);
+    if (typeof at === 'string') put(at);
+    else void at.then(put);
 }
 
 /** Draw the media bar for `original`: the button, the progress, or the chip with "Back to preview". */
@@ -387,14 +457,67 @@ async function loadOriginal(original: ViewerOriginal): Promise<void> {
 }
 let loadedBytes = 0;
 
-/** Open the viewer on an image (data URL); `close` runs after it closes. `original`: its full quality from the research. */
-export function openImageViewer(dataUrl: string, close?: () => void, original?: ViewerOriginal): void {
+/**
+ * The zoom's Portrait | Whole photo (spec 107 §2): two cells at the bottom,
+ * the portrait first; the whole photo the portrait is cut from in the other.
+ * Hidden without a whole photo.
+ */
+function renderWholeSwitch(portrait: string, whole: string | undefined): void {
+    const bar = el('image-viewer-whole');
+    if (!bar) return;
+    bar.innerHTML = '';
+    bar.hidden = !whole;
+    if (!whole) return;
+    bar.setAttribute('aria-label', strings.personPage.portrait);
+    const cell = (label: string, src: string, on: boolean): HTMLButtonElement => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'image-viewer-whole-btn sel-opt';
+        b.dataset.selForm = 'seg';
+        b.dataset.whole = src === whole ? '1' : '0';
+        b.textContent = label;
+        b.setAttribute('aria-pressed', String(on));
+        b.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (b.getAttribute('aria-pressed') === 'true') return;
+            bar.querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', String(x === b)));
+            showSrc(src);
+        });
+        return b;
+    };
+    bar.append(cell(strings.personPage.portrait, portrait, true), cell(strings.personPage.wholePhoto, whole, false));
+}
+
+/**
+ * Open the viewer on an image (data URL); `close` runs after it closes.
+ * `original`: its full quality from the research. `whole`: the whole photo a
+ * portrait is cut from (the Portrait | Whole photo switch).
+ */
+export function openImageViewer(dataUrl: string, close?: () => void, original?: ViewerOriginal, whole?: string | null): void {
     const image = img();
     const ov = overlay();
     if (!image || !ov || !dataUrl) return;
     if (list && isOpen()) closeImageViewer();
+    // A pooled image is read first; one the pool does not give opens nothing (as no image).
+    const at = viewerSrc(dataUrl);
+    if (typeof at !== 'string') {
+        const token = ++stageToken;
+        void at.then((url) => {
+            if (url && token === stageToken) openOn(image, ov, dataUrl, url, close, original, whole);
+        });
+        return;
+    }
+    openOn(image, ov, dataUrl, at, close, original, whole);
+}
+
+/** openImageViewer once the image's address is known (`src`: the value's, `value`: the image as given). */
+function openOn(image: HTMLImageElement, ov: HTMLElement, value: string, src: string, close?: () => void, original?: ViewerOriginal, whole?: string | null): void {
+    if (!src) return;
+    const dataUrl = value;
+    stageToken++;
     previewSrc = dataUrl;
     renderMediaBar(original);
+    renderWholeSwitch(dataUrl, whole ?? undefined);
     if (original?.autoLoad) queueMicrotask(() => { void loadOriginal(original); });
     wire();
     onClose = close ?? null;
@@ -408,7 +531,7 @@ export function openImageViewer(dataUrl: string, close?: () => void, original?: 
     };
     image.style.visibility = 'hidden';
     image.onload = show;
-    image.src = dataUrl;
+    image.src = src;
     ov.classList.add('active');
     if (image.complete && image.naturalWidth > 0) show();
     document.addEventListener('keydown', onKey, true);
@@ -423,12 +546,15 @@ export function closeImageViewer(): void {
     ov.classList.remove('active', 'is-zoomed', 'is-panning', 'is-animating');
     const image = img();
     if (image) { image.onload = null; image.removeAttribute('src'); image.style.transform = ''; }
+    stageToken++;
+    releaseHeld();
     // The original stays in memory only while it is shown.
     originalAbort?.abort();
     originalAbort = null;
     if (originalUrl) URL.revokeObjectURL(originalUrl);
     originalUrl = null;
     renderMediaBar(undefined);
+    renderWholeSwitch('', undefined);
     document.removeEventListener('keydown', onKey, true);
     dismissHint();
     pointers.clear();
@@ -463,6 +589,12 @@ export interface ViewerSlots {
     image: (src: string, preview?: string | null, failed?: () => void) => void;
     /** A card in place of the image (a file the browser does not show). */
     card: (content: HTMLElement) => void;
+    /**
+     * An image still on its way after the tree (spec 116 §4.4): the spinner
+     * with "Loading the photo…", or one that did not come with Try again
+     * (`retry`). The caller draws the item again when it comes.
+     */
+    wait: (state: 'loading' | 'failed', retry?: () => void) => void;
     /** The position line on top ("3 / 14 · Materials of Jan Novák"). */
     pos: (text: string) => void;
     /** A label over the bottom of the image ("Stored preview…"); null: none. */
@@ -477,6 +609,8 @@ export interface ViewerList {
     count: number;
     index: number;
     show: (index: number, slots: ViewerSlots) => void;
+    /** The list's own keys (F2 edits a material's title); true: handled. */
+    key?: (e: KeyboardEvent) => boolean;
 }
 
 let list: ViewerList | null = null;
@@ -495,6 +629,21 @@ export function viewerListIndex(): number {
 }
 
 function listImage(src: string, preview: string | null | undefined, failed: (() => void) | undefined, token: number): void {
+    const a = viewerSrc(src);
+    const b = preview ? viewerSrc(preview) : preview;
+    if (typeof a === 'string' && (b === null || b === undefined || typeof b === 'string')) {
+        listImageAt(a, b, failed, token);
+        return;
+    }
+    // A pooled image (or its preview): read first, then as any other.
+    void Promise.all([a, b]).then(([s, p]) => {
+        if (token !== listToken || !isOpen()) return;
+        if (!s && !p) { failed?.(); return; }
+        listImageAt(s || p!, p, failed, token);
+    });
+}
+
+function listImageAt(src: string, preview: string | null | undefined, failed: (() => void) | undefined, token: number): void {
     const image = img();
     const ov = overlay();
     const card = el('image-viewer-card');
@@ -549,6 +698,33 @@ function listCard(content: HTMLElement, token: number): void {
     dismissHint();
 }
 
+/** The stage's words for an image on its way or one that did not come (white, as the viewer's tools). */
+export function waitMessage(state: 'loading' | 'failed', retry?: () => void): HTMLElement {
+    const box = document.createElement('div');
+    box.className = 'image-viewer-msg';
+    box.setAttribute('role', 'status');
+    const p = strings.photos;
+    if (state === 'loading') {
+        box.innerHTML = busySpinHtml(16);
+        box.append(document.createElement('span'));
+        box.lastElementChild!.textContent = p.loading;
+        return box;
+    }
+    box.innerHTML = iconSvg('image-off', { size: 28, strokeWidth: 1.4 });
+    const text = document.createElement('span');
+    text.textContent = p.failed;
+    box.appendChild(text);
+    if (retry) {
+        const again = document.createElement('button');
+        again.type = 'button';
+        again.className = 'link';
+        again.textContent = strings.busy.retry;
+        again.addEventListener('click', retry);
+        box.appendChild(again);
+    }
+    return box;
+}
+
 /** On a phone the panel is a sheet under the image: the stage ends above it (collapsed). */
 function sheetHeight(): void {
     const ov = overlay();
@@ -584,6 +760,8 @@ function drawListItem(): void {
     const panel = el('image-viewer-panel');
     if (!l || !ov || !panel) return;
     const token = ++listToken;
+    // The object URLs of the item before go (its image stays drawn until this one's comes).
+    releaseHeld();
     listNote(null);
     pointers.clear();
     gesture = null;
@@ -597,6 +775,7 @@ function drawListItem(): void {
     l.show(l.index, {
         image: (src, preview, failed) => { if (token === listToken) listImage(src, preview, failed, token); },
         card: (content) => listCard(content, token),
+        wait: (state, retry) => listCard(waitMessage(state, retry), token),
         pos: (text) => { const p = el('image-viewer-pos'); if (p && token === listToken) p.textContent = text; },
         note: (text) => { if (token === listToken) listNote(text); },
         panel,
@@ -630,6 +809,7 @@ export function redrawViewerList(opts: { stage?: boolean } = {}): void {
     l.show(l.index, {
         image: () => { /* the stage stays */ },
         card: () => { /* the stage stays */ },
+        wait: () => { /* the stage stays */ },
         note: () => { /* the stage stays */ },
         pos: (text) => { const p = el('image-viewer-pos'); if (p && token === listToken) p.textContent = text; },
         panel,

@@ -15,8 +15,9 @@
  * and `1. ` (a Czech date opens a line: "1. ledna 1831 …").
  */
 
-import type { Partnership, Person, StromData } from './types.js';
+import type { Partnership, Person, PersonId, StromData } from './types.js';
 import { yearOf } from './dates.js';
+import { inMarriageOrder } from './marriage-order.js';
 
 /** Where a union's sorting year comes from (partnershipSortKey). */
 export type PartnershipSortSource = 'wedding' | 'children' | 'event';
@@ -54,8 +55,14 @@ export function comparePartnershipKeys(a: PartnershipSortKey, b: PartnershipSort
     return (a.from === 'wedding' ? 0 : 1) - (b.from === 'wedding' ? 0 : 1);
 }
 
-/** Unions in the order of partnershipSortKey; a tie keeps the given order (the person's order in the data). */
-export function partnershipsInOrder<T extends Partnership>(data: StromData, unions: readonly T[]): T[] {
+/**
+ * Unions in the order of the marriages. With `personId` (the unions are
+ * that person's): the person's valid order (marriageOrder, spec 152: set by
+ * hand, else by dates as the diagram has it). Without one (a list of unions
+ * of no one person): by partnershipSortKey; a tie keeps the given order.
+ */
+export function partnershipsInOrder<T extends Partnership>(data: StromData, unions: readonly T[], personId?: PersonId): T[] {
+    if (personId) return inMarriageOrder(data, personId, unions, u => u.id);
     return unions
         .map((u, i) => ({ u, i, k: partnershipSortKey(u, (u.childIds ?? []).map(id => data.persons[id])) }))
         .sort((a, b) => comparePartnershipKeys(a.k, b.k) || a.i - b.i)
@@ -68,7 +75,7 @@ export function partnershipsInOrder<T extends Partnership>(data: StromData, unio
  */
 export function coupleStories(data: StromData, person: Person): Partnership[] {
     return partnershipsInOrder(data, person.partnerships.map(id => data.partnerships[id])
-        .filter((u): u is Partnership => !!u?.story?.text?.trim()));
+        .filter((u): u is Partnership => !!u?.story?.text?.trim()), person.id);
 }
 
 /** How many story chapters the person has: the own story and one per couple's story. */
@@ -141,6 +148,35 @@ function inline(text: string): string {
     return esc(text)
         .replace(/\*\*(?=\S)([^*]+?)\*\*/g, '<strong>$1</strong>')
         .replace(/(^|[^*\p{L}\p{N}])\*(?=[^\s*])([^*\n]*?[^\s*])\*(?![*\p{L}\p{N}])/gu, '$1<em>$2</em>');
+}
+
+/** Something in a text that may be a mark of markdown (a quick test before the work of `storyPlainText`). */
+const MD_HINT = /[*_[<]|^\s*(?:#|-\s)/m;
+
+/**
+ * A story's or a note's text as plain text, without the marks of its markdown:
+ * the set `storyProseHtml` renders (a `#` heading's marks, a `- ` list mark,
+ * `**bold**` and `*italic*`), the same emphasis with underscores, a link
+ * `[label](url)` as its label and `<https://…>` as its address; a `**` left
+ * unpaired (a text cut inside a bold run) goes too. Lines and the rest of the
+ * text stay as written, so `* 1831` (the birth mark) and `1. ledna` stay.
+ * The search of the tree reads and shows a text this way (spec 165 §2).
+ */
+export function storyPlainText(text: string): string {
+    if (!text || !MD_HINT.test(text)) return text;
+    return text.replace(/\r\n?/g, '\n').split('\n').map(line => {
+        const heading = HEADING.exec(line.trim());
+        if (heading) return heading[2];
+        const bullet = BULLET.exec(line);
+        return bullet ? bullet[1] : line;
+    }).join('\n')
+        .replace(/!?\[([^\]\n]*)\]\(\s*([^)\s]*)(?:\s+"[^"\n]*")?\s*\)/g, (_m, label: string, url: string) => label.trim() || url)
+        .replace(/<((?:https?|mailto):[^>\s]+)>/g, '$1')
+        .replace(/\*\*(?=\S)([^*\n]+?)\*\*/g, '$1')
+        .replace(/__(?=\S)([^_\n]+?)__/g, '$1')
+        .replace(/(^|[^*\p{L}\p{N}])\*(?=[^\s*])([^*\n]*?[^\s*])\*(?![*\p{L}\p{N}])/gu, '$1$2')
+        .replace(/(^|[^_\p{L}\p{N}])_(?=[^\s_])([^_\n]*?[^\s_])_(?![_\p{L}\p{N}])/gu, '$1$2')
+        .replace(/\*\*/g, '');
 }
 
 /** Compare a heading with the title: case, emphasis marks and edge punctuation aside. */

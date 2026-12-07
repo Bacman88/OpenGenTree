@@ -4,7 +4,7 @@ import { card } from './helpers.js';
 /**
  * Working lines in the live panel (spec 011): with two or more directions at
  * work "At work" has a row per direction (glyph, name, task, person · since),
- * a click selects one (pressed, its people lit up in the tree, Latest changes
+ * a click selects one (pressed, its people lit up in the tree, the Diary
  * and Up next narrowed to it, Awaiting action never), "All directions" or a
  * second click drops it, the overview's queue filter is the same choice, a
  * selected line that stops stays last, and one line keeps the panel as it
@@ -162,7 +162,7 @@ test.describe('working lines in the live panel', () => {
         await expect(page.locator('#evidence-pill')).toContainText('Předci Jana Nováka');
         await expect(card(page, 'Josef')).toHaveClass(/evidence-hit/);
         await expect(card(page, 'Karel')).toHaveClass(/evidence-dim/);
-        // Latest changes: only the line's, without glyphs.
+        // The Diary: only the line's, without glyphs.
         await expect(sectionSum(page, 'live-sec-changes')).toHaveText('only ↑ Předci Jana Nováka');
         await expect(panel(page).locator('.live-changes li')).toHaveCount(2);
         await expect(panel(page).locator('.live-changes')).not.toContainText('oddací matrika');
@@ -205,10 +205,12 @@ test.describe('working lines in the live panel', () => {
         await expect(ov.locator('.live-section__title').first()).toHaveText('Now · 2 directions');
         const rows = ov.locator('.research-overview__now-row--line');
         await expect(rows).toHaveCount(2);
-        await expect(rows.first()).toHaveClass(/is-selected/);
+        // The selection is only the queue's filter: Now marks neither line (Milan, 17 Nov 2026).
+        await expect(ov.locator('.research-overview__now .is-selected, .research-overview__now .sel-opt')).toHaveCount(0);
         await expect(rows.first()).toContainText('Předci Jana Nováka — Křest Josefa Nováka 1842');
         await expect(rows.first().locator('.research-overview__now-meta')).toHaveText(/^agent-matriky · Josef Novák · since /);
-        await ov.locator('.live-queue-toggle').click();
+        // The panel's Up next unfolded by hand is the same choice in the overview.
+        await expect(ov.locator('.live-queue-toggle')).toHaveAttribute('aria-expanded', 'true');
         const pills = ov.locator('.research-overview__queue-filters .research-overview__filter');
         await expect(pills.and(page.locator('[data-direction="G0001"]'))).toHaveAttribute('aria-checked', 'true');
         // All in the overview drops the panel's selection too.
@@ -222,6 +224,21 @@ test.describe('working lines in the live panel', () => {
         await ov.locator('.research-overview__queue-filters .research-overview__filter[data-direction="G0002"]').click();
         await page.keyboard.press('Escape');
         await expect(line(page, 'G0002')).toHaveAttribute('aria-pressed', 'true');
+    });
+
+    test('the overview\'s Now does not show a line picked by its pill while nobody works', async ({ page }) => {
+        await follow(page, []);
+        await panel(page).locator('.live-panel-expand').click();
+        const ov = page.locator('#research-overview');
+        await expect(ov).toBeVisible();
+        await ov.locator('.research-overview__queue-filters .research-overview__filter[data-direction="G0001"]').click();
+        await expect(ov.locator('.research-overview__queue-filters .research-overview__filter[data-direction="G0001"]')).toHaveAttribute('aria-checked', 'true');
+        // Now says who does what: nobody, no row for the picked line, nothing marked.
+        const now = ov.locator('.research-overview__now');
+        await expect(now.locator('.research-overview__now-row--line')).toHaveCount(0);
+        await expect(now).toContainText('Nobody is working');
+        await expect(now).not.toContainText('Not at work now');
+        await expect(now.locator('.is-selected, .sel-opt')).toHaveCount(0);
     });
 
     test('the selected line stops: it stays selected and last, saying since when it does not work', async ({ page }) => {
@@ -302,7 +319,8 @@ test.describe('working lines from the keyboard', () => {
         await panel(page).locator('.live-panel-expand').click();
         const ov = page.locator('#research-overview');
         await expect(ov).toBeVisible();
-        await ov.locator('.live-queue-toggle').click();
+        // The panel's Up next unfolded by hand is the same choice in the overview.
+        await expect(ov.locator('.live-queue-toggle')).toHaveAttribute('aria-expanded', 'true');
         const pill = (id: string) => ov.locator(`.research-overview__queue-filters .research-overview__filter[data-direction="${id}"]`);
         await pill('G0002').focus();
         await page.keyboard.press('Space');
@@ -320,7 +338,7 @@ for (const [locale, title] of [['en-US', 'At work · 2 directions'], ['de-DE', '
     test.describe(`the line heading with a selection (${locale})`, () => {
         test.use({ locale });
         for (const width of [1024, 1440]) {
-            test(`${width}: the heading and All directions do not overlap or overflow`, async ({ page }) => {
+            test(`${width}: the heading and All directions do not overlap or overflow, nor do the line rows`, async ({ page }) => {
                 await follow(page, [AGENT_UP, AGENT_DOWN], { width, height: 900 });
                 await line(page, 'G0001').click();
                 await expect(line(page, 'G0001')).toHaveAttribute('aria-pressed', 'true');
@@ -335,9 +353,13 @@ for (const [locale, title] of [['en-US', 'At work · 2 directions'], ['de-DE', '
                         apart: t.right <= a.left || a.top >= t.bottom - 1,
                         inside: t.left >= p.left - 0.5 && t.right <= p.right + 0.5 && a.left >= p.left - 0.5 && a.right <= p.right + 0.5,
                         rowFits: row.scrollWidth <= row.clientWidth,
+                        // The line rows' highlight bleeds into the panel's padding without overflowing the list.
+                        linesFit: [...document.querySelectorAll('#live-panel ul.live-lines, #live-panel li.live-line-item')]
+                            .every(e => e.scrollWidth <= e.clientWidth),
+                        bodyFits: (b => b.scrollWidth <= b.clientWidth)(document.querySelector('#live-panel .live-panel-body')!),
                     };
                 });
-                expect(box).toEqual({ apart: true, inside: true, rowFits: true });
+                expect(box).toEqual({ apart: true, inside: true, rowFits: true, linesFit: true, bodyFits: true });
             });
         }
     });

@@ -2,8 +2,7 @@ import { test, expect, Page } from '@playwright/test';
 import { readFileSync } from 'fs';
 import {
     openApp, createFirstPerson, card, cardAction, addRelation, fillPerson,
-    exportTreeJson, importJsonAsNewTree, openTreeActions, openTreeStructure,
-} from './helpers.js';
+    exportTreeJson, importJsonAsNewTree, openTreeActions, runStructure, mergeCreateNewTree, chooseExportPrivacy } from './helpers.js';
 
 /** Build a small couple-with-child tree: Jan + Marie, child Petr. */
 async function buildFamily(page: Page): Promise<void> {
@@ -91,7 +90,7 @@ test('GEDCOM export and re-import through the UI preserves names and relations',
     const pwd = page.locator('#export-password-modal');
     await expect(pwd).toBeVisible();
     // Keep full names (persons without a birth date default to "living").
-    await pwd.locator('#export-privacy-mode').selectOption('full');
+    await chooseExportPrivacy(pwd, 'full');
     const [gedDownload] = await Promise.all([
         page.waitForEvent('download'),
         pwd.locator('#export-submit-btn').click(),
@@ -103,15 +102,10 @@ test('GEDCOM export and re-import through the UI preserves names and relations',
 
     // Import it back as a new tree.
     await page.locator('#gedcom-input').setInputFiles(gedPath);
-    const result = page.locator('#gedcom-result-modal');
+    const result = page.locator('#merge-modal');
     await expect(result).toBeVisible();
     await expect(page.locator('#gedcom-stat-persons')).toHaveText('3');
-    await result.locator('#gedcom-new-tree-btn').click();
-    const importDialog = page.locator('#import-tree-modal');
-    await expect(importDialog).toBeVisible();
-    await importDialog.locator('#import-tree-name').fill('From GEDCOM');
-    await importDialog.getByRole('button', { name: 'Import' }).click();
-    await expect(importDialog).toBeHidden();
+    await mergeCreateNewTree(page, result, 'From GEDCOM');
 
     await expect(card(page, 'Jan')).toBeVisible();
     await expect(card(page, 'Marie')).toBeVisible();
@@ -132,7 +126,7 @@ test('focus export writes only the focused branch, not other families', async ({
     await page.evaluate(() => window.Strom.UI.exportFocusedJSON());
     const pwd = page.locator('#export-password-modal');
     await expect(pwd).toBeVisible();
-    await pwd.locator('#export-privacy-mode').selectOption('full');
+    await chooseExportPrivacy(pwd, 'full');
     const [download] = await Promise.all([
         page.waitForEvent('download'),
         pwd.locator('#export-submit-btn').click(),
@@ -149,8 +143,11 @@ test('invalid JSON import shows a readable error and keeps existing data', async
     await createFirstPerson(page, 'Jan', 'Novak');
 
     await page.locator('#file-input').setInputFiles('e2e/fixtures/broken.json');
-    const validation = page.locator('#validation-modal');
-    await expect(validation).toBeVisible();
+    // A file handed in without its row: the sentence in a toast with "Choose another file" (9a), no alert.
+    const toast = page.locator('.toast:not(.toast--progress)');
+    await expect(toast).toContainText('The file cannot be read: it is neither GEDCOM nor a Strom backup.');
+    await expect(toast.getByRole('button', { name: 'Choose another file' })).toBeVisible();
+    await expect(page.locator('#file-check-modal')).toBeHidden();
     // The app did not crash and the original person is still present.
     await expect(card(page, 'Jan')).toBeVisible();
     expect(await personCount(page)).toBe(1);
@@ -161,19 +158,17 @@ test('garbage GEDCOM import does not crash the app', async ({ page }) => {
     await createFirstPerson(page, 'Jan', 'Novak');
 
     await page.locator('#gedcom-input').setInputFiles('e2e/fixtures/broken.ged');
-    // A lenient parser yields an empty result dialog (0 persons) rather than an
-    // error; either way the app stays alive and the existing tree is untouched.
-    const result = page.locator('#gedcom-result-modal');
-    await expect(result).toBeVisible();
-    await expect(page.locator('#gedcom-stat-persons')).toHaveText('0');
-    await page.evaluate(() => window.Strom.UI.closeGedcomResultDialog());
+    // Not a GEDCOM at all: said by a toast (no element carried it), never an
+    // empty tree made of it; the app stays alive and the tree is untouched.
+    await expect(page.locator('.toast:not(.toast--progress)')).toContainText('The file cannot be read');
+    await expect(page.locator('#merge-modal')).toBeHidden();
     await expect(card(page, 'Jan')).toBeVisible();
     expect(await personCount(page)).toBe(1);
 });
 
 test('demo tree can be exported and re-imported with the same person count', async ({ page }) => {
     await openApp(page);
-    await page.getByRole('button', { name: 'Try a sample tree' }).click();
+    await page.getByRole('button', { name: 'Try the small sample' }).click();
     await expect(page.locator('#empty-state')).toBeHidden();
     const demoCount = await personCount(page);
     expect(demoCount).toBeGreaterThan(3);
@@ -233,7 +228,7 @@ test('CSV export downloads a localized person table', async ({ page }) => {
     await page.evaluate(() => window.Strom.UI.exportTargetTreeCsv());
     const pwd = page.locator('#export-password-modal');
     await expect(pwd).toBeVisible();
-    await pwd.locator('#export-privacy-mode').selectOption('full');
+    await chooseExportPrivacy(pwd, 'full');
     const [download] = await Promise.all([
         page.waitForEvent('download'),
         pwd.locator('#export-submit-btn').click(),
@@ -250,7 +245,7 @@ test('GEDCOM import: rich summary + bulk media attach by file name', async ({ pa
     await createFirstPerson(page, 'Seed', 'Person');
     await page.locator('#gedcom-input').setInputFiles('e2e/fixtures/media-refs.ged');
 
-    const dialog = page.locator('#gedcom-result-modal');
+    const dialog = page.locator('#merge-modal');
     await expect(dialog).toBeVisible();
     await expect(dialog.locator('#gedcom-stat-persons')).toHaveText('2');
     // External media offer is visible and names the count.
@@ -267,14 +262,11 @@ test('GEDCOM import: rich summary + bulk media attach by file name', async ({ pa
     await expect(dialog.locator('#gedcom-stat-photos')).toHaveText('1');
 
     // Import as new tree: the photo really lands on Jan.
-    await dialog.locator('#gedcom-new-tree-btn').click();
-    const importDialog = page.locator('#import-tree-modal');
-    await expect(importDialog).toBeVisible();
-    await importDialog.getByRole('button', { name: 'Import' }).click();
-    await expect(importDialog).toBeHidden();
+    await mergeCreateNewTree(page, dialog);
     const hasPhoto = await page.evaluate(() => {
         const jan = window.Strom.DataManager.getAllPersons().find((p: { firstName: string }) => p.firstName === 'Jan');
-        return !!jan?.photo && jan.photo.startsWith('data:image');
+        // An image stored with the tree is held as its pool reference (spec 135).
+        return !!jan?.photo && (jan.photo.startsWith('data:image') || jan.photo.startsWith('\u0000sm:'));
     });
     expect(hasPhoto).toBe(true);
 });
@@ -287,7 +279,7 @@ test('GEDCOM import: photos referenced by URL download directly (MyHeritage)', a
         route.fulfill({ path: 'e2e/fixtures/avatar.png', contentType: 'image/png' }));
 
     await page.locator('#gedcom-input').setInputFiles('e2e/fixtures/mh-style.ged');
-    const dialog = page.locator('#gedcom-result-modal');
+    const dialog = page.locator('#merge-modal');
     await expect(dialog).toBeVisible();
 
     const downloadBtn = dialog.locator('#gedcom-media-download');
@@ -299,7 +291,31 @@ test('GEDCOM import: photos referenced by URL download directly (MyHeritage)', a
     await expect(dialog.locator('#gedcom-media-row')).toBeHidden();
 });
 
-test('plain GEDCOM import clears stale manager intent; new-tree opens naming dialog', async ({ page }) => {
+test('GEDCOM import: photos by URL that cannot be downloaded say so, with their count (T54)', async ({ page }) => {
+    await openApp(page);
+    await createFirstPerson(page, 'Seed', 'Person');
+    // The CDN link has expired.
+    await page.route('https://cdn.mh-test.example/**', route => route.fulfill({ status: 403, body: '' }));
+
+    await page.locator('#gedcom-input').setInputFiles('e2e/fixtures/mh-style.ged');
+    const dialog = page.locator('#merge-modal');
+    await expect(dialog).toBeVisible();
+    // An earlier change's "Undo" pill on the screen (the seed person's): it must not ride in this message.
+    await page.evaluate(() => (window as unknown as { Strom: { UI: { showUndoToast(d: string): void } } }).Strom.UI.showUndoToast('Seed Person added'));
+    await dialog.locator('#gedcom-media-download').click();
+    await expect(page.locator('.toast').last()).toHaveText(/The photos could not be downloaded \(1\)\./);
+    await expect(page.locator('.toast').last()).not.toContainText('None of the selected files');
+    // No "Undo" of the earlier change rides in the message (read at once: the pill would lend it as the message shows).
+    expect(await page.locator('.toast').last().textContent()).not.toContain('Undo');
+    await expect(page.locator('.undo-toast')).toHaveCount(0);
+    // The link stays offered, with its own label again (T54, tester round 2: "Downloading photos… 1/1" stood).
+    const btn = dialog.locator('#gedcom-media-download');
+    await expect(btn).toBeVisible();
+    await expect(btn).toHaveText('Download photos from the internet');
+    await expect(btn).toBeEnabled();
+});
+
+test('plain GEDCOM import clears stale manager intent: the guide offers the open tree', async ({ page }) => {
     await openApp(page);
     await createFirstPerson(page, 'Emil', 'Fisek');
     await page.route('https://cdn.mh-test.example/**', route =>
@@ -311,33 +327,38 @@ test('plain GEDCOM import clears stale manager intent; new-tree opens naming dia
     // Plain path: the main "Import GEDCOM" entry clears that stale intent.
     await page.evaluate(() => window.Strom.UI.startGedcomImportPlain());
     await page.locator('#gedcom-input').setInputFiles('e2e/fixtures/mh-style.ged');
-    const dialog = page.locator('#gedcom-result-modal');
+    const dialog = page.locator('#merge-modal');
     await expect(dialog).toBeVisible();
     await dialog.locator('#gedcom-media-download').click();
     await expect(page.locator('.toast')).toContainText('1');
 
-    await dialog.locator('#gedcom-new-tree-btn').click();
-    const importDialog = page.locator('#import-tree-modal');
-    await expect(importDialog).toBeVisible();
-    await expect(dialog).toBeHidden();
+    // The guide made it a new tree, not into the open tree (that intent was cleared).
+    await expect(dialog.locator('.merge-s1-modes [data-mode="add"]')).toHaveAttribute('aria-checked', 'true');
+    await mergeCreateNewTree(page, dialog);
 });
 
 test('make a tree from the current view creates a separate tree of the shown people', async ({ page }) => {
     await openApp(page);
-    await page.getByRole('button', { name: 'Try a sample tree' }).click();
+    await page.getByRole('button', { name: 'Try the small sample' }).click();
     await expect(card(page, 'Johan')).toBeVisible();
     const treesBefore = await page.evaluate(() => window.Strom.TreeManager.getTrees().length);
     const shown = await page.evaluate(() => window.Strom.TreeRenderer.getVisiblePersonIds().size);
 
-    // ⋯ → Tree: → Change structure → New tree from view.
-    const structure = await openTreeStructure(page, await openTreeActions(page));
-    await structure.locator('.tree-switcher-action', { hasText: 'New tree from view' }).click();
-    const importDialog = page.locator('#import-tree-modal');
-    await expect(importDialog).toBeVisible();
-    // Name is pre-filled from the focus person.
-    await expect(importDialog.locator('#import-tree-name')).toHaveValue(/Johan/);
-    await importDialog.getByRole('button', { name: 'Import' }).click();
-    await expect(importDialog).toBeHidden();
+    const original = await page.evaluate(() => window.Strom.TreeManager.getTreeMetadata(window.Strom.TreeManager.getActiveTreeId()!)!.name);
+
+    // ⋯ → Tree: → Change structure… → From a selection → Current view → Continue → summary → Create tree.
+    await runStructure(page, 'makeTree', await openTreeActions(page));
+    const dialog = page.locator('#structure-modal');
+    await expect(dialog.locator('#structure-who-tab-view')).toHaveAttribute('aria-selected', 'true');
+    await expect(dialog.locator('.structure-who-chosen')).toHaveText(`Selected: cut · ${shown} people`);
+    await dialog.locator('[data-action="continue"]').click();
+    await expect(dialog).toHaveAttribute('data-step', 'summary');
+    await expect(dialog.locator('.structure-stat b').first()).toHaveText(/^\d+$/);
+    // The name: the tree's and what was chosen.
+    await expect(dialog.locator('#structure-name')).toHaveValue(`${original} — cut`);
+    await dialog.getByRole('button', { name: 'Create tree' }).click();
+    await expect(dialog).toBeHidden();
+    await expect(page.locator('.toast', { hasText: `Tree “${original} — cut” created` })).toBeVisible();
 
     // A new tree exists and it is now active; it has at most the shown people.
     const treesAfter = await page.evaluate(() => window.Strom.TreeManager.getTrees().length);
@@ -348,7 +369,7 @@ test('make a tree from the current view creates a separate tree of the shown peo
     expect(count).toBeLessThanOrEqual(shown + 2);   // + possible glue partners
 });
 
-test('post-import health check offers a review when the data has issues (M6)', async ({ page }) => {
+test('after an import with data issues the tree check opens on them (M6)', async ({ page }) => {
     await openApp(page);
     await createFirstPerson(page, 'Seed', 'Person');
     const bad = {
@@ -370,10 +391,8 @@ test('post-import health check offers a review when the data has issues (M6)', a
     await expect(importDialog).toBeVisible();
     await importDialog.getByRole('button', { name: 'Import' }).click();
 
-    const confirm = page.locator('#confirmation-modal');
-    await expect(confirm).toBeVisible();
-    await expect(confirm).toContainText(/checked the imported data|zkontrolovali/i);
-    await confirm.locator('#confirm-ok-btn').click();
-    await expect(page.locator('#tree-validation-modal')).toBeVisible();
-    await expect(page.locator('#tree-validation-modal')).toContainText(/Death date is before birth|before birth/i);
+    // The tree check's report opens on its data issues, no question first (091 D1).
+    await expect(page.locator('#tree-health-modal')).toBeVisible();
+    await expect(page.locator('#confirmation-modal')).not.toHaveClass(/active/);
+    await expect(page.locator('#tree-health-modal')).toContainText(/Death date is before birth|before birth/i);
 });

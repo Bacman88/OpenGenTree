@@ -26,13 +26,44 @@ import {
     type HiddenRow, type HiddenAlignKind, type DeletedRow, type PlaceSort,
 } from '../history-manage.js';
 import {
-    postBridgeFirst, postBridgeSkip, postBridgeDelete, postBridgeMap, postHistoryAlignUndo, type HistoryWriteRefusal, type HistorySkipBody,
+    postBridgeFirst, postBridgeSkip, postBridgeDelete, postBridgeMap, postHistoryAlignUndo, HISTORY_READ_TIMEOUT_MS,
+    type HistoryWriteRefusal, type HistorySkipBody,
 } from '../history-bridge.js';
 import { HISTORY_ALIGN_FEATURE, researchLinkMark } from '../research-link.js';
 import { historyKindSvg } from '../history-symbols.js';
 import { HISTORY_MANAGE_DIALOG_ID } from './history-ui.js';
+import { HISTORY_STEP_ACTION, satMainForward } from '../windows/window-sat-research.js';
 import { mapUndoBody } from './history-map-ui.js';
 import { uiModule } from './module.js';
+import { undoInToast } from './toast.js';
+import { historyOriginPendKey } from './history-kinds-ui.js';
+import { endPend, isPend, pendAttrs, pendRefusalHtml, pendStatusHtml, startPend, type PendRefusal } from './switch-pend.js';
+import { busyButtonHtml, busySpinHtml, runBusy } from './busy.js';
+import { guardEdit } from './browse-mode-ui.js';
+
+/**
+ * A row's link in text ("Search again", "Map automatically", §5, 5b): its 12 px slot drawn from the start, so
+ * the line does not move; its write on its way, the spinner in the slot after the text (seen past 120 ms, CSS),
+ * the link locked but keeping its focus (`aria-disabled`, not `disabled`).
+ */
+function rowLinkHtml(hm: string, key: string, label: string, busy: boolean): string {
+    const state = busy ? ' aria-disabled="true" aria-busy="true" data-busy="busy"' : '';
+    return ` <button type="button" class="link hm-row-link" data-hm="${hm}" data-key="${esc(key)}"${state}>${esc(label)}`
+        + `<span class="busy-slot is-later" aria-hidden="true">${busy ? busySpinHtml(12) : ''}</span></button>`;
+}
+
+/**
+ * A row's "⋯" (or its button) while its write is on its way (B201, B204): locked but keeping its focus, its
+ * working look drawn with it (the spinner in the icon's place, or beside the words), so a redraw keeps it.
+ */
+export function rowBusyAttrs(busy: boolean): string {
+    return busy ? ' aria-disabled="true" aria-busy="true" data-busy="busy"' : '';
+}
+
+/** The "⋯" of a row: its spinner in the dots' place while the row's write is on its way. */
+export function rowDotsInner(busy: boolean): string {
+    return busy ? busyButtonHtml('⋯', '') : '⋯';
+}
 
 /** Rows drawn at once per group; "Show n more rows" adds as many again. */
 const PAGE = 200;
@@ -146,6 +177,15 @@ export const historyManageMethods = uiModule({
      * (Settings, the person card); Close returns there.
      */
     openHistoryManage(opts: { tab?: ManageTab; place?: string; region?: string } = {}): void {
+        // A satellite with the main window open: the manager is the main window's (its bridge writes every row's
+        // step); it opens there, at the same tab, place or region, and the main window comes forward.
+        const main = satMainForward();
+        if (main) {
+            main.run(HISTORY_STEP_ACTION, {
+                step: 'manage', ...(opts.tab ? { tab: opts.tab } : {}), ...(opts.place ? { place: opts.place } : {}), ...(opts.region ? { region: opts.region } : {}),
+            }, true);
+            return;
+        }
         const modal = document.getElementById(HISTORY_MANAGE_DIALOG_ID);
         if (!modal) return;
         const reopen = modal.classList.contains('active');
@@ -183,6 +223,8 @@ export const historyManageMethods = uiModule({
 
     /** A menu or link opening it (string arguments for inline handlers). */
     openHistoryManageFrom(from: string): void {
+        // View mode (spec 153 §6): History of places is not offered (H4, H5).
+        if (!guardEdit('edit')) return;
         if (from === 'legend') this.closeLifelineHistoryPopups();
         if (from === 'hidden') this.openHistoryManage({ tab: 'hidden' });
         else this.openHistoryManage({ tab: 'regions' });
@@ -206,7 +248,8 @@ export const historyManageMethods = uiModule({
         const env: ManageEnv = {
             lang: lang(),
             features,
-            bridgeUp: !!status && !!ctx.base,
+            // A satellite: the main window's bridge, as the main window mirrors it.
+            bridgeUp: !!status && (!!ctx.base || ctx.viaMain),
             queue: ctx.queue,
             ...(status?.treeState ? { treeState: status.treeState } : {}),
             ...(status?.experiments ? { searchOn: status.experiments.history } : {}),
@@ -242,7 +285,14 @@ export const historyManageMethods = uiModule({
         const back = modal.querySelector<HTMLElement>('.hm-back');
         if (back) back.hidden = !view.detail;
         if (!d || !d.payload) {
-            stateEl.innerHTML = `<p class="hm-state-text">${esc(d && d.payload === null && !d.env.bridgeUp ? h.manageNoBridge : h.manageLoading)}</p>`;
+            const noBridge = !!d && d.payload === null && !d.env.bridgeUp;
+            const failed = d && !noBridge ? this.historyReadFailure(d.rid) : undefined;
+            // §10.3: a read that did not come back within its limit says so, with Try again (not "Loading…" for ever).
+            stateEl.innerHTML = failed
+                ? `<div class="busy-msg is-err hm-read-failed" role="alert"><span class="busy-msg__text">${esc(failed === 'timeout'
+                    ? strings.busy.errTimeout(Math.round(HISTORY_READ_TIMEOUT_MS / 1000)) : strings.busy.errOffline)}</span>`
+                    + `<button type="button" class="link busy-msg__retry" data-hm="readAgain">${esc(strings.busy.retry)}</button></div>`
+                : `<p class="hm-state-text">${esc(noBridge ? h.manageNoBridge : h.manageLoading)}</p>`;
             this.renderHistoryManageTabs(null);
             body.innerHTML = '';
             return;
@@ -263,8 +313,10 @@ export const historyManageMethods = uiModule({
         const switches = head.switches.length
             ? `<ul class="hm-switches">${head.switches.map(sw => `<li class="hm-switch${sw.on ? ' is-on' : ''}" data-switch="${sw.key}">`
                 + `<span class="hm-switch-text">${esc(sw.text)}</span>`
-                + (sw.action === 'off' ? ` <button type="button" class="link hm-state-link" data-hm="switchOff" data-key="${sw.key}">${esc(h.switchOff)}</button>`
+                + (sw.action === 'off' ? ` <button type="button" class="link hm-state-link" data-hm="switchOff" data-key="${sw.key}"${pendAttrs(historyOriginPendKey(d.rid, sw.key))}>${esc(h.switchOff)}</button>`
+                    + pendStatusHtml(historyOriginPendKey(d.rid, sw.key))
                     : sw.action === 'linkOn' ? ` <button type="button" class="link hm-state-link" data-hm="switchOn" data-key="${sw.key}">${researchActionLabel(h.switchOnLink, researchLinkMark('experiment', { experimentDo: 'on' }), { size: 12 })}</button>` : '')
+                + pendRefusalHtml(historyOriginPendKey(d.rid, sw.key))
                 + '</li>').join('')}</ul>`
             : '';
         stateEl.innerHTML = `<p class="hm-state-text">${esc(head.text)}${link}</p>`
@@ -284,8 +336,12 @@ export const historyManageMethods = uiModule({
             return;
         }
         const scrollTop = body.scrollTop;
+        // A row's link keeps its focus across the redraw (its write on its way, §5).
+        const linkFocus = activeEl && body.contains(activeEl) && activeEl.matches('.hm-row-link[data-hm][data-key]')
+            ? `.hm-row-link[data-hm="${CSS.escape(activeEl.dataset.hm!)}"][data-key="${CSS.escape(activeEl.dataset.key!)}"]` : '';
         body.innerHTML = this.historyManageList(d, rows);
         body.scrollTop = scrollTop;
+        if (linkFocus) body.querySelector<HTMLElement>(linkFocus)?.focus({ preventScroll: true });
         if (view.focusPlace && view.tab === 'places') {
             const row = body.querySelector<HTMLElement>(`[data-place="${CSS.escape(view.focusPlace)}"]`);
             row?.classList.add('is-focus');
@@ -324,9 +380,9 @@ export const historyManageMethods = uiModule({
         if (rows && view.tab === 'deleted' && !rows.deleted.length) view.tab = 'hidden';
         tabs.innerHTML = list.map(([tab, label, n]) => {
             const on = tab === view.tab;
-            return `<button type="button" role="tab" class="hm-tab${on ? ' is-active' : ''}" id="hm-tab-${tab}" data-tab="${tab}"`
+            return `<button type="button" role="tab" class="hm-tab sel-tab${on ? ' is-active' : ''}" data-sel-dir="down" id="hm-tab-${tab}" data-tab="${tab}"`
                 + ` aria-selected="${on}" aria-controls="history-manage-body" tabindex="${on ? 0 : -1}">`
-                + `${esc(label)} <span class="hm-tab-count">${n}</span></button>`;
+                + `<span class="sel-l" data-label="${esc(label)}">${esc(label)}</span> <span class="hm-tab-count">${n}</span></button>`;
         }).join('');
         const count = document.getElementById('history-manage-count');
         const clear = document.getElementById('history-manage-clear');
@@ -434,7 +490,7 @@ export const historyManageMethods = uiModule({
             : r.kind === 'place' ? '<span class="hm-mark is-place" aria-hidden="true">▲</span>' : '';
         const busy = view.busy.has(r.key);
         const link = r.link
-            ? ` <button type="button" class="link hm-row-link" data-hm="${r.link}" data-key="${esc(r.key)}"${busy ? ' disabled' : ''}>${esc(r.link === 'searchAgain' ? h.searchAgain : h.showAgain)}</button>` : '';
+            ? rowLinkHtml(r.link, r.key, r.link === 'searchAgain' ? h.searchAgain : h.showAgain, busy) : '';
         const state = r.state
             ? `<span class="hm-r-state-line"><span class="hm-glyph" aria-hidden="true">${esc(r.glyph)}</span><span>${esc(r.state)}</span></span>`
                 + (r.why ? `<span class="hm-r-why">${esc(r.why)}</span>` : '') + link
@@ -452,7 +508,7 @@ export const historyManageMethods = uiModule({
             + `<div class="hm-r-count"><span class="hm-r-events">${r.events === null ? '–' : r.events}</span>`
             + (r.hidden ? `<span class="hm-r-hidden">${esc(h.regionHidden(r.hidden))}</span>` : '') + '</div>'
             + `<div class="hm-r-act">${actions.length
-                ? `<button type="button" class="hm-dots" data-hm="menu" data-kind="region" data-key="${esc(r.key)}" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(h.more)}"${busy ? ' disabled' : ''}>⋯</button>` : ''}`
+                ? `<button type="button" class="hm-dots" data-hm="menu" data-kind="region" data-key="${esc(r.key)}" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(h.more)}"${rowBusyAttrs(busy)}>${rowDotsInner(busy)}</button>` : ''}`
             + `<span class="hm-chev" aria-hidden="true">${r.open ? '›' : ''}</span></div>`
             + '</div>'
             + (note ? this.historyManageNote(r.key, note) : '');
@@ -466,6 +522,13 @@ export const historyManageMethods = uiModule({
         if (r.actions.includes('hideAll')) out.push({ id: 'hideAll', label: h.hideAllMenu, sub: h.hideAllSub });
         if (r.actions.includes('skip')) out.push({ id: 'skip', label: h.skipRegionMenu, sub: h.skipRegionSub });
         return out;
+    },
+
+    /** "Houses in this town (N) ›" of a place whose town has family houses (spec 030 §5): the Houses window on it. */
+    historyManageHousesLink(r: PlaceRow): string {
+        if (r.under) return '';
+        const n = this.townFamilyHouseCount(r.name);
+        return n ? `<button type="button" class="link hm-row-link hm-houses" data-hm="houses" data-key="${esc(r.key)}" data-town="${esc(r.name)}">${esc(strings.houses.familyHouses.townLink(n))}</button>` : '';
     },
 
     historyManagePlaceRow(r: PlaceRow, group: string): string {
@@ -485,12 +548,13 @@ export const historyManageMethods = uiModule({
             + (r.why ? `<span class="hm-p-why">${esc(r.why)}</span>` : '')
             + kindsFillHtml(r.fill, 'hm-p-fill') + '</div>'
             + (r.state || r.link ? `<span class="hm-p-state tone-${r.tone}">${esc(r.state)}`
-                + (r.link ? ` <button type="button" class="link hm-row-link" data-hm="${r.link === 'auto' ? 'mapAuto' : 'searchAgainPlace'}" data-key="${esc(r.key)}"${busy ? ' disabled' : ''}>${esc(r.link === 'auto' ? h.mapAuto : h.searchAgain)}</button>` : '')
+                + (r.link ? rowLinkHtml(r.link === 'auto' ? 'mapAuto' : 'searchAgainPlace', r.key, r.link === 'auto' ? h.mapAuto : h.searchAgain, busy) : '')
                 + '</span>' : '')
             + (r.events !== null && group === 'all' ? `<span class="hm-p-count">${r.events}</span>` : '')
             + (assign ? `<button type="button" class="hm-assign" data-hm="assign" data-key="${esc(r.key)}">${esc(h.assign)}</button>` : '')
             + (find ? `<button type="button" class="link hm-row-link" data-hm="find" data-key="${esc(r.key)}">${esc(h.placeFind)}</button>` : '')
-            + (actions.length ? `<button type="button" class="hm-dots" data-hm="menu" data-kind="place" data-key="${esc(r.key)}" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(h.more)}"${busy ? ' disabled' : ''}>⋯</button>` : '')
+            + this.historyManageHousesLink(r)
+            + (actions.length ? `<button type="button" class="hm-dots" data-hm="menu" data-kind="place" data-key="${esc(r.key)}" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(h.more)}"${rowBusyAttrs(busy)}>${rowDotsInner(busy)}</button>` : '')
             + '</div>'
             + (note ? this.historyManageNote(`place:${r.key}`, note) : '');
     },
@@ -533,7 +597,8 @@ export const historyManageMethods = uiModule({
         return `<div class="hm-row hm-align-kind" data-kind="${k.kind}">`
             + `<span class="hm-ak-mark" aria-hidden="true">${historyKindSvg(k.kind, 15)}</span>`
             + `<span class="hm-h-main"><span class="hm-h-text">${esc(shown)} · ${k.n}</span><span class="hm-h-meta">${esc(h.hiddenAlignMeta(k.general, k.local))}</span></span>`
-            + (canShow ? `<button type="button" class="hm-ak-act" data-hm="showAgainKind" data-key="${k.kind}"${view.busy.has(`kind:${k.kind}`) ? ' disabled' : ''}>${esc(h.showAgain)}</button>` : '')
+            + (canShow ? `<button type="button" class="hm-ak-act" data-hm="showAgainKind" data-key="${k.kind}"${rowBusyAttrs(view.busy.has(`kind:${k.kind}`))}>`
+                + `${busyButtonHtml(esc(h.showAgain), strings.busy.saving)}</button>` : '')
             + '</div>';
     },
 
@@ -548,7 +613,8 @@ export const historyManageMethods = uiModule({
         return `<div class="hm-row hm-hidden hm-deleted" data-event="${esc(r.event)}">`
             + `<span class="hm-h-year">${esc(r.year)}</span>`
             + `<span class="hm-h-main"><span class="hm-h-text"${langAttr(r.textLang)}>${esc(r.text)}</span><span class="hm-h-meta">${esc(r.meta)}</span></span>`
-            + (canRestore ? `<button type="button" class="link hm-h-act" data-hm="restoreDeleted" data-key="${esc(r.event)}"${view.busy.has(`deleted:${r.event}`) ? ' disabled' : ''}>${esc(h.restoreDeleted)}</button>` : '')
+            + (canRestore ? `<button type="button" class="link hm-h-act" data-hm="restoreDeleted" data-key="${esc(r.event)}"${rowBusyAttrs(view.busy.has(`deleted:${r.event}`))}>${esc(h.restoreDeleted)}`
+                + `<span class="busy-slot is-later" aria-hidden="true">${view.busy.has(`deleted:${r.event}`) ? busySpinHtml(12) : ''}</span></button>` : '')
             + '</div>'
             + (note ? this.historyManageNote(`deleted:${r.event}`, note) : '');
     },
@@ -587,7 +653,7 @@ export const historyManageMethods = uiModule({
                 : '<span class="hm-mark is-region" aria-hidden="true"></span>';
         const dots = row?.actions.length
             ? `<button type="button" class="hm-dots hm-detail-dots" data-hm="menu" data-kind="region" data-key="${esc(key)}" aria-haspopup="menu" aria-expanded="false"`
-                + ` aria-label="${esc(strings.history.more)}" data-hfocus="dots"${view.busy.has(key) ? ' disabled' : ''}>⋯</button>` : '';
+                + ` aria-label="${esc(strings.history.more)}" data-hfocus="dots"${rowBusyAttrs(view.busy.has(key))}>${rowDotsInner(view.busy.has(key))}</button>` : '';
         // §6a.6: a place done — "Search again in the research" opens the research's terminal (nothing starts here).
         const placeKeyOf = owner === 'place' ? key.slice('place:'.length) : '';
         const again = placeKeyOf && this.historyPlaceSearchAgainShown(placeKeyOf)
@@ -704,6 +770,28 @@ export const historyManageMethods = uiModule({
         });
     },
 
+    /**
+     * The header's "Switch off" of the history of regions or of places (6.1, B197): the link dashed and locked with
+     * "Turning off…" until the research answers; refused, its sentence under the switch's line with "Try again".
+     */
+    async historyManageSwitchOff(which: 'regions' | 'places'): Promise<void> {
+        const rid = this.historyManageDrawn()?.rid;
+        if (!rid) return;
+        const key = historyOriginPendKey(rid, which);
+        if (isPend(key)) return;
+        startPend(key, { label: strings.busy.turningOff, redraw: () => this.renderHistoryManage() });
+        this.renderHistoryManage();
+        let refused: PendRefusal | undefined;
+        const ok = await this.historyDisableSearch(which, {
+            onRefused: (text, alt) => {
+                refused = { text, retry: () => void this.historyManageSwitchOff(which), ...(alt ? { alt } : {}) };
+            },
+        });
+        await endPend(key, ok ? undefined : refused);
+        this.renderHistoryManage();
+        this.renderHistorySettingsIfOpen();
+    },
+
     historyManageTab(tab: ManageTab): void {
         if (view.tab === tab) return;
         view.tab = tab;
@@ -716,6 +804,8 @@ export const historyManageMethods = uiModule({
         const t = e.target as HTMLElement;
         const el = t.closest<HTMLElement>('[data-hm]');
         if (!el || !(e.currentTarget as HTMLElement).contains(el)) return;
+        // A row's write on its way: its button and "⋯" wait (drawn locked, focus kept).
+        if (el.getAttribute('aria-busy') === 'true') return;
         const act = el.dataset.hm;
         const key = el.dataset.key ?? '';
         switch (act) {
@@ -725,7 +815,16 @@ export const historyManageMethods = uiModule({
                 return;
             case 'back': this.closeHistoryManageDetail(); return;
             case 'enable': this.historyEnableSearch(); return;
-            case 'switchOff': if (key === 'regions' || key === 'places') void this.historyDisableSearch(key); return;
+            case 'readAgain': {
+                const d = this.historyManageDrawn();
+                if (!d) return;
+                // The read starts at once (its failure is cleared while it runs): "Loading…" again until it ends.
+                const read = this.historyReadRetry(d.rid);
+                this.renderHistoryManage();
+                void read;
+                return;
+            }
+            case 'switchOff': if (key === 'regions' || key === 'places') void this.historyManageSwitchOff(key); return;
             case 'switchOn': if (key === 'regions' || key === 'places') this.historyLaunchExperiment('on', key); return;
             case 'state':
                 view.stateOpen = !view.stateOpen;
@@ -745,7 +844,9 @@ export const historyManageMethods = uiModule({
             case 'showAgain': this.historyManageShowAgain(key); return;
             case 'assign': this.historyManagePlaceHook('assign')?.(key); return;
             case 'find': this.historyManagePlaceHook('find')?.(key); return;
-            case 'placeAgain': void this.historyPlaceSearchAgain(key); return;
+            case 'houses': if (el.dataset.town) this.showTownHouses(el.dataset.town, HISTORY_MANAGE_DIALOG_ID); return;
+            // Working from the click until the research answers (B192): one send however often it is asked.
+            case 'placeAgain': void runBusy(el, () => this.historyPlaceSearchAgain(key), { label: strings.busy.sending, kind: 'write' }); return;
             case 'restoreHidden': this.historyManageRestoreHidden(Number(el.dataset.index)); return;
             case 'kindsToggle': this.historyKindsManageToggle(); return;
             case 'align': this.openHistoryAlign(); return;
@@ -856,7 +957,8 @@ export const historyManageMethods = uiModule({
         this.renderHistoryManage();
         this.showToast(strings.history.toastAuto(name), 8000, {
             kind: 'history-map',
-            action: { label: strings.history.undo, run: () => { void this.historyMapWrite(undo); } },
+            // Undo works in the toast (§4): "Undoing…", then its end there.
+            action: { label: strings.history.undo, run: () => undoInToast(said => this.historyMapWrite(undo, said)), work: { label: strings.busy.reverting, sub: name } },
         });
     },
 
@@ -977,9 +1079,13 @@ export const historyManageMethods = uiModule({
     },
 
     /** `POST /history/skip` (or its undo): a toast, Undo for a skip; the history read again. */
-    async historyManageSkip(body: HistorySkipBody, rowKey: string): Promise<void> {
+    /**
+     * `said`: the toast's Undo working in it (§4): the row stays as it is, a refusal's sentence goes there and its
+     * end ("Search again…" said) is the toast's.
+     */
+    async historyManageSkip(body: HistorySkipBody, rowKey: string, said?: (text: string) => void): Promise<boolean> {
         const d = this.historyManageDrawn();
-        if (!d?.base || view.busy.has(rowKey)) return;
+        if (!d?.base || view.busy.has(rowKey)) return false;
         const h = strings.history;
         view.busy.add(rowKey);
         view.notes.delete(rowKey);
@@ -987,7 +1093,13 @@ export const historyManageMethods = uiModule({
         const before = this.researchHeadNow(d.rid);
         const r = await postBridgeSkip(d.base, body, d.features);
         view.busy.delete(rowKey);
-        if (!r.ok) { this.historyManageRefused(rowKey, r); return; }
+        if (!r.ok) {
+            if (said) {
+                said(this.historyMapRefusedText(r));
+                this.renderHistoryManage();
+            } else this.historyManageRefused(rowKey, r);
+            return false;
+        }
         this.historyManageWritten(d.rid, before, r);
         const undo = body.do === 'undo';
         const name = 'region' in body ? this.historyManageRegionName(body.region) : d.names.place(body.place);
@@ -995,10 +1107,21 @@ export const historyManageMethods = uiModule({
             : (undo ? h.toastSearchAgainPlace(name) : h.toastSkippedPlace(name));
         const back: HistorySkipBody = 'region' in body ? { region: body.region, ...(undo ? {} : { do: 'undo' as const }) }
             : { place: body.place, ...(undo ? {} : { do: 'undo' as const }) };
+        if (said) {
+            this.renderHistoryManage();
+            return true;
+        }
+        const backName = 'region' in back ? this.historyManageRegionName(back.region) : d.names.place(back.place);
         this.showToast(text, undo ? 4000 : 8000, undo ? {} : {
-            action: { label: h.undo, run: () => { void this.historyManageSkip(back, rowKey); } },
+            // Undo works in the toast (§4): "Undoing…", then "Search again" said there.
+            action: {
+                label: h.undo, work: { label: strings.busy.reverting, sub: backName },
+                run: () => undoInToast(s => this.historyManageSkip(back, rowKey, s),
+                    'region' in back ? h.toastSearchAgain(backName) : h.toastSearchAgainPlace(backName)),
+            },
         });
         this.renderHistoryManage();
+        return true;
     },
 
     /** The Hidden tab's "Restore" / "Show again". */

@@ -8,7 +8,7 @@
  *   and any other section remembered open are computed when the dialog
  *   opens; the rest on idle callbacks (family lines → life → time → quality →
  *   highlights, one per callback) or at once when expanded first.
- * - A section still calculating shows "Calculating…" after 150 ms and keeps
+ * - A section still calculating shows "Calculating…" after 120 ms and keeps
  *   it at least 300 ms once shown (aria-busy on its body).
  * - Results are cached by section + tree + chosen person + revision; the
  *   revision moves on every data change (edits and undo included) and tree
@@ -26,15 +26,19 @@
  *   evidence pill with "Back to overview", which reopens it where it was).
  */
 
+import { BUSY_SHOW_MS, BUSY_MIN_MS as BUSY_HOLD_MS, busyButtonHtml } from './busy.js';
+import { treeMedia } from '../media.js';
 import { DataManager } from '../data.js';
 import { TreeManager } from '../tree-manager.js';
 import { TreeRenderer } from '../renderer.js';
 import { strings, getCurrentLanguage } from '../strings.js';
-import { LAST_FOCUSED, Person, PersonId, StromData, TreeId } from '../types.js';
+import { Person, PersonId, StromData, TreeId } from '../types.js';
+import { LAST_FOCUSED } from '../model-values.js';
 import {
     validateTreeData, translateValidationType, groupValidationIssues, validationCounts, ValidationResult, ValidationIssue,
 } from '../validation.js';
-import { validationSummaryText, validationGroupTitle } from './tree-stats.js';
+import { validationSummaryText, validationGroupTitle } from './tree-health-errors-ui.js';
+import { STATS_TOPICS, type StatsOptions, type StatsTopic } from '../tree-stats.js';
 import { QUALITY_CHANGED_EVENT } from './quality-ui.js';
 import {
     AncestorOverview, FocusCard, GrandparentLine, ancestorGenerationLabel, ancestorGenerations, birthYearOf,
@@ -43,7 +47,7 @@ import {
     DeathAgeSummary, PeriodMedian, GenerationChildren, Rememberer, rememberers, remembererGaps, remembererDeathGaps,
     researchCertainty, ResearchCertainty, CertaintyCounts, percentNumber,
 } from '../tree-overview.js';
-import { FACT_STATUSES } from '../types.js';
+import { FACT_STATUSES } from '../model-values.js';
 import { factStatusLabel } from './fact-status.js';
 import { computeFamilyStats, computeCompleteness, computeEvidenceGaps, EvidenceKind, FamilyStats, Completeness } from '../stats.js';
 import { isLivingPerson, inferBirthUpperBounds } from '../privacy.js';
@@ -51,21 +55,27 @@ import { findComponents, componentName } from '../components.js';
 import { orphanedPlaceKeys } from '../places.js';
 import { totalPhotoBytes } from '../photo.js';
 import { totalAttachmentBytes, ATTACHMENT_WARN_BYTES } from '../attachments.js';
+import { imageLoads } from '../image-loads.js';
 import { upcomingAnniversaries, Anniversary } from '../anniversaries.js';
 import { SettingsManager } from '../settings.js';
 import { shownName } from '../person-name.js';
 import { openPersonPopover } from './person-popover.js';
 import { yearOf } from '../dates.js';
 import { uiModule } from './module.js';
+import { liveSession } from './research-ui.js';
+import { barHtml } from './prog-bar.js';
 import { evidenceIds, type HighlightGroup } from './evidence-ui.js';
+import { healthDay } from './tree-health-ui.js';
 import { setRodSelection } from './rod-view.js';
 import {
     LineageIndex, Rod, RodId, SMALL_ROD_MAX_MEMBERS, buildLineages, marriedInto, otherFamilyRods, rodGenerations, rodLabels, rodOf,
 } from '../lineage.js';
 import {
     RodSort, ROD_SORTS, ROD_SEARCH_FROM, isRodSort, sortRods, rodAxis, rodBar, searchRods, romanNumeral, founderPlace,
-    rodLivingCount,
+    rodLivingCount, rodHouses,
 } from '../rods-overview.js';
+import { collectHouses, houseTitle, type TreeHouse } from '../houses.js';
+import type { HouseId } from '../types.js';
 
 export type SectionId = 'focus' | 'ancestors' | 'rods' | 'life' | 'time' | 'quality' | 'highlights';
 
@@ -107,6 +117,14 @@ const ANNIVERSARY_SOON_DAYS = 7;
 /** A completeness bar below this share is drawn in the accent (a thin spot). */
 const LOW_SHARE = 0.5;
 const DEFAULT_OPEN: readonly SectionId[] = ['focus', 'ancestors'];
+/**
+ * View mode (spec 153 §4): no "What to focus on" and no Data quality — the checks and what is missing stay
+ * out of sight; the header and the other sections as ever.
+ */
+const BROWSE_HIDDEN: ReadonlySet<SectionId> = new Set<SectionId>(['focus', 'quality']);
+function shownSections(list: readonly SectionId[]): readonly SectionId[] {
+    return DataManager.isBrowse() ? list.filter(id => !BROWSE_HIDDEN.has(id)) : list;
+}
 const OPEN_KEY = 'overview.open';
 /** Ancestors › Ask the family: '1' when open (collapsed by default). */
 const REMEMBERERS_KEY = 'overview.rememberers';
@@ -115,10 +133,10 @@ const REFRESH_DELAY_MS = 120;
 const rootKey = (treeId: string): string => `overview.root.${treeId}`;
 const recentKey = (treeId: string): string => `overview.recent.${treeId}`;
 const MAX_RECENT = 3;
-/** "Calculating…" appears after this long … */
-const BUSY_DELAY_MS = 150;
-/** … and, once shown, stays at least this long. */
-const BUSY_MIN_MS = 300;
+/** "Calculating…" appears after this long (the app's one threshold, waiting buttons §8: 120 ms) … */
+const BUSY_DELAY_MS = BUSY_SHOW_MS;
+/** … and, once shown, stays at least this long (300 ms). */
+const BUSY_MIN_MS = BUSY_HOLD_MS;
 /** Ancestor rows shown at least (empty generations padded). */
 const MIN_ANCESTOR_ROWS = 3;
 /** A touch screen: no tooltips to read. */
@@ -145,6 +163,30 @@ const cache = new Map<string, unknown>();
 const scrollMemory = new Map<string, number>();
 /** Closes the person popover (null: none open). */
 let closePopover: (() => void) | null = null;
+/** Watches the head's height on a phone (a title on more lines): the person row sticks right under it. */
+let titlebarObserver: ResizeObserver | null = null;
+
+/** The head's height as --tov-bar-h on the dialog (CSS: the sticky person row's top on a phone). */
+/**
+ * The inside of a button that opens the tree check (C102): its short working words drawn with it, so the button
+ * keeps its width while the check runs (the sentence with the count would widen it by half).
+ */
+function checkBtn(label: string): string {
+    const esc = (t: string): string => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    return busyButtonHtml(esc(label), strings.busy.checking, undefined, { own: true });
+}
+
+function watchTitlebarHeight(overlay: HTMLElement): void {
+    titlebarObserver?.disconnect();
+    titlebarObserver = null;
+    const bar = overlay.querySelector<HTMLElement>('.tov-titlebar');
+    const modal = overlay.querySelector<HTMLElement>('.modal.tov');
+    if (!bar || !modal || typeof ResizeObserver === 'undefined') return;
+    const set = (): void => modal.style.setProperty('--tov-bar-h', `${bar.offsetHeight}px`);
+    set();
+    titlebarObserver = new ResizeObserver(set);
+    titlebarObserver.observe(bar);
+}
 /** The debounced refresh after an edit (null: none scheduled). */
 let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 /** An edit came while a question was being edited: refresh when the editor closes. */
@@ -462,6 +504,59 @@ interface HighlightsData {
     stats: FamilyStats;
     avgChildren: number | null;
     anniversaries: Anniversary[];
+    /** The tree's houses (spec 145 T9 §2); null in a tree without one. */
+    houses: OverviewHouses | null;
+}
+
+/** The houses line of the Highlights: their number, those with history, the house one family held longest. */
+export interface OverviewHouses {
+    count: number;
+    withHistory: number;
+    longest?: { id: HouseId; title: string; years: number };
+}
+
+/** The houses line's numbers (spec 145 T9 §2) from the whole tree's houses; null without a house. */
+export function overviewHouses(houses: readonly TreeHouse[]): OverviewHouses | null {
+    if (houses.length === 0) return null;
+    let longest: OverviewHouses['longest'];
+    for (const h of houses) {
+        if (h.familyYears !== undefined && h.familyYears > 0 && (!longest || h.familyYears > longest.years)) {
+            longest = { id: h.id, title: houseTitle(h), years: h.familyYears };
+        }
+    }
+    return { count: houses.length, withHistory: houses.filter(h => h.overThreshold).length, ...(longest ? { longest } : {}) };
+}
+
+/** A family line's houses fact (spec 145 T9 §6): see `treeOverviewRodHousesHtml`. */
+export function rodHousesFactHtml(data: StromData, rod: Rod, houses: readonly TreeHouse[], viewMode: boolean, esc: (s: string) => string): string {
+    const r = strings.treeOverview.rods;
+    const { count, main } = rodHouses(data, rod, houses);
+    if (count === 0) return '';
+    const n = esc(r.housesValue(count));
+    const number = viewMode ? n
+        : `<button type="button" class="tov-link" data-tov="stats" data-topic="houses" data-rod="${esc(rod.id)}">${n}</button>`;
+    const top = main[0];
+    if (!top) return number;
+    const years = top.from === undefined ? '' : top.from === top.to ? String(top.from) : `${top.from}–${top.to}`;
+    const mark = '\u0000';
+    const link = `<button type="button" class="tov-link" data-tov="house" data-id="${esc(top.house.id)}">${esc(houseTitle(top.house))}</button>`;
+    return `${number} · ${esc(r.mainHouse(mark, years)).replace(mark, link)}`;
+}
+
+/**
+ * The houses line (spec 145 T9 §2): "Houses: 12, 5 with history · longest one
+ * family: <house>, 142 years"; each part opens the Houses window or the house.
+ */
+export function overviewHousesLineHtml(h: OverviewHouses, esc: (s: string) => string): string {
+    const t = strings.treeOverview;
+    const parts = [`<button type="button" class="tov-link" data-tov="houses">${esc(t.housesCount(h.count))}</button>`];
+    if (h.withHistory > 0) parts.push(`, <button type="button" class="tov-link" data-tov="houses-history">${esc(t.housesHistory(h.withHistory))}</button>`);
+    if (h.longest) {
+        const mark = '\u0000';
+        const link = `<button type="button" class="tov-link" data-tov="house" data-id="${esc(h.longest.id)}">${esc(h.longest.title)}</button>`;
+        parts.push(` <span class="ds-sep" aria-hidden="true">·</span> ${esc(t.housesLongest(mark, h.longest.years)).replace(mark, link)}`);
+    }
+    return `<p class="ds-line">${parts.join('')}</p>`;
 }
 
 interface FocusData {
@@ -473,6 +568,24 @@ interface AncestorData {
     overview: AncestorOverview | null;
     lines: GrandparentLine[];
     lineEnds: PersonId[];
+}
+
+/**
+ * What a Consistency finding is about, after its type: the godparent or the place (without it the line says
+ * "a godparent keeps turning up" and never which one), the house (spec 145 T9), a number without a town
+ * by its fact ("Residence 1851: čp. 27"); '' for the others.
+ */
+export function consistencyFindingSubject(issue: Pick<ValidationIssue, 'type' | 'subject'>): string {
+    const t = strings.treeOverview;
+    if (!issue.subject) return '';
+    switch (issue.type) {
+        case 'recurringGodparent': return t.findingGodparent(issue.subject);
+        case 'placeSpelling': return t.findingPlace(issue.subject);
+        case 'houseNumbersOverlap':
+        case 'houseNoLocation': return t.findingHouse(issue.subject);
+        case 'houseNumberNoTown': return issue.subject;
+        default: return '';
+    }
 }
 
 export const treeOverviewMethods = uiModule({
@@ -512,6 +625,7 @@ export const treeOverviewMethods = uiModule({
         overlay.id = OVERLAY_ID;
         overlay.innerHTML = this.treeOverviewShellHtml(overviewHeader(data), open);
         document.body.appendChild(overlay);
+        watchTitlebarHeight(overlay);
         overlay.addEventListener('mousedown', (e) => {
             if (e.target === overlay) this.dismissTreeOverview();
         });
@@ -562,6 +676,8 @@ export const treeOverviewMethods = uiModule({
             if (state && scroller) scrollMemory.set(state.treeId, scroller.scrollTop);
             overlay.remove();
         }
+        titlebarObserver?.disconnect();
+        titlebarObserver = null;
         this.dialogStack = this.dialogStack.filter(id => id !== OVERLAY_ID);
         idleRun++;
         returnParent = null;
@@ -671,6 +787,7 @@ export const treeOverviewMethods = uiModule({
         if (!nums || header.persons === 0) {
             // Emptied, or no longer empty: the frame itself changes.
             overlay.innerHTML = this.treeOverviewShellHtml(header, readOpen());
+            watchTitlebarHeight(overlay);
             this.fillTreeOverviewSections(readOpen());
             restoreFocus();
             return;
@@ -678,7 +795,7 @@ export const treeOverviewMethods = uiModule({
         nums.innerHTML = this.treeOverviewNumsHtml(header);
         const root = overlay.querySelector<HTMLElement>('.tov-root');
         if (root) root.innerHTML = this.treeOverviewRootHtml();
-        for (const id of ALL_SECTIONS) {
+        for (const id of shownSections(ALL_SECTIONS)) {
             const sec = overlay.querySelector<HTMLElement>(`.tov-sec[data-section="${id}"]`);
             if (!sec || sec.dataset.fill === undefined) continue;
             const isOpen = sec.querySelector('.tov-sec-head')?.getAttribute('aria-expanded') === 'true';
@@ -701,10 +818,12 @@ export const treeOverviewMethods = uiModule({
         const st = state!;
         const t = strings.treeOverview;
         const esc = (s: string): string => this.escapeHtml(s);
+        // "Research ›" (spec 057 §7.5): in the head of "Where to focus", else (no such section) in the dialog's head.
+        const research = this.treeOverviewResearchLinkHtml();
         const titleBar = `
             <div class="tov-titlebar">
                 <h2 class="tov-title" id="tov-title">${esc(t.title(st.treeName))}</h2>
-                <button type="button" class="tov-close" data-tov="close" data-key="close" aria-label="${esc(t.close)}" title="${esc(t.close)}">&times;</button>
+                ${header.persons === 0 ? research : ''}<button type="button" class="tov-close" data-tov="close" data-key="close" aria-label="${esc(t.close)}" title="${esc(t.close)}">&times;</button>
             </div>`;
         if (header.persons === 0) {
             return `
@@ -724,7 +843,7 @@ export const treeOverviewMethods = uiModule({
                 <span class="tov-inactive-text">${esc(t.inactive)}</span>
                 <button type="button" class="secondary tov-open-tree" data-tov="open-tree" data-key="open-tree">${esc(t.openTree)}</button>
             </div>`;
-        const sections = ALL_SECTIONS.map(id => this.treeOverviewSectionHtml(id, open.has(id))).join('');
+        const sections = shownSections(ALL_SECTIONS).map(id => this.treeOverviewSectionHtml(id, open.has(id))).join('');
         return `
             <div class="modal tov" role="dialog" aria-modal="true" aria-labelledby="tov-title" data-dialog-kind="info" data-skeleton="skip">
                 <div class="tov-scroll">
@@ -771,21 +890,34 @@ export const treeOverviewMethods = uiModule({
             <span class="tov-root-hint"><span aria-hidden="true">◉</span> ${esc(t.rootHint)}</span>`;
     },
 
+    /**
+     * "Research ›" (spec 057 §7.5): the open tree's research has an overview
+     * (followed or not); it closes this dialog and opens it. '' otherwise
+     * (no research, or another tree's overview).
+     */
+    treeOverviewResearchLinkHtml(): string {
+        const st = state;
+        if (!st?.active || !st.research || !this.canOpenResearchOverview()) return '';
+        const text = strings.live.researchLink;
+        return `<button type="button" class="tov-research-link" data-tov="research-overview" data-key="research-link">${this.escapeHtml(text)}</button>`;
+    },
+
     treeOverviewSectionHtml(id: SectionId, open: boolean): string {
         const t = strings.treeOverview;
         const esc = (s: string): string => this.escapeHtml(s);
         const mark = ROOTED.has(id)
             ? `<span class="tov-mark" title="${esc(t.rootMark)}" aria-label="${esc(t.rootMark)}">◉</span>`
             : '';
+        const link = id === 'focus' ? this.treeOverviewResearchLinkHtml() : '';
         return `
             <section class="tov-sec" data-section="${id}">
-                <h3 class="tov-sec-h">
+                <h3 class="tov-sec-h${link ? ' tov-sec-h--link' : ''}">
                     <button type="button" class="tov-sec-head" data-tov="toggle" data-key="sec-${id}" aria-expanded="${open}"
                         aria-controls="tov-body-${id}" id="tov-head-${id}">
                         <span class="tov-chev" aria-hidden="true">${open ? '▾' : '▸'}</span>
                         <span class="tov-sec-title">${esc(t.sections[id])}</span>${mark}
                         <span class="tov-sum"></span>
-                    </button>
+                    </button>${link}
                 </h3>
                 <div class="tov-sec-body" id="tov-body-${id}" role="region" aria-labelledby="tov-head-${id}"${open ? '' : ' hidden'}></div>
             </section>`;
@@ -796,7 +928,7 @@ export const treeOverviewMethods = uiModule({
      * that is open, then the remaining ones on idle callbacks.
      */
     fillTreeOverviewSections(open: ReadonlySet<SectionId>): void {
-        for (const id of ALL_SECTIONS) {
+        for (const id of shownSections(ALL_SECTIONS)) {
             if (EAGER_SECTIONS.includes(id) || open.has(id)) this.fillTreeOverviewSection(id);
         }
         this.startTreeOverviewIdle();
@@ -813,7 +945,7 @@ export const treeOverviewMethods = uiModule({
             if (run !== idleRun || !state) return;
             const overlay = document.getElementById(OVERLAY_ID);
             if (!overlay) return;
-            const next = IDLE_SECTIONS.find(id =>
+            const next = shownSections(IDLE_SECTIONS).find(id =>
                 overlay.querySelector<HTMLElement>(`.tov-sec[data-section="${id}"]`)?.dataset.fill === undefined);
             if (!next) return;
             this.fillTreeOverviewSection(next, true);
@@ -836,7 +968,7 @@ export const treeOverviewMethods = uiModule({
     },
 
     /**
-     * Fill one section: "Calculating…" (visible after 150 ms) while the
+     * Fill one section: "Calculating…" (visible after 120 ms) while the
      * result is computed after the next frame, then the content and summary.
      * `now` (the idle callbacks): compute right away, without the indicator.
      */
@@ -893,7 +1025,7 @@ export const treeOverviewMethods = uiModule({
     treeOverviewValidation(): ValidationResult {
         return cached('validation', false, () => {
             const st = state!;
-            const { issues } = this.treeValidationShown(validateTreeData(st.data), st.data, st.treeId);
+            const { issues } = this.healthErrorsShown(validateTreeData(st.data), st.data, st.treeId);
             const { errors, warnings, traces } = validationCounts(issues);
             return { valid: errors === 0, issues, stats: { errors, warnings, infos: traces } };
         });
@@ -961,7 +1093,7 @@ export const treeOverviewMethods = uiModule({
                     text = t.cardValidation(card.count, topErrorType ? typeInSentence(topErrorType) : '');
                     // Outside the open tree nothing can be fixed, but the details only read:
                     // "Validation details" instead of a disabled "Fix".
-                    button = `<button type="button" class="tov-btn tov-btn--danger" data-tov="validation">${esc(st.active ? t.actFix : t.actValidation)}</button>`;
+                    button = `<button type="button" class="tov-btn tov-btn--danger" data-tov="validation" data-busy="idle">${checkBtn(st.active ? t.actFix : t.actValidation)}</button>`;
                     break;
                 case 'ancestorGap':
                     text = t.cardGap(capitalize(ancestorGenerationLabel(card.n, lang)), card.known, card.expected);
@@ -1324,8 +1456,8 @@ export const treeOverviewMethods = uiModule({
         const label = (id: RodId): string => d.labels.get(id) ?? '';
         const sort = readRodsSort();
         const sortSeg = d.big.length < 2 ? '' : `
-            <div class="tov-rod-sort" role="group" aria-label="${esc(r.sortLabel)}">${ROD_SORTS.map(k =>
-                `<button type="button" class="tov-rod-sort-btn" data-tov="rod-sort" data-kind="${k}" aria-pressed="${k === sort}">${esc(r.sorts[k])}</button>`).join('')}
+            <div class="tov-rod-sort sel-seg" role="group" aria-label="${esc(r.sortLabel)}">${ROD_SORTS.map(k =>
+                `<button type="button" class="tov-rod-sort-btn sel-opt" data-sel-form="seg" data-tov="rod-sort" data-kind="${k}" aria-pressed="${k === sort}">${esc(r.sorts[k])}</button>`).join('')}
             </div>`;
         const top = `<div class="tov-rod-top"><p class="tov-rod-intro">${esc(r.intro)}</p>${sortSeg}</div>`;
 
@@ -1385,6 +1517,15 @@ export const treeOverviewMethods = uiModule({
             body: `<div class="tov-rods${d.big.length === 1 ? ' tov-rods--single' : ''}">${top}${list}<div class="tov-rod-others">${small}</div></div>`,
             summary: esc(summary),
         };
+    },
+
+    /**
+     * A family line's houses (spec 145 T9 §6): their number to the Statistics
+     * of houses over the line (plain text in a saved page), and the main house
+     * to its page with the line's years there; '' without a house.
+     */
+    treeOverviewRodHousesHtml(rod: Rod): string {
+        return rodHousesFactHtml(state!.data, rod, this.treeOverviewHouses(), DataManager.isViewMode(), s => this.escapeHtml(s));
     },
 
     /** "1702–2010", or one year when the period is one year. */
@@ -1468,6 +1609,7 @@ export const treeOverviewMethods = uiModule({
         const factsHtml = `<dl class="tov-rod-facts">
             ${fact('founder', r.founderTitle(founder?.gender ?? 'unknown'), `${esc(founder ? shownName(founder) : '?')}${facts ? ` (${esc(facts)})` : ''}${how}`)}
             ${fact('places', r.places, esc(places))}
+            ${fact('houses', r.houses, this.treeOverviewRodHousesHtml(rod))}
             ${fact('forms', r.forms, esc(forms))}
         </dl>`;
 
@@ -1523,6 +1665,7 @@ export const treeOverviewMethods = uiModule({
             <button type="button" class="tov-btn tov-rod-act tov-rod-act--plain" data-tov="rod-page" ${id}>${esc(strings.familyPages.rodPage)}</button>
             <button type="button" class="tov-btn tov-rod-act tov-rod-act--plain" data-tov="rod-book" ${id}>${esc(r.book)}</button>
             ${this.treeOverviewActionHtml('rod-edit', r.edit, 'tov-btn tov-rod-act tov-rod-act--plain', id)}
+            ${this.treeOverviewStatsLink(d.labels.get(rod.id) ?? rod.surname, { topic: 'firstNames', rodId: rod.id })}
         </div>`;
         // The actions right under the facts: a long line's members and spouses would push them below the fold.
         return `<div class="tov-rod-detail${ui.allGens ? ' is-all-gens' : ''}" id="${domId}">${factsHtml}${actions}${membersBlock}${spousesBlock}</div>`;
@@ -1691,10 +1834,11 @@ export const treeOverviewMethods = uiModule({
         const { summary: s, periods } = this.treeOverviewLifeData();
         const under5 = hasEnoughSample(s.diedUnder5.n);
         const adults = hasEnoughSample(s.adultMedian.n) && s.adultMedian.median !== null;
-        const head = `<div class="tov-block-head"><span class="tov-block-title">${esc(t.deathAgeTitle)}</span><span class="tov-block-scope">${esc(t.deathAgeScope)}</span></div>`;
+        const headOf = (more: string): string => `<div class="tov-block-head"><span class="tov-block-title">${esc(t.deathAgeTitle)}</span><span class="tov-block-scope">${esc(t.deathAgeScope)}</span>${more}</div>`;
         if (!under5 && !adults) {
-            return { body: `<div class="tov-block">${head}<p class="tov-muted">${esc(t.deathAgeNotEnough(s.diedUnder5.n))}</p></div>`, summary: '' };
+            return { body: `<div class="tov-block">${headOf('')}<p class="tov-muted">${esc(t.deathAgeNotEnough(s.diedUnder5.n))}</p></div>`, summary: '' };
         }
+        const head = headOf(this.treeOverviewStatsLink(t.deathAgeTitle, { topic: 'deathAge' }));
         const median = adults ? Math.round(s.adultMedian.median!) : 0;
         const tile = (label: string, value: string, note: string, kind: string): string => `
             <div class="tov-tile" data-tile="${kind}">
@@ -1758,6 +1902,10 @@ export const treeOverviewMethods = uiModule({
         const lang = getCurrentLanguage();
         const d = this.treeOverviewTimeData();
         const stats = this.treeOverviewFamilyStats();
+        // A chart's title with "In detail" beside it (spec 138 §2).
+        const chartHead = (title: string, more: string): string => more
+            ? `<div class="tov-chart-head"><span class="tov-chart-title">${esc(title)}</span>${more}</div>`
+            : `<span class="tov-chart-title">${esc(title)}</span>`;
         const split = (kind: string, label: string, parts: { text: string; n: number; cls: string }[]): string => {
             const total = parts.reduce((sum, x) => sum + x.n, 0);
             const shown = parts.filter(x => x.n > 0);
@@ -1782,8 +1930,9 @@ export const treeOverviewMethods = uiModule({
                 ])}
             </div>`;
 
-        // Children per couple, by generation relative to the chosen person.
+        // Children per couple, by generation relative to the chosen person; "In detail" only beside a chart.
         let children: string;
+        let childrenMore = '';
         const root = realPerson(st.data, st.rootId);
         if (!d.children || !root) {
             children = `<div class="tov-need"><p>${esc(t.childrenNeedPerson)}</p>
@@ -1795,6 +1944,7 @@ export const treeOverviewMethods = uiModule({
                 children = `<p class="tov-muted">${esc(t.childrenNotEnough(couples))}</p>`;
             } else {
                 const top = Math.max(...rows.map(g => g.avgChildren), 1);
+                childrenMore = this.treeOverviewStatsLink(t.childrenByGen, { topic: 'childrenPerCouple' });
                 children = rows.map(g => `
                     <div class="tov-hbar-row" data-generation="${g.generation}" title="${esc(t.couplesN(g.n))}">
                         <span class="tov-hbar-label">${esc(capitalize(ancestorGenerationLabel(-g.generation, lang, 'of')))}</span>
@@ -1803,14 +1953,16 @@ export const treeOverviewMethods = uiModule({
                     </div>`).join('') + `<span class="tov-note">${esc(t.childrenGenNote(shownName(root)))}</span>`;
             }
         }
-        const childrenBlock = `<div class="tov-chart" data-chart="children"><span class="tov-chart-title">${esc(t.childrenByGen)}</span>${children}</div>`;
+        const childrenBlock = `<div class="tov-chart" data-chart="children">${chartHead(t.childrenByGen, childrenMore)}${children}</div>`;
 
         // Births by month.
         let months: string;
+        let monthsMore = '';
         if (!hasEnoughSample(stats.birthsByMonthN)) {
             months = `<p class="tov-muted">${esc(t.monthsNotEnough(stats.birthsByMonthN))}</p>`;
         } else {
             const top = Math.max(...stats.birthsByMonth.map(m => m.count), 1);
+            monthsMore = this.treeOverviewStatsLink(t.birthsByMonth, { topic: 'births', opts: { births: 'month' } });
             // The full month and its count: a tooltip for the mouse, the label for
             // a screen reader, and on touch (no tooltip) a tap shows it under the chart.
             months = `
@@ -1825,12 +1977,12 @@ export const treeOverviewMethods = uiModule({
                 </div>
                 <p class="tov-month-detail tov-note" aria-live="polite" hidden></p>`;
         }
-        const monthsBlock = `<div class="tov-chart" data-chart="months"><span class="tov-chart-title">${esc(t.birthsByMonth)}</span>${months}</div>`;
+        const monthsBlock = `<div class="tov-chart" data-chart="months">${chartHead(t.birthsByMonth, monthsMore)}${months}</div>`;
 
         // Most common first names.
-        const names = (title: string, list: { name: string; count: number }[], kind: string): string => list.length === 0 ? '' : `
+        const names = (title: string, list: { name: string; count: number }[], kind: 'male' | 'female'): string => list.length === 0 ? '' : `
             <div class="tov-names-col" data-names="${kind}">
-                <span class="tov-chart-title">${esc(title)}</span>
+                ${chartHead(title, this.treeOverviewStatsLink(title, { topic: 'firstNames', opts: { sex: kind } }))}
                 ${list.map(n => `<div class="tov-name-row"><span>${esc(n.name)}</span><span class="tov-name-n">${n.count}</span></div>`).join('')}
             </div>`;
         const namesHtml = names(t.topMaleNames, stats.topMaleNames, 'male') + names(t.topFemaleNames, stats.topFemaleNames, 'female');
@@ -1845,11 +1997,13 @@ export const treeOverviewMethods = uiModule({
     treeOverviewQualityData(): QualityData {
         return cached('quality', false, () => {
             const st = state!;
-            const data = st.data;
+            // The images still on their way are the tree's: counted as photos, files and sizes (spec 116 §5).
+            const data = imageLoads.view(st.data);
             const persons = Object.values(data.persons).filter(p => !p.isPlaceholder);
             const year = new Date().getFullYear();
             const bounds = inferBirthUpperBounds(data);
-            let deceased = 0, deceasedWithDeathDate = 0, photos = 0, events = 0, attachments = 0;
+            let deceased = 0, deceasedWithDeathDate = 0, photos = 0, events = 0;
+            const attachments = treeMedia(data).length;
             for (const p of persons) {
                 if (!isLivingPerson(p, year, bounds)) {
                     deceased++;
@@ -1857,8 +2011,9 @@ export const treeOverviewMethods = uiModule({
                 }
                 if (p.photo) photos++;
                 events += p.events?.length ?? 0;
-                attachments += p.attachments?.length ?? 0;
             }
+            // A couple's photo is a photo too (spec 107).
+            for (const u of Object.values(data.partnerships)) if (u.photo) photos++;
             const parts = findComponents(data).filter(c => c.count > 0).map(c => ({
                 name: componentName(c, strings.split.familyName, strings.split.noSurname), count: c.count,
             }));
@@ -1901,11 +2056,7 @@ export const treeOverviewMethods = uiModule({
             const who = (issue.personIds ?? []).map(id => realPerson(st.data, id)).filter((p): p is Person => !!p)
                 .map(p => `<button type="button" class="tov-link" data-tov="person" data-id="${esc(p.id)}">${esc(shownName(p))}</button>`)
                 .join(', ');
-            // The godparent or the place the finding is about: without it the line
-            // says "a godparent keeps turning up" and never which one.
-            const subject = !issue.subject ? ''
-                : issue.type === 'recurringGodparent' ? t.findingGodparent(issue.subject)
-                : issue.type === 'placeSpelling' ? t.findingPlace(issue.subject) : '';
+            const subject = consistencyFindingSubject(issue);
             return `<div class="tov-finding tov-finding--${issue.severity}"><span class="tov-dot" aria-hidden="true"></span>`
                 + `${who ? `<span class="tov-finding-who">${who}</span>` : ''}<span class="tov-finding-what">${esc(translateValidationType(issue.type))}</span>`
                 + `${subject ? `<span class="tov-finding-subject">${esc(subject)}</span>` : ''}</div>`;
@@ -1917,6 +2068,22 @@ export const treeOverviewMethods = uiModule({
                 + `<button type="button" class="tov-link" data-tov="validation-leads">${esc(`${strings.treeManager.overviewLeads(leads)} ›`)}</button></div>`
             : '';
         const consistency = block('consistency', t.consistencyTitle, counts + (findings ? `<div class="tov-findings">${findings}</div>` : '') + more + leadsRow);
+
+        // The tree check (spec 091 §1): its last report of the whole tree, the report and a new check.
+        const h = strings.health;
+        const last = (st.data.healthReports ?? []).find(r => r.scope.kind === 'tree');
+        const checkState = last ? `${h.lastRun(healthDay(last.at, getCurrentLanguage()))} · ${h.stepsCount(last.steps.length)}` : h.notRun;
+        // The research's AI check of the tree (§3): waiting, running (its share), its open findings.
+        const liveHealth = st.active ? liveSession()?.health : undefined;
+        const aiRun = liveHealth?.last && !liveSession()?.ended && liveSession()?.treeId === st.treeId ? liveHealth.last : undefined;
+        const aiState = aiRun?.state === 'queued' ? `<span class="kst-qrow-ai">${barHtml(null)}<span>${esc(h.rowQueued)}</span></span>`
+            : aiRun?.state === 'running' ? `<span class="kst-qrow-ai">${barHtml((aiRun.done ?? 0) / Math.max(aiRun.total ?? aiRun.ai.length, 1))}<span>${esc(h.rowRunning(aiRun.done ?? 0, aiRun.total ?? aiRun.ai.length))}</span></span>`
+            : aiRun && aiRun.counts.new > 0 ? `<span class="kst-qrow-ai"><span>${esc(h.rowFindings(aiRun.counts.new))}</span></span>` : '';
+        const check = q.persons === 0 ? '' : block('check', h.title, `<div class="kst-qrow">
+            <div class="kst-qrow-text"><span class="kst-qrow-state">${esc(checkState)}</span>${aiState}</div>
+            <div class="kst-qrow-acts">${last ? `<button type="button" class="tov-link" data-tov="health-report" data-busy="idle">${esc(h.report)}</button>` : ''}
+                ${st.active ? `<button type="button" class="tov-btn" data-tov="health" data-busy="idle">${checkBtn(h.checkTree)}</button>`
+                    : this.treeOverviewActionHtml('health', h.checkTree, 'tov-btn')}</div></div>`);
 
         // Completeness: four bars (the share with a source is the header's
         // number, so it is not repeated here), the tree's content, the media warning.
@@ -1986,7 +2153,7 @@ export const treeOverviewMethods = uiModule({
             ? `<button type="button" class="tov-btn is-disabled" disabled>${esc(t.actCleanPlaces(0))}</button>`
             : this.treeOverviewActionHtml('clean-places', t.actCleanPlaces(q.orphanPlaces), 'tov-btn');
         const actions = block('actions', t.quickActions, `<div class="tov-actions">
-            <button type="button" class="tov-btn" data-tov="validation">${esc(t.actValidation)}</button>
+            <button type="button" class="tov-btn" data-tov="validation" data-busy="idle">${checkBtn(t.actValidation)}</button>
             ${clean}
             ${this.treeOverviewActionHtml('split-families', t.actSplitFamilies, 'tov-btn')}
         </div>`);
@@ -1998,7 +2165,7 @@ export const treeOverviewMethods = uiModule({
             q.parts.length > 1 ? esc(t.qualityParts(q.parts.length)) : '',
         ].filter(Boolean).join(' · ');
         const certainty = st.research ? this.treeOverviewCertaintyHtml() : '';
-        return { body: consistency + completeness + certainty + evidence + structure + actions, summary };
+        return { body: check + consistency + completeness + certainty + evidence + structure + actions, summary };
     },
 
     treeOverviewHighlightsData(): HighlightsData {
@@ -2011,8 +2178,14 @@ export const treeOverviewMethods = uiModule({
                 avgChildren: unions.length > 0 ? children / unions.length : null,
                 anniversaries: upcomingAnniversaries(data, new Date(), ANNIVERSARY_DAYS, SettingsManager.isDeathAnniversariesEnabled())
                     .slice(0, MAX_ANNIVERSARIES),
+                houses: overviewHouses(this.treeOverviewHouses()),
             };
         });
+    },
+
+    /** The whole tree's houses, once per revision (the Highlights and the family lines' details). */
+    treeOverviewHouses(): readonly TreeHouse[] {
+        return cached('houses', false, () => collectHouses(state!.data));
     },
 
     /** Highlights: the records (names link to the person) and the anniversaries of the next 30 days. */
@@ -2021,7 +2194,7 @@ export const treeOverviewMethods = uiModule({
         const t = strings.treeOverview;
         const esc = (s: string): string => this.escapeHtml(s);
         const lang = getCurrentLanguage();
-        const { stats, avgChildren, anniversaries } = this.treeOverviewHighlightsData();
+        const { stats, avgChildren, anniversaries, houses } = this.treeOverviewHighlightsData();
         const who = (id: PersonId | undefined, text: string): string => id && realPerson(st.data, id)
             ? `<button type="button" class="tov-link tov-tile-who" data-tov="person" data-id="${esc(id)}">${esc(text)}</button>`
             : `<span class="tov-tile-who">${esc(text)}</span>`;
@@ -2058,10 +2231,46 @@ export const treeOverviewMethods = uiModule({
         }).join('');
         const annis = `<div class="tov-block" data-block="anniversaries"><span class="tov-block-title">${esc(t.anniversariesTitle)}</span>
             ${items || `<p class="tov-muted">${esc(t.noAnniversaries)}</p>`}</div>`;
+        // The tree's houses first (spec 145 T9 §2), only in a tree with one.
+        const housesBlock = !houses ? '' : `<div class="tov-block" data-block="houses">`
+            + `<div class="tov-block-head"><span class="tov-block-title">${esc(t.housesTitle)}</span>${this.treeOverviewStatsLink(t.housesTitle, { topic: 'houses' })}</div>`
+            + `${overviewHousesLineHtml(houses, esc)}</div>`;
         return {
-            body: (tiles ? `<div class="tov-tiles tov-tiles--records">${tiles}</div>` : '') + annis,
+            body: housesBlock + (tiles ? `<div class="tov-tiles tov-tiles--records">${tiles}</div>` : '') + annis,
             summary: anniversaries.length > 0 ? esc(t.highlightsSummary(anniversaries.length)) : '',
         };
+    },
+
+    /**
+     * "In detail" beside a block (spec 138 §2): the Statistics on its topic
+     * and options (a family line as the scope); none in an exported page
+     * (it has no Statistics).
+     */
+    treeOverviewStatsLink(what: string, open: { topic: StatsTopic; opts?: Partial<Pick<StatsOptions, 'sex' | 'births'>>; rodId?: RodId }): string {
+        if (DataManager.isViewMode()) return '';
+        const esc = (s: string): string => this.escapeHtml(s);
+        const t = strings.treeStats.overview;
+        const attrs = [`data-topic="${open.topic}"`];
+        if (open.opts?.sex) attrs.push(`data-sex="${open.opts.sex}"`);
+        if (open.opts?.births) attrs.push(`data-births="${open.opts.births}"`);
+        if (open.rodId) attrs.push(`data-rod="${esc(open.rodId)}"`);
+        return `<button type="button" class="tov-link tov-stats-more" data-tov="stats" ${attrs.join(' ')} aria-label="${esc(t.moreAria(what))}">${esc(t.more)}</button>`;
+    },
+
+    /** "In detail": the Statistics over the overview (a plain close comes back to it). */
+    openTreeOverviewStats(target: HTMLElement): void {
+        const st = state;
+        if (!st) return;
+        const topic = target.dataset.topic as StatsTopic;
+        if (!STATS_TOPICS.includes(topic)) return;
+        const opts: Partial<StatsOptions> = {};
+        const sex = target.dataset.sex;
+        if (sex === 'male' || sex === 'female') opts.sex = sex;
+        if (target.dataset.births === 'month') opts.births = 'month';
+        const rodId = target.dataset.rod as RodId | undefined;
+        void this.showTreeStats(st.treeId, {
+            topic, opts, ...(rodId ? { scope: { ref: { kind: 'rod', rodId } } } : {}), parent: OVERLAY_ID,
+        });
     },
 
     /** One click handler for the whole dialog (delegated by data-tov). */
@@ -2088,11 +2297,19 @@ export const treeOverviewMethods = uiModule({
                 return;
             }
             case 'validation':
-                void this.showTreeValidationDialog(st.treeId, OVERLAY_ID);
+                void this.openTreeHealthReport({ treeId: st.treeId, section: 'errors', parentDialogId: OVERLAY_ID });
                 return;
             case 'validation-leads':
-                void this.showTreeValidationDialog(st.treeId, OVERLAY_ID, { leads: true });
+                void this.openTreeHealthReport({ treeId: st.treeId, section: 'errors', filter: 'trace', parentDialogId: OVERLAY_ID });
                 return;
+            case 'health':
+                this.openTreeHealthDialog({ treeId: st.treeId, parentDialogId: OVERLAY_ID });
+                return;
+            case 'health-report': {
+                const last = (st.data.healthReports ?? []).find(r => r.scope.kind === 'tree');
+                void this.openTreeHealthReport({ treeId: st.treeId, parentDialogId: OVERLAY_ID, ...(last ? { reportId: last.id } : {}) });
+                return;
+            }
             case 'research':
                 this.closeTreeOverview();
                 this.showResearchWaiting();
@@ -2158,6 +2375,11 @@ export const treeOverviewMethods = uiModule({
                 void this.focusPersonFromOverview(id);
                 return;
             }
+            case 'houses':
+            case 'houses-history':
+            case 'house':
+                void this.openHousesFromOverview(target.dataset.tov, target.dataset.id as HouseId | undefined);
+                return;
             case 'evidence': {
                 const kind = target.dataset.kind as EvidenceKind;
                 const t = strings.treeOverview;
@@ -2186,6 +2408,9 @@ export const treeOverviewMethods = uiModule({
             }
             case 'levels':
                 void this.showEvidenceLevelsFromOverview();
+                return;
+            case 'stats':
+                this.openTreeOverviewStats(target);
                 return;
             case 'month':
                 this.showTreeOverviewMonth(target);
@@ -2252,6 +2477,11 @@ export const treeOverviewMethods = uiModule({
                 return;
             case 'tree-pages':
                 void this.openTreeOverviewPages();
+                return;
+            case 'research-overview':
+                // The Research overview of the open tree's research, without following (spec 057 §7.5).
+                this.closeTreeOverview();
+                this.openResearchOverview();
                 return;
             case 'rod-book':
                 void this.openTreeOverviewRodBook(target.dataset.id as RodId);
@@ -2327,7 +2557,7 @@ export const treeOverviewMethods = uiModule({
         this.rerenderTreeOverviewRods();
         // The rooted sections computed (or computing) are recomputed: an open
         // one at once, a closed one again on the idle callbacks.
-        for (const sid of ROOT_DEPENDENT) {
+        for (const sid of shownSections(ROOT_DEPENDENT)) {
             const sec = overlay?.querySelector<HTMLElement>(`.tov-sec[data-section="${sid}"]`);
             if (!sec || sec.dataset.fill === undefined) continue;
             if (sec.querySelector('.tov-sec-head')?.getAttribute('aria-expanded') === 'true') {
@@ -2402,6 +2632,19 @@ export const treeOverviewMethods = uiModule({
     },
 
     /** A person's name in the lines: close the overview and centre them (opening their tree first). */
+    /**
+     * The Houses window (all, or those with history) or a house's page from the
+     * overview (spec 145 T9): closed as for a person, the tree opened first.
+     */
+    async openHousesFromOverview(what: 'houses' | 'houses-history' | 'house', id?: HouseId): Promise<void> {
+        if (!state) return;
+        const { treeId, active } = state;
+        this.closeTreeOverview();
+        if (!active) await this.switchToTree(treeId as TreeId);
+        if (what === 'house') { if (id) this.openHouse(id); return; }
+        this.showHousesWindow(what === 'houses-history' ? { onlyHistory: true } : {});
+    },
+
     async focusPersonFromOverview(id: PersonId): Promise<void> {
         if (!state) return;
         const { treeId, active } = state;

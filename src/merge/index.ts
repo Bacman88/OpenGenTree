@@ -18,7 +18,6 @@ export type {
     MergeState,
     IdMapping,
     MergeResult,
-    MatchFilter,
     MergeStats
 } from './types.js';
 
@@ -74,4 +73,4 @@ export {
 } from './persistence.js';
 
 // UI
-export { MergerUI } from './ui.js';
+export { MergerUI, mergeAnalysisLong, MERGE_ANALYSIS_LONG_AT, type ShownMerge } from './ui.js';
