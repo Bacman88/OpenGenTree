@@ -1,5 +1,5 @@
 import { test, expect, Page } from '@playwright/test';
-import { NEW_HEAD, fakeBridge, openResearch, poll, researchGed } from './research-bridge.js';
+import { HEAD, NEW_HEAD, fakeBridge, openResearch, poll, researchGed } from './research-bridge.js';
 
 /**
  * "Load the research version?" (data protection 3.2): every value here the
@@ -163,5 +163,142 @@ test.describe('loading the research version: surname-variant groups', () => {
         await dialog(page).locator('#research-load-ok').click();
         await expect.poll(() => head(page)).toBe(third);
         expect(await groups(page)).toEqual([['Fíšek', 'Fyšek', 'Fischek'], ['Kmínková', 'Kminkowa']]);
+    });
+});
+
+test.describe('loading the research version: a note line by line', () => {
+    const HERE_NOTE = 'Kovář v Smrkově.\n\nOženil se 1865 v Čapkově.';
+    for (const width of [1440, 390]) {
+        test(`${width} px: the research only added a paragraph – the note here not struck through, only the new paragraph marked`, async ({ page }) => {
+            await page.setViewportSize({ width, height: 900 });
+            await page.clock.install();
+            await openResearch(page);
+            const bridge = await fakeBridge(page, { accepts: ACCEPTS });
+            await poll(page);
+            await page.evaluate(() => window.Strom.UI.setResearchSendMode(window.Strom.TreeManager.getActiveTreeId()!, 'off'));
+            await page.evaluate((note) => {
+                const dm = window.Strom.DataManager;
+                const jan = (Object.values(dm.getData().persons) as any[]).find(p => p.firstName === 'Jan');
+                dm.updatePerson(jan.id, { notes: note });
+            }, HERE_NOTE);
+            bridge.head = NEW_HEAD;
+            bridge.treeGed = researchGed(NEW_HEAD, ['1 NOTE Kovář v Smrkově.', '2 CONT', '2 CONT Oženil se 1865 v Čapkově.', '2 CONT', '2 CONT Křest v matrice Smrkov, fol. 12.']);
+            await poll(page);
+            await page.evaluate(() => { void window.Strom.UI.researchLoadNewer(); });
+            await expect(dialog(page)).toBeVisible();
+            const row = dialog(page).locator('tbody tr', { hasText: 'Note' });
+            await expect(row).toHaveCount(1);
+            const note = row.locator('.research-load-note');
+            await expect(note).toBeVisible();
+            // Nothing of the text here struck through: its lines kept as they are.
+            await expect(row.locator('.research-load-here')).toHaveCount(0);
+            await expect(note.locator('del')).toHaveCount(0);
+            await expect(note.locator('.research-load-line--same').filter({ hasText: 'Kovář v Smrkově.' })).toHaveCount(1);
+            await expect(note.locator('.research-load-line--same').filter({ hasText: 'Oženil se 1865 v Čapkově.' })).toHaveCount(1);
+            expect(await note.locator('.research-load-line--same').first().evaluate(e => getComputedStyle(e).textDecorationLine)).toBe('none');
+            // Only the new paragraph marked new.
+            const added = note.locator('ins');
+            await expect(added.filter({ hasText: /\S/ })).toHaveText(['Křest v matrice Smrkov, fol. 12.']);
+            expect(await added.last().evaluate(e => getComputedStyle(e).fontWeight)).toBe('600');
+            // Within the dialog.
+            expect(await dialog(page).locator('.modal').evaluate(e => e.scrollWidth <= e.clientWidth)).toBe(true);
+            await dialog(page).locator('#research-load-ok').click();
+            await expect.poll(() => head(page)).toBe(NEW_HEAD);
+            expect(await page.evaluate(() => (Object.values(window.Strom.DataManager.getData().persons) as any[]).find(p => p.firstName === 'Jan').notes))
+                .toBe(`${HERE_NOTE}\n\nKřest v matrice Smrkov, fol. 12.`);
+        });
+    }
+
+    test('a changed line: the old one struck through, the new one marked, the rest kept', async ({ page }) => {
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await page.clock.install();
+        await openResearch(page);
+        const bridge = await fakeBridge(page, { accepts: ACCEPTS });
+        await poll(page);
+        await page.evaluate(() => window.Strom.UI.setResearchSendMode(window.Strom.TreeManager.getActiveTreeId()!, 'off'));
+        await page.evaluate((note) => {
+            const dm = window.Strom.DataManager;
+            const jan = (Object.values(dm.getData().persons) as any[]).find(p => p.firstName === 'Jan');
+            dm.updatePerson(jan.id, { notes: note });
+        }, HERE_NOTE);
+        bridge.head = NEW_HEAD;
+        bridge.treeGed = researchGed(NEW_HEAD, ['1 NOTE Kovář a sedlák v Smrkově.', '2 CONT', '2 CONT Oženil se 1865 v Čapkově.']);
+        await poll(page);
+        await page.evaluate(() => { void window.Strom.UI.researchLoadNewer(); });
+        const note = dialog(page).locator('tbody tr', { hasText: 'Note' }).locator('.research-load-note');
+        await expect(note.locator('del')).toHaveText(['Kovář v Smrkově.']);
+        await expect(note.locator('ins')).toHaveText(['Kovář a sedlák v Smrkově.']);
+        await expect(note.locator('.research-load-line--same').filter({ hasText: 'Oženil se 1865 v Čapkově.' })).toHaveCount(1);
+        expect(await note.locator('del').evaluate(e => getComputedStyle(e).textDecorationLine)).toBe('line-through');
+    });
+});
+
+test.describe('loading the research version: a number added to a source', () => {
+    const CITED = ['1 BIRT', '2 DATE 1866', '2 SOUR @S0001@', '1 OCCU kovář', '2 SOUR @S0001@'];
+    const withImage = (ged: string): string => ged.replace('1 PAGE fol. 41\n1 REFN S0001',
+        '1 PAGE fol. 41\n1 _STROM_IMAGE 51\n2 _STROM_DERIVED Y\n1 _STROM_LOCATOR fol. 41\n1 REFN S0001');
+    for (const width of [1440, 390]) {
+        test(`${width} px: the image found from the scans is one sentence, no row at each citation; loaded, the source has it`, async ({ page }) => {
+            await page.setViewportSize({ width, height: 900 });
+            await page.clock.install();
+            await openResearch(page, { ged: researchGed(undefined, CITED) });
+            const bridge = await fakeBridge(page, { accepts: ACCEPTS });
+            await poll(page);
+            bridge.head = NEW_HEAD;
+            bridge.treeGed = withImage(researchGed(NEW_HEAD, CITED));
+            await poll(page);
+            await page.evaluate(() => { void window.Strom.UI.researchLoadNewer(); });
+            await expect(dialog(page)).toBeVisible();
+            await expect(dialog(page).locator('tbody tr')).toHaveCount(0);
+            await expect(dialog(page).locator('.research-load-nothing')).toBeVisible();
+            await expect(dialog(page).locator('.research-load-numbers')).toHaveText(['Image number added in 1 source.']);
+            expect(await dialog(page).locator('.modal').evaluate(e => e.scrollWidth <= e.clientWidth)).toBe(true);
+            await dialog(page).locator('#research-load-ok').click();
+            await expect.poll(() => head(page)).toBe(NEW_HEAD);
+            const src = await page.evaluate(() => (Object.values(window.Strom.DataManager.getData().sources ?? {}) as any[])
+                .find(s => s.title === 'Oddací matrika Čapkov'));
+            expect(src).toMatchObject({ image: '51', imageDerived: true, reference: 'fol. 41' });
+        });
+    }
+});
+
+test.describe('loading the research version: a census the research writes as EVEN / TYPE (K052)', () => {
+    /** Jan's census as the research keeps a custom fact so named: the tree stores it as a census. */
+    const CENSUS = ['1 EVEN', '2 TYPE Sčítání lidu', '2 DATE 31 DEC 1890', '2 PLAC Čapkov', '2 NOTE Zápis: „Fíšek Jan, syn“'];
+
+    test('the same version under a new head is taken without asking; a newer one asks with no census row', async ({ page }) => {
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await page.clock.install();
+        await openResearch(page, { ged: researchGed(HEAD, CENSUS) });
+        const bridge = await fakeBridge(page, { accepts: ACCEPTS, treeGed: researchGed(HEAD, CENSUS) });
+        await poll(page);
+        const janEvents = () => page.evaluate(() => ((Object.values(window.Strom.DataManager.getData().persons) as any[])
+            .find(p => p.firstName === 'Jan').events ?? []).map((e: { type: string; customLabel?: string }) => e.customLabel ? `${e.type}:${e.customLabel}` : e.type));
+        expect(await janEvents()).toEqual(['census']);
+        // The very same tree under the very same head (nothing new, e.g. a device paired again): nothing asked either.
+        await page.evaluate(() => { void window.Strom.UI.researchLoadNewer(); });
+        await expect(page.locator('.toast', { hasText: 'In sync with the research' }).first()).toBeVisible();
+        await expect(dialog(page)).toHaveCount(0);
+        expect(await head(page)).toBe(HEAD);
+        // The very same tree, its head moved on: taken, nothing asked.
+        bridge.head = NEW_HEAD;
+        bridge.treeGed = researchGed(NEW_HEAD, CENSUS);
+        await poll(page);
+        await page.evaluate(() => { void window.Strom.UI.researchLoadNewer(); });
+        await expect.poll(() => head(page)).toBe(NEW_HEAD);
+        await expect(dialog(page)).toHaveCount(0);
+        // A newer version adding an occupation: the census is no value that goes, nor one added.
+        const NEWER = '5e4d3c2b1a09';
+        bridge.head = NEWER;
+        bridge.treeGed = researchGed(NEWER, [...CENSUS, '1 OCCU tesař']);
+        await poll(page);
+        await page.evaluate(() => { void window.Strom.UI.researchLoadNewer(); });
+        await expect(dialog(page)).toBeVisible();
+        await expect(dialog(page).locator('tbody tr')).toHaveCount(0);
+        await expect(dialog(page).locator('.research-load-nothing')).toHaveText('Nothing here will be overwritten.');
+        await expect(dialog(page).locator('.research-load-added')).toHaveText('Added from the research: 1 fact');
+        await dialog(page).locator('#research-load-ok').click();
+        await expect.poll(() => head(page)).toBe(NEWER);
+        expect(await janEvents()).toEqual(['census', 'occupation']);
     });
 });

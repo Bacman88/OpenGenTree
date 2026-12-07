@@ -2,6 +2,26 @@
 
 OpenGenTree to fork aplikacji [Strom](https://github.com/ACiDekCZ/strom) Milana Víška (AGPL-3.0-or-later). Wersje OpenGenTree są numerowane osobno; przy każdej podana jest wersja Stroma, na której bazuje. Zmiany samego Stroma: [lista zmian Stroma](https://github.com/ACiDekCZ/strom/blob/main/CHANGELOG.md).
 
+## 0.5.0 — 2026-12-07
+
+Na bazie Strom 3.36.0 (wcześniej 3.21.2). Wszystkie dodatki OpenGenTree działają jak dotąd: słownik wariantów, drzewo wzorcowe, kalendarz i podpowiedzi miejscowości, wyszukiwanie po nazwisku męża i ojca.
+
+**Najważniejsze nowości ze Stroma 3.22–3.36** (pełna lista: [lista zmian Stroma](https://github.com/ACiDekCZ/strom/blob/main/CHANGELOG.pl.md)):
+
+- **Szukaj w drzewie** — wyszukiwarka znajduje nie tylko osoby, ale też notatki, opowieści, miejsca, źródła i domy, z wyborem zakresu (całe drzewo, linia prosta, w widoku).
+- **Podarować rodowód** — paczka ZIP dla rodziny: przodkowie i potomkowie osoby, księga rodu, strony rodziny, wachlarz, GEDCOM i aplikacja w trybie przeglądania.
+- **Tryb przeglądania** — drzewo tylko do czytania, edycja włączana jednym kliknięciem.
+- **Ochrona osób żyjących we wszystkich eksportach** — jeden wybór (pełne dane, inicjały + rok, tylko nazwisko, ukryj, pomiń żyjących) w eksporcie, plakacie, księdze i udostępnianiu.
+- **Domy** — strona domu z numerami w czasie, właścicielami, mieszkańcami i mapą (przy drzewach z numerami domów).
+- **Kolejność małżeństw** ustawiana ręcznie, gdy brakuje dat.
+- **Sprawdź drzewo…** — jeden raport kontroli danych zamiast dawnej walidacji.
+- **Oś czasu i wachlarz** — szczegóły osoby na osi, rodzina osoby na osi czasu, historia za życia, płynne przybliżanie.
+
+**Zmiany OpenGenTree**
+
+- Tytuł okna przeglądarki mówi „… – OpenGenTree” (nowy Strom ustawia go sam, z nazwą drzewa).
+- Poprawka szybkości wyszukiwania osób z 0.4.0 jest już w samym Stromie — używamy jego wersji.
+
 ## 0.4.2 — 2026-11-04
 
 Na bazie Strom 3.21.2.

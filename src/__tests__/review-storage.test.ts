@@ -45,7 +45,7 @@ import { AuditLogManager } from '../audit-log.js';
 import { SettingsManager } from '../settings.js';
 import { CryptoSession, encrypt, isEncrypted } from '../crypto.js';
 import { createSnapshot, deleteSnapshotsForTree, listSnapshots, reencodeAllSnapshots, getSnapshotJson } from '../snapshots.js';
-import { saveBaseline, reencodeAllBaselines, loadBaseline } from '../share-baselines.js';
+import { saveBaseline, saveBaselineJson, reencodeAllBaselines, loadBaseline, hasBaseline, BASELINE_TEXT_MAX } from '../share-baselines.js';
 import { findAnyEncryptedRecord } from '../encryption-migrate.js';
 import { isMultiTreeBackup, readEmbeddedHtml, readWindowAssignment } from '../backup-formats.js';
 import { handleMessage, onTreeSavedElsewhere } from '../tab-sync.js';
@@ -186,8 +186,8 @@ describe('K8 undecryptable tree is not empty', () => {
             b: { name: 'B', data: shown },
         }), 'file-password');
 
-        expect(await DataManager.decryptEmbeddedData('nope')).toBe(false);
-        expect(await DataManager.decryptEmbeddedData('file-password')).toBe(true);
+        expect(await DataManager.decryptEmbeddedData('nope')).toBe('wrong-password');
+        expect(await DataManager.decryptEmbeddedData('file-password')).toBe('ok');
         expect(CryptoSession.getSalt()).toBe(localSalt);
         expect(dm.viewMode).toBe(true);
         // Password-protected "Export all" restores every tree, and the
@@ -253,6 +253,19 @@ describe('rapid saves of one tree are coalesced', () => {
         expect(Object.values((st('trees').get('t1') as StromData).persons)[0].firstName).toBe('C');
         expect(Object.values((st('trees').get('t2') as StromData).persons)[0].firstName).toBe('Other');
         setSpy.mockRestore();
+    });
+
+    it('a tree imported (a research opened, 100 MB of photos) is measured without a JSON copy of it', async () => {
+        encryptionOn = false;
+        resetTreeManager([meta('t1', 'One')]);
+        const data = tree(['Imported']);
+        const stringify = vi.spyOn(JSON, 'stringify');
+        const id = TreeManager.createTreeFromImport(data, 'Imported');
+        expect(stringify.mock.calls.some(c => c[0] === data)).toBe(false);
+        stringify.mockRestore();
+        // Its size as a JSON of it would have it, until the save sets the stored one.
+        expect(TreeManager.getTreeMetadata(id)?.sizeBytes).toBe(new Blob([JSON.stringify(data)]).size);
+        await TreeManager.flush(id);
     });
 
     it('the saved state does not follow later changes of the live object', async () => {
@@ -393,6 +406,29 @@ describe('S23 encryption toggle converts side stores', () => {
         expect(await findAnyEncryptedRecord()).toBeNull();
     });
 
+    it('a baseline too large for one text (a tree with gigabytes of photos, 1127) is kept as a Blob, not in plain text once encryption is on', async () => {
+        const pad = new Uint8Array(BASELINE_TEXT_MAX + 1).fill(0x78);
+        const big = new Blob(['{"persons":{"p1":{"firstName":"Big"}},"partnerships":{},"pad":"', pad, '"}']);
+        expect(await saveBaselineJson('t1', 'exp_big', big, 1000)).toBe(true);
+        const rec = st('shareBaselines').get('exp_big') as { plain?: string; blob?: Blob };
+        expect(rec.plain).toBeUndefined();
+        expect(rec.blob?.size).toBe(big.size);
+        expect(await hasBaseline('exp_big')).toBe(true);
+        expect((await loadBaseline('exp_big'))?.persons).toHaveProperty('p1');
+        // A small one stays text.
+        expect(await saveBaselineJson('t1', 'exp_small', new Blob([JSON.stringify(tree(['Small']))]), 1000)).toBe(true);
+        expect(typeof (st('shareBaselines').get('exp_small') as { plain?: string }).plain).toBe('string');
+
+        encryptionOn = true;
+        await CryptoSession.unlock('enc-password');
+        expect(await reencodeAllBaselines()).toBe(0);
+        expect(st('shareBaselines').has('exp_big')).toBe(false);
+        expect(isEncrypted((st('shareBaselines').get('exp_small') as { encrypted?: unknown }).encrypted)).toBe(true);
+        expect(await saveBaselineJson('t1', 'exp_big2', big, 2000)).toBe(false);
+        encryptionOn = false;
+        CryptoSession.lock();
+    });
+
     it('audit logs follow encryption on', async () => {
         st('audit').set('t1', { version: 1, entries: [{ t: 'x', a: 'person.create', d: 'Plain Log' }] });
         encryptionOn = true;
@@ -522,5 +558,19 @@ describe('the view links of a tree', () => {
         expect(JSON.parse(localStorage.getItem(`strom-view-links:${ids[0]}`)!)).toEqual([record]);
         expect(localStorage.getItem(`strom-view-links-master:${ids[0]}`)).toBe('false');
         expect(localStorage.getItem(`strom-view-links:${ids[1]}`)).toBeNull();
+    });
+
+    it('a restored backup tree is a copy of the tree it was backed up from, never with its research (spec 139 K5.2)', async () => {
+        vi.stubGlobal('localStorage', memoryStorage());
+        resetTreeManager([meta('t1', 'Rodina Kalinovských', { personCount: 3, research: { id: 'kalinovsti' } as TreeMetadata['research'] })]);
+        const dm = DataManager as unknown as { viewMode: boolean };
+        dm.viewMode = false;
+        const ids = await DataManager.importTreesAsNew([{ name: 'Rodina Kalinovských', data: tree(['A']), treeId: 't1' }]);
+        const made = TreeManager.getTreeMetadata(ids[0])!;
+        expect(made.research).toBeUndefined();
+        expect(made.copyOf).toEqual({ treeId: 't1', name: 'Rodina Kalinovských' });
+        expect(TreeManager.canSendToResearch(ids[0])).toBe(false);
+        expect(TreeManager.researchCopyOrigin(ids[0])).toEqual({ name: 'Rodina Kalinovských' });
+        expect(TreeManager.canSendToResearch('t1' as TreeId)).toBe(true);
     });
 });

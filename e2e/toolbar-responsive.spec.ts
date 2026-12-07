@@ -277,7 +277,7 @@ test.describe('view switcher — monotonic, in-viewport, ghost ⋯ (cs-CZ, stres
  * button folds to ＋ by measurement, so it is never cut at the window edge and
  * the tree switcher never slides under the search field.
  */
-const RESEARCH_LABEL: Record<string, string> = { 'cs-CZ': 'Výzkum', 'de-DE': 'Forschung', 'en-US': 'Research' };
+const RESEARCH_LABEL: Record<string, string> = { 'cs-CZ': 'Výzkum', 'de-DE': 'Forschung', 'en-US': 'Research', 'pl-PL': 'Badanie' };
 
 async function openConnectedResearch(page: Page, locale: string): Promise<void> {
     await openResearch(page, { edit: true });
@@ -302,7 +302,9 @@ async function probeFit(page: Page) {
         const pill = document.querySelector('.toolbar .tree-switcher-btn') as HTMLElement;
         const pr = pill.getBoundingClientRect();
         const sw = (document.querySelector('.toolbar .tree-switcher') as HTMLElement).getBoundingClientRect();
-        const search = (document.querySelector('.toolbar .search-container') as HTMLElement).getBoundingClientRect();
+        // The search field, or the magnifier it folded into (toolbar-squeeze-3; e.g. de with ⧉ for windows).
+        const folded = tb.classList.contains('toolbar-squeeze-3');
+        const search = (document.querySelector(folded ? '.toolbar .search-open-btn' : '.toolbar .search-container') as HTMLElement).getBoundingClientRect();
         return {
             // The toolbar holds its content: nothing scrolls past its edge.
             overflow: tb.scrollWidth - tb.clientWidth,
@@ -423,7 +425,259 @@ test.describe('the tree switcher\'s name in a tight toolbar (de-DE)', () => {
             expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), `@${width}px: no page scroll`).toBe(true);
         }
     });
+    test('1025 px, a long name and the Table tab: the view tabs stay whole, nothing runs over, the cut name has its tooltip', async ({ page }) => {
+        await page.setViewportSize({ width: 1280, height: 850 });
+        await openConnectedResearch(page, 'de-DE');
+        const long = 'Familie Fischer aus Mähren und Böhmen';
+        await page.evaluate(() => window.Strom.UI.showRenameTreeDialog(window.Strom.TreeManager.getActiveTreeId()!));
+        await page.locator('#rename-tree-name').fill(long);
+        await page.locator('#rename-tree-modal .buttons .primary').click();
+        await expect(page.locator('#current-tree-name')).toHaveText(long);
+        await page.setViewportSize({ width: 1025, height: 850 });
+        await settleLayout(page);
+        await expect(page.locator('#view-mode-table')).toHaveText('Tabelle');
+        const fit = await page.evaluate(() => {
+            const vw = window.innerWidth;
+            const tb = document.querySelector('.toolbar') as HTMLElement;
+            const whole = (el: Element): boolean => {
+                const r = el.getBoundingClientRect();
+                if (r.width === 0 || r.left < -1 || r.right > vw + 1) return false;
+                const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                return !!top && (top === el || el.contains(top));
+            };
+            const tabs = Array.from(document.querySelectorAll('#view-mode-segment button'));
+            const name = document.getElementById('current-tree-name') as HTMLElement;
+            return {
+                tabs: tabs.length, tabsWhole: tabs.every(whole),
+                overflow: tb.scrollWidth - tb.clientWidth,
+                nameTitle: name.scrollWidth > name.clientWidth + 1 ? name.title : long,
+            };
+        });
+        expect(fit.tabs).toBe(6);
+        expect(fit.tabsWhole).toBe(true);
+        expect(fit.overflow).toBeLessThanOrEqual(0);
+        expect(fit.nameTitle).toBe(long);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    });
 });
+
+/**
+ * The search field of a tree without a research (de: the widest view tabs).
+ * The view tabs' labels take the 500 cut (the chosen one's bold cut is drawn
+ * over its label and takes no room) and the search funnel keeps a 1px chip
+ * edge; the tabs' side padding and the funnel's give that room back, so the
+ * search input is no narrower than with the earlier tabs (400 cut, 14 px sides)
+ * and the edgeless funnel (or, as the fit folds other controls until the field
+ * has 80 px, needs no fit step the earlier look did not). The earlier look is
+ * put back with an injected style and measured in the same page. A machine
+ * that draws the bold cut wider (CI's
+ * Linux, 2-4 px a label) changes no tab's width.
+ */
+test.describe('the search field beside the view tabs (de-DE, no research)', () => {
+    test.use({ locale: 'de-DE' });
+    const EARLIER_LOOK = `
+        .view-mode-segment .sel-tab { padding-left: 14px !important; padding-right: 14px !important; }
+        .view-mode-segment .sel-tab:not(.active) { font-weight: 400 !important; }
+        .view-mode-segment .sel-l::after { content: none !important; }
+        .view-mode-segment .sel-tab.active > .sel-l { font-weight: 600 !important; -webkit-text-fill-color: currentColor !important; }
+        .toolbar .search-filter-toggle { border: 0 !important; padding-left: 14px !important; padding-right: 14px !important; }`;
+
+    async function searchRoom(page: Page) {
+        await settleLayout(page, '#toolbar-search-picker', '#view-mode-segment');
+        return page.evaluate(() => {
+            const input = document.querySelector('#toolbar-search-picker .person-picker-input') as HTMLElement;
+            const tabs = Array.from(document.querySelectorAll<HTMLElement>('#view-mode-segment button'));
+            return {
+                search: input.getBoundingClientRect().width,
+                steps: (document.querySelector('.toolbar') as HTMLElement).className,
+                tabsWhole: tabs.every(t => t.scrollWidth <= t.clientWidth + 0.5),
+            };
+        });
+    }
+
+    test('1440 and 1300 px, the sample and a long tree name: the search input keeps the earlier width', async ({ page }) => {
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await openApp(page);
+        await page.evaluate(() => window.Strom.UI.loadDemoTree());
+        await expect(page.locator('.person-card').first()).toBeVisible();
+        for (const name of [null, 'Familie Großmann aus Oberbayern']) {
+            if (name) {
+                await page.evaluate(() => window.Strom.UI.showRenameTreeDialog(window.Strom.TreeManager.getActiveTreeId()!));
+                await page.locator('#rename-tree-name').fill(name);
+                await page.locator('#rename-tree-modal .buttons .primary').click();
+                await expect(page.locator('#current-tree-name')).toHaveText(name);
+            }
+            for (const width of [1440, 1300]) {
+                await page.setViewportSize({ width, height: 900 });
+                const now = await searchRoom(page);
+                const earlier = await page.addStyleTag({ content: EARLIER_LOOK });
+                const before = await searchRoom(page);
+                await earlier.evaluate(el => el.remove());
+                const at = `${name ?? 'sample'} @${width}px`;
+                expect(now.tabsWhole, `${at}: no view tab cuts its label`).toBe(true);
+                // The fit folds other controls until the field has 80 px (SEARCH_MIN_PX): the earlier,
+                // wider tabs may need a step more; the current ones never need more steps than they did.
+                const nowSteps = now.steps.split(' ').filter(c => c !== 'toolbar');
+                const beforeSteps = before.steps.split(' ').filter(c => c !== 'toolbar');
+                expect(beforeSteps, `${at}: no fit step beyond the earlier tabs' (${before.steps})`).toEqual(expect.arrayContaining(nowSteps));
+                if (nowSteps.length === beforeSteps.length) {
+                    expect(now.search, `${at}: the search input (${now.search}) keeps the earlier width (${before.search})`)
+                        .toBeGreaterThanOrEqual(before.search - 0.5);
+                }
+                expect(now.search, `${at}: the search input keeps 80 px`).toBeGreaterThanOrEqual(80);
+            }
+        }
+    });
+
+    test('a wider bold cut (as a Linux rasteriser draws it) changes no view tab\'s width', async ({ page }) => {
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await openApp(page);
+        await page.evaluate(() => window.Strom.UI.loadDemoTree());
+        await expect(page.locator('.person-card').first()).toBeVisible();
+        const tabs = () => page.locator('#view-mode-segment button').evaluateAll(els => els.map(e => e.getBoundingClientRect().width));
+        await settleLayout(page, '#view-mode-segment');
+        const regular = await tabs();
+        // Every 600 cut 3 px wider a label: the reserve of the bold cut grew with it (CI 1440 px: search 53 -> 30).
+        const wide = await page.addStyleTag({ content: `
+            .view-mode-segment .sel-l::after { letter-spacing: .45px !important; }` });
+        await settleLayout(page, '#view-mode-segment');
+        const widened = await tabs();
+        for (let i = 0; i < regular.length; i++) expect(widened[i], `tab ${i}`).toBeCloseTo(regular[i], 1);
+        // The chosen label is drawn whole in the bold cut, inside its tab.
+        const drawn = await page.locator('#view-mode-family').evaluate(btn => {
+            const after = getComputedStyle(btn.querySelector('.sel-l')!, '::after');
+            return { visibility: after.visibility, weight: after.fontWeight, tabWhole: btn.scrollWidth <= btn.clientWidth + 0.5 };
+        });
+        expect(drawn).toEqual({ visibility: 'visible', weight: '600', tabWhole: true });
+        await wide.evaluate(el => el.remove());
+    });
+});
+
+/**
+ * The search field of every tree keeps at least 80 px (SEARCH_MIN_PX in
+ * src/ui/toolbar-fit.ts): the other controls fold first (＋ alone, narrower
+ * tabs, ⋯, a shorter tree name; on a tablet the steppers' words, the count,
+ * the switch) and a field that still cannot have it becomes the magnifier,
+ * which opens the field over the bar. Before, only a research tree was
+ * measured: without one, de and pl at 1300 px kept a stub of 8-36 px. The
+ * placeholder shows whole: in full where it fits, else its short form ("Suchen…";
+ * before, de showed "Person suche" over the sample tree). On a
+ * phone the magnifier opens the field over the bar as well. Nothing runs
+ * over the bar and its controls do not overlap.
+ */
+const FULL_PLACEHOLDER: Record<string, string> = { 'de-DE': 'Im Stammbaum suchen…', 'pl-PL': 'Szukaj w drzewie…' };
+/**
+ * The search of the tree's de "Im Stammbaum suchen…" (spec 165 §1) needs 151 px: beside the Sample tag
+ * at 1440 px the field has 131 px with ＋ alone, so its short form shows there. A research tree's field
+ * does not have it either with every step but the magnifier: its short form shows, the field stays (spec 166).
+ */
+const SHORT_1440_PLACEHOLDER: Record<string, string> = { 'de-DE': 'Suchen…', 'pl-PL': 'Szukaj w drzewie…' };
+for (const locale of ['de-DE', 'pl-PL']) {
+    test.describe(`the search field keeps its minimum (${locale})`, () => {
+        test.use({ locale });
+
+        async function searchFit(page: Page) {
+            await settleLayout(page);
+            return page.evaluate(() => {
+                const tb = document.querySelector('.toolbar') as HTMLElement;
+                const shown = (el: Element | null): el is HTMLElement => {
+                    if (!el) return false;
+                    const cs = getComputedStyle(el);
+                    if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+                const input = document.querySelector('#toolbar-search-picker .person-picker-input');
+                const magnifier = document.querySelector('#search-open-btn');
+                const parts = ['.tree-switcher-btn', '.toolbar .search-container', '#search-open-btn', '#view-mode-segment',
+                    '.toolbar-focus', '#research-menu-btn', '.actions-menu-btn', '.toolbar .btn-add-person']
+                    .map(sel => [sel, document.querySelector(sel)] as const)
+                    .filter(([sel, el]) => shown(el) && !(sel === '.toolbar .search-container' && shown(magnifier)))
+                    .map(([sel, el]) => [sel, el!.getBoundingClientRect()] as const);
+                const overlaps: string[] = [];
+                for (let i = 0; i < parts.length; i++) for (let j = i + 1; j < parts.length; j++) {
+                    const a = parts[i][1], b = parts[j][1];
+                    if (a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1) {
+                        overlaps.push(`${parts[i][0]} × ${parts[j][0]}`);
+                    }
+                }
+                // The placeholder ("Im Stammbaum suchen…") against the field's room for text.
+                let phShort = 0;
+                const ph = (input as HTMLInputElement | null)?.placeholder ?? '';
+                if (shown(input)) {
+                    const el = input as HTMLInputElement, cs = getComputedStyle(el);
+                    const ctx = document.createElement('canvas').getContext('2d')!;
+                    ctx.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+                    const room = el.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+                    phShort = Math.ceil(ctx.measureText(el.placeholder).width - room);
+                }
+                return {
+                    field: shown(input) ? Math.round(input.getBoundingClientRect().width) : 0,
+                    phShort,
+                    ph,
+                    magnifier: shown(magnifier),
+                    overflow: tb.scrollWidth - tb.clientWidth,
+                    page: document.documentElement.scrollWidth - window.innerWidth,
+                    overlaps,
+                };
+            });
+        }
+
+        async function checkWidths(page: Page, what: string) {
+            for (const width of [1440, 1300, 1200, 1100, 1024, 768, 390]) {
+                await page.setViewportSize({ width, height: width > 500 ? 900 : 844 });
+                const s = await searchFit(page);
+                const at = `${what} @${width}px`;
+                expect(s.overflow, `${at}: the toolbar does not overflow`).toBeLessThanOrEqual(0);
+                expect(s.page, `${at}: the page does not scroll sideways`).toBeLessThanOrEqual(0);
+                expect(s.overlaps, `${at}: no toolbar controls overlap`).toEqual([]);
+                if (s.magnifier) {
+                    // Folded: the magnifier opens a field of full use over the bar.
+                    await page.locator('#search-open-btn').click();
+                    await expect(page.locator('body')).toHaveClass(/search-open/);
+                    const open = await page.locator('#toolbar-search-picker .person-picker-input').evaluate(el => el.getBoundingClientRect().width);
+                    expect(open, `${at}: the opened field (${open})`).toBeGreaterThanOrEqual(80);
+                    // Leaving the field folds it back to the magnifier.
+                    await page.locator('#toolbar-search-picker .person-picker-input').blur();
+                    await expect(page.locator('body')).not.toHaveClass(/search-open/);
+                } else {
+                    expect(s.field, `${at}: the search field (${s.field}px) keeps 80 px`).toBeGreaterThanOrEqual(80);
+                    // Its placeholder shows whole, in full or its short form ("Suchen…"): de cut "Person
+                    // suchen…" to "Person suche" (verification of 3.30.0). A computer's width has the full one.
+                    expect(s.phShort, `${at}: the placeholder (${s.ph}) fits the field`).toBeLessThanOrEqual(0);
+                    // In the wider font beside the Sample tag and its longer name ("Beispiel: Familie …", spec 143)
+                    // the full one does not fit even with the name capped and ＋ alone: only its short form, whole.
+                    if (width === 1440 && !what.includes('wider font')) {
+                        expect(s.ph, `${at}: the full placeholder`).toBe((what === 'sample' || what === 'research' ? SHORT_1440_PLACEHOLDER : FULL_PLACEHOLDER)[locale]);
+                    }
+                }
+            }
+        }
+
+        test('a tree without a research: the field keeps 80 px or folds into the magnifier', async ({ page }) => {
+            await page.setViewportSize({ width: 1440, height: 900 });
+            await openApp(page);
+            await page.evaluate(() => window.Strom.UI.loadDemoTree());
+            await expect(page.locator('.person-card').first()).toBeVisible();
+            await checkWidths(page, 'sample');
+            // At 1300 px the field itself stays (the other controls folded first).
+            await page.setViewportSize({ width: 1300, height: 900 });
+            const s = await searchFit(page);
+            expect(s.magnifier, '1300px: the field, not the magnifier').toBe(false);
+            // A wider font (as CI's Linux fonts draw the labels): the fit is measured, so it still holds.
+            await page.addStyleTag({ content: '.toolbar, .toolbar * { font-family: Verdana, "DejaVu Sans", sans-serif !important; }' });
+            await checkWidths(page, 'sample, wider font');
+        });
+
+        test('a research tree: the field keeps 80 px or folds into the magnifier', async ({ page }) => {
+            await page.setViewportSize({ width: 1440, height: 900 });
+            await openConnectedResearch(page, locale);
+            // A computer's width keeps the field: the magnifier is not taken for the full placeholder alone (spec 166).
+            expect((await searchFit(page)).magnifier, '1440px: the field, not the magnifier').toBe(false);
+            await checkWidths(page, 'research');
+        });
+    });
+}
 
 test.describe('the 1280 fold boundary', () => {
     test('no toolbar ⚙ at any width: Settings is the last ⋯ Actions row on both sides of 1280; the Actions label folds at 1280', async ({ page }) => {
@@ -442,4 +696,170 @@ test.describe('the 1280 fold boundary', () => {
             await page.keyboard.press('Escape');
         }
     });
+});
+
+/**
+ * The sample tree's toolbar carries the person in the centre with both depth
+ * steppers, the family line picker ("Stammlinien ▾", spec 039) and ⧉ (spec
+ * 079). In de at 1024 px the steppers ran out of the person's group under the
+ * line picker ("Nachkommen − 6 +" half covered), the person's name squeezed
+ * away: the tablet toolbar was not measured. Every language, the tablet band
+ * and the desktop, the Family and the Descendants view, in the app's fonts
+ * and in a wide one (CI's fonts are wider than a Mac's): no two of the
+ * toolbar's controls overlap, none runs out of the toolbar, the steppers'
+ * buttons take a click where they are drawn.
+ */
+test.describe('the sample tree\'s toolbar with the line picker and ⧉', () => {
+    const WIDE_FONT = '* { font-family: Verdana, "DejaVu Sans", sans-serif !important; }';
+    const FIT_WIDTHS = [1440, 1100, 1024, 960, 900, 800, 700, 641];
+    /** The line picker's label with nothing chosen (spec 098 §1.1): the language is the one asked for. */
+    const ALL_LINES: Record<string, string> = { 'de-DE': 'Auswahl', 'cs-CZ': 'Výběr', 'en-US': 'Selection', 'pl-PL': 'Wybór' };
+
+    async function toolbarAudit(page: Page) {
+        return page.evaluate(() => {
+            const tb = document.querySelector('.toolbar') as HTMLElement;
+            const tr = tb.getBoundingClientRect();
+            const visible = (el: Element): boolean => {
+                const r = el.getBoundingClientRect();
+                return r.width >= 1 && r.height >= 1 && el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+            };
+            const label = (el: Element): string =>
+                `${el.id ? `#${el.id}` : `.${String((el as HTMLElement).className).split(' ')[0] || el.tagName}`}"${(el.textContent ?? '').trim().slice(0, 16)}"`;
+            // The controls a person sees: buttons and fields whole, the texts beside them.
+            const controls = Array.from(tb.querySelectorAll('button, summary, input, strong, .focus-count, .depth-stepper-label, .depth-stepper-value, .app-wordmark'))
+                .filter(el => !el.parentElement?.closest('button, summary'))
+                .filter(el => !el.closest('.sp-rodpick-pop, #view-window-menu, .person-picker-dropdown, .tree-switcher-dropdown'))
+                .filter(visible);
+            const overlaps: string[] = [];
+            for (let i = 0; i < controls.length; i++) {
+                for (let j = i + 1; j < controls.length; j++) {
+                    if (controls[i].contains(controls[j]) || controls[j].contains(controls[i])) continue;
+                    const a = controls[i].getBoundingClientRect();
+                    const b = controls[j].getBoundingClientRect();
+                    if (a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1) {
+                        overlaps.push(`${label(controls[i])} × ${label(controls[j])}`);
+                    }
+                }
+            }
+            const outside = controls.filter(el => {
+                const r = el.getBoundingClientRect();
+                return r.left < tr.left - 1 || r.right > tr.right + 1;
+            }).map(label);
+            // A stepper's buttons take the click where they are drawn (the
+            // toolbar's on a tablet, the descendants badge's in that view).
+            const covered = Array.from(document.querySelectorAll('.depth-stepper-btn')).filter(visible).filter(btn => {
+                const r = btn.getBoundingClientRect();
+                const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                return !top || !(top === btn || btn.contains(top));
+            }).map(btn => `${btn.closest('.depth-stepper')?.querySelector('.depth-stepper-label')?.textContent?.trim() ?? ''} ${btn.textContent}`);
+            const name = document.getElementById('toolbar-focus-name') as HTMLElement;
+            const nameShown = !visible(name.parentElement!) || name.getBoundingClientRect().width + 1 >= Math.min(name.scrollWidth, 60);
+            return {
+                overlaps, outside, covered, nameShown,
+                overflow: tb.scrollWidth - tb.clientWidth,
+                linePicker: visible(document.getElementById('view-rod-picker')!),
+            };
+        });
+    }
+
+    for (const locale of ['de-DE', 'cs-CZ', 'en-US', 'pl-PL']) test.describe(locale, () => {
+        test.use({ locale });
+        test('nothing overlaps or runs over from 1440 to 641 px', async ({ page }) => {
+            test.setTimeout(90_000);
+            await page.setViewportSize({ width: 1024, height: 800 });
+            await openApp(page);
+            await page.evaluate(() => window.Strom.UI.loadDemoTree());
+            await expect(page.locator('.person-card').first()).toBeVisible();
+            await expect(page.locator('#view-rod-picker .sp-rodpick-btn')).toContainText(ALL_LINES[locale]);
+            for (const font of ['app', 'wide']) {
+                if (font === 'wide') await page.addStyleTag({ content: WIDE_FONT });
+                for (const view of ['family', 'descendants'] as const) {
+                    await page.evaluate((v) => window.Strom.UI.setDisplayViewMode(v), view);
+                    for (const width of FIT_WIDTHS) {
+                        await page.setViewportSize({ width, height: 800 });
+                        await settleLayout(page, '.toolbar-focus', '#view-rod-picker');
+                        const a = await toolbarAudit(page);
+                        const at = `${locale} ${font} font, ${view} @${width}px`;
+                        expect(a.linePicker, `${at}: the line picker is in the toolbar`).toBe(true);
+                        expect(a.overlaps, `${at}: no two controls overlap`).toEqual([]);
+                        expect(a.outside, `${at}: no control runs out of the toolbar`).toEqual([]);
+                        expect(a.overflow, `${at}: the toolbar does not overflow`).toBeLessThanOrEqual(0);
+                        expect(a.covered, `${at}: the steppers take their clicks`).toEqual([]);
+                        expect(a.nameShown, `${at}: the person's name is not squeezed away`).toBe(true);
+                    }
+                }
+            }
+        });
+    });
+});
+
+test.describe('the tree switcher and the search field are equally high (T54 H4)', () => {
+    test.use({ locale: 'de-DE' });
+
+    const heights = (page: Page) => page.evaluate(() => {
+        const box = (sel: string) => {
+            const r = document.querySelector(sel)!.getBoundingClientRect();
+            return { h: Math.round(r.height * 10) / 10, mid: Math.round((r.top + r.height / 2) * 10) / 10 };
+        };
+        // The search already folded to the magnifier (de at 800 px, touch, with ⌂ of spec 111): that is the search.
+        const folded = document.querySelector('.toolbar')!.classList.contains('toolbar-squeeze-3');
+        return { switcher: box('.toolbar .tree-switcher-btn'), search: box(folded ? '.toolbar .search-open-btn' : '.toolbar .search-row') };
+    });
+
+    for (const [width, height, touch] of [[1440, 900, false], [1280, 800, false], [1024, 768, false], [1024, 768, true], [800, 1100, true]] as const) {
+        test.describe(`${width} px${touch ? ', touch' : ''}`, () => {
+            test.use({ viewport: { width, height }, hasTouch: touch });
+
+            test('the same height and middle; folded to the magnifier, that is as high too', async ({ page }) => {
+                await openApp(page);
+                await page.getByRole('button', { name: 'Kleines Beispiel ausprobieren' }).click();
+                await expect(page.locator('#toolbar-focus-name')).not.toHaveText('');
+                await settleLayout(page);
+                const h = await heights(page);
+                expect(h.switcher).toEqual(h.search);
+                // The search folded to the magnifier (fit step 5) keeps the height. Measured in the same task
+                // as the class is set: the bar's own fit may take a forced step back right after.
+                const mag = await page.evaluate(() => {
+                    document.querySelector('.toolbar')!.classList.add('toolbar-squeeze-3');
+                    return Math.round(document.querySelector('.toolbar .search-open-btn')!.getBoundingClientRect().height * 10) / 10;
+                });
+                expect(mag).toBe(h.switcher.h);
+            });
+        });
+    }
+});
+
+test.describe('Esc folds the search opened from the magnifier back to it', () => {
+    test.use({ locale: 'de-DE' });
+
+    // Widths where the de bar folds the search on its own: the narrowest computer bar (1025), a tablet at 700
+    // (from 1030 px the capped tree name, step 4, leaves the field its 80 px).
+    for (const [width, height, touch] of [[1025, 800, false], [700, 1000, true]] as const) {
+        test.describe(`${width} px${touch ? ', touch' : ''}`, () => {
+            test.use({ viewport: { width, height }, hasTouch: touch });
+
+            test('the field closes, the magnifier has the focus, the query stays', async ({ page }) => {
+                await openApp(page);
+                await page.getByRole('button', { name: 'Kleines Beispiel ausprobieren' }).click();
+                await expect(page.locator('#toolbar-focus-name')).not.toHaveText('');
+                await settleLayout(page);
+                // The search folded to the magnifier (fit step toolbar-squeeze-3).
+                await expect(page.locator('.toolbar')).toHaveClass(/\btoolbar-squeeze-3\b/);
+                const mag = page.locator('#search-open-btn');
+                const field = page.locator('#toolbar-search-picker .person-picker-input');
+                await mag.click();
+                await expect(field).toBeVisible();
+                await expect(field).toBeFocused();
+                await field.pressSequentially('an');
+                await page.keyboard.press('Escape');
+                await expect(page.locator('body')).not.toHaveClass(/\bsearch-open\b/);
+                await expect(field).toBeHidden();
+                await expect(mag).toBeFocused();
+                // The query holds: the magnifier shows it, and opens the field with it again.
+                await expect(page.locator('body')).toHaveClass(/\bsearch-active\b/);
+                await mag.click();
+                await expect(field).toHaveValue('an');
+            });
+        });
+    }
 });

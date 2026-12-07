@@ -33,6 +33,7 @@ import { yearRangeHtml } from '../person-page.js';
 import type { Source } from '../types.js';
 import type { PersonHistoryView, HistoryHideScope } from './history-ui.js';
 import { uiModule } from './module.js';
+import { guardEdit } from './browse-mode-ui.js';
 
 /** A year group of the layer, ready to go between the person's rows. */
 export interface LifelineHistoryGroupHtml {
@@ -318,6 +319,8 @@ export const historyCardMethods = uiModule({
             + `<span class="pm-lifeline-desc">${esc(text)}${extra}</span></div>`;
         const st = history.state;
         const find = this.lifelineHistoryFindRow(history.find ?? [], stateRow, !!history.placeRow);
+        // No place of the own: the events come through the parents' places (Milan 4 Dec 2026).
+        if (history.byParents && st.kind !== 'noPlace') tail += stateRow(h.byParentsNote);
         switch (st.kind) {
             case 'events': if (st.somePending) tail += find || stateRow(h.stateSomePending); break;
             case 'noPlace': tail += stateRow(h.stateNoPlace); break;
@@ -373,12 +376,14 @@ export const historyCardMethods = uiModule({
         const h = strings.history;
         const name = (id: string) => this.historyCardRegionName(id);
         const note = findNotes.get(top.id);
+        const busy = findBusy.get(top.id);
         if (note) {
+            // "Search again" writing: locked, its "…" once slow (as the find link below).
             return stateRow(note.text, note.link
-                ? ` <button type="button" class="link pm-lifeline-hfind-note" data-hfocus="findNote:${esc(top.id)}" data-find-note="${esc(top.id)}">${researchActionLabel(note.link.label, note.link.mark ?? 'none', { size: 12 })}</button>` : '');
+                ? ` <button type="button" class="link pm-lifeline-hfind-note" data-hfocus="findNote:${esc(top.id)}" data-find-note="${esc(top.id)}"`
+                    + `${busy ? ' aria-disabled="true"' : ''}>${researchActionLabel(note.link.label, note.link.mark ?? 'none', { size: 12 })}${busy?.slow ? '…' : ''}</button>` : '');
         }
         if (top.first) return stateRow(h.firstDone(name(top.id), this.historyCardPace()));
-        const busy = findBusy.get(top.id);
         const link = (label: string) => `<button type="button" class="link pm-lifeline-hfind" data-hfocus="find" data-find="${esc(top.id)}"`
             + `${busy ? ' aria-disabled="true"' : ''}>${esc(label)}${busy?.slow ? '…' : ''}</button>`;
         if (media(MQ_MOBILE)) {
@@ -476,7 +481,9 @@ export const historyCardMethods = uiModule({
     /** §5.2: `POST /history/first {region}` from the card; the answer in the last row. */
     async lifelineHistoryFind(region: string): Promise<void> {
         const ctx = this.historyManageContext();
-        if (!ctx?.base || findBusy.has(region)) return;
+        // A satellite writes it through the main window's bridge.
+        const base = ctx?.base ?? null;
+        if (!ctx || !base && !ctx.viaMain || findBusy.has(region)) return;
         const h = strings.history;
         const rid = ctx.researchId;
         const busy = { slow: false };
@@ -485,12 +492,14 @@ export const historyCardMethods = uiModule({
         this.historyChanged();
         const slow = setTimeout(() => { busy.slow = true; this.historyChanged(); }, 300);
         const before = this.researchHeadNow(rid);
-        const r = await postBridgeFirst(ctx.base, region, ctx.features, this.historyOffCheck(rid, 'regions'));
+        const r = base ? await postBridgeFirst(base, region, ctx.features, this.historyOffCheck(rid, 'regions'))
+            : await this.historyWriteViaMain({ step: 'first', region });
         clearTimeout(slow);
         findBusy.delete(region);
         if (r.ok) {
             findNotes.set(region, { text: h.firstDone(this.historyCardRegionName(region), this.historyCardPace()) });
-            this.historyManageWritten(rid, before, r);
+            // Through the main window: its new head taken and the history read there.
+            if (base) this.historyManageWritten(rid, before, r);
         } else {
             this.lifelineHistoryFindRefused(rid, region, r);
         }
@@ -513,7 +522,7 @@ export const historyCardMethods = uiModule({
             findNotes.set(region, { text: h.findMapping });
         } else if (r.code === 'skipped') {
             // Skipped meanwhile: "Search again" first (the bridge never undoes the choice itself).
-            const canSkip = !!ctx?.base && ctx.features.includes(HISTORY_SKIP_FEATURE);
+            const canSkip = !!(ctx?.base || ctx?.viaMain) && ctx.features.includes(HISTORY_SKIP_FEATURE);
             findNotes.set(region, {
                 text: h.toastSkipped(this.historyCardRegionName(region)),
                 ...(canSkip ? { link: { label: h.searchAgain, run: () => { void this.lifelineHistorySearchAgain(region); } } } : {}),
@@ -529,14 +538,21 @@ export const historyCardMethods = uiModule({
     /** "Search again" of a region skipped meanwhile (`/history/skip do:"undo"`); then the offer is back. */
     async lifelineHistorySearchAgain(region: string): Promise<void> {
         const ctx = this.historyManageContext();
-        if (!ctx?.base || findBusy.has(region)) return;
-        findBusy.set(region, { slow: false });
+        const base = ctx?.base ?? null;
+        if (!ctx || !base && !ctx.viaMain || findBusy.has(region)) return;
+        // Its link locked at once, its "…" after 300 ms (as "Find first", B188).
+        const busy = { slow: false };
+        findBusy.set(region, busy);
+        this.historyChanged();
+        const slow = setTimeout(() => { busy.slow = true; this.historyChanged(); }, 300);
         const before = this.researchHeadNow(ctx.researchId);
-        const r = await postBridgeSkip(ctx.base, { region, do: 'undo' }, ctx.features);
+        const r = base ? await postBridgeSkip(base, { region, do: 'undo' }, ctx.features)
+            : await this.historyWriteViaMain({ step: 'search-again', region });
+        clearTimeout(slow);
         findBusy.delete(region);
         if (r.ok) {
             findNotes.delete(region);
-            this.historyManageWritten(ctx.researchId, before, r);
+            if (base) this.historyManageWritten(ctx.researchId, before, r);
         } else {
             this.lifelineHistoryFindRefused(ctx.researchId, region, r);
         }
@@ -697,6 +713,8 @@ export const historyCardMethods = uiModule({
      * with "Cancel". No confirmation; a locked tree may hide too.
      */
     showLifelineHistoryMenu(index: number, anchor: HTMLElement): void {
+        // View mode (spec 153 §6): history is not hidden (H4).
+        if (!guardEdit('edit')) return;
         const item = rowItems[index];
         const personId = this.currentId;
         if (!item || !personId) return;

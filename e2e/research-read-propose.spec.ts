@@ -165,6 +165,35 @@ test.describe('Read a document: suggest for the tree', () => {
         expect(marie.notes).toContain('given name');
     });
 
+    test('the transcription\'s uncertain mark in a person: drawn as in the result (dotted, a raised ?), never written into the tree', async ({ page }) => {
+        const res = baptism();
+        const people = (res.entries as { persons: Record<string, unknown>[] }[])[0].persons;
+        people.find(p => p.ref === 'p1')!.surname = 'Fíšková[?]';
+        people.find(p => p.ref === 'p4')!.written = 'Wenceslaus Král[?]';
+        await setup(page, res);
+        const d = await openPropose(page);
+        // The godfather as written: the uncertain word marked, no raw mark.
+        const head = cardOf(d, 'p4').locator('.read-p-written');
+        await expect(head).not.toContainText('[?]');
+        await expect(head.locator('.read-mk-unc')).toHaveCount(1);
+        await expect(head.locator('.read-mk-unc')).toContainText('Král');
+        await expect(head.locator('.read-mk-unc sup')).toHaveText('?');
+        await expect(cardOf(d, 'p4').locator('.read-p-name')).toHaveText('Václav Král');
+        // A surname the research gave with the mark: the value without it, the field uncertain.
+        await expect(cardOf(d, 'p1').locator('input[data-p-field="surname"]')).toHaveValue('Fíšková');
+        await expect(cardOf(d, 'p1').locator('.read-p-field').nth(1)).toHaveClass(/is-uncertain/);
+        await expect(d.locator('#read-propose')).not.toContainText('[?]');
+
+        // Both written: nothing of the mark in the tree's persons.
+        await cardOf(d, 'p4').locator('[data-choice="new"]').click();
+        await apply(d).click();
+        await expect(d.locator('#read-title')).toHaveText('Added to the tree');
+        await expect(d.locator('.read-written')).not.toContainText('[?]');
+        const names = (await persons(page)).map(p => p.name);
+        expect(names).toEqual(expect.arrayContaining(['Marie Fíšková', 'Václav Král']));
+        expect(await page.evaluate(() => JSON.stringify(window.Strom.DataManager.getData().persons))).not.toContain('[?]');
+    });
+
     test('an edited uncertain name loses the mark and is written as typed, without the note', async ({ page }) => {
         await setup(page, baptism());
         const d = await openPropose(page);
@@ -191,8 +220,8 @@ test.describe('Read a document: suggest for the tree', () => {
         // By hand: the changes wait for Send.
         await expect(d.locator('.read-w-sent')).toContainText('wait for “Send changes”');
 
-        const state = await page.evaluate(() => {
-            const data = window.Strom.DataManager.getData();
+        const state = await page.evaluate(async () => {
+            const data = await window.Strom.Images.expandedData(window.Strom.DataManager.getData());
             const src = Object.values(data.sources ?? {}).find((s: any) => s.reading) as any;
             const ps = Object.values(data.persons) as any[];
             const marie = ps.find(p => p.firstName === 'Marie');
@@ -391,6 +420,44 @@ test.describe('Read a document: suggest for the tree', () => {
         expect(await page.evaluate(() => localStorage.getItem('read.secondBeforeApply'))).toBe('1');
     });
 
+    for (const taken of [true, false]) {
+        test(`a second reader without an answer in time: the suggestion waits with its words; ${taken ? 'taken late: followed' : 'never taken: long after, written or read again'}`, async ({ page }) => {
+            const b = await setup(page, baptism({ readers: { asked: 1, ran: 1, agree: null } }, { variants: [] }));
+            await page.evaluate(() => {
+                const g = globalThis as { __STROM_READ_TIMEOUT_MS?: number; __STROM_READ_LATE_WAIT_MS?: number };
+                g.__STROM_READ_TIMEOUT_MS = 600;
+                g.__STROM_READ_LATE_WAIT_MS = 1500;
+            });
+            b.read!.startDelayMs = 2000;
+            if (!taken) b.read!.againReply = { status: 500, body: { error: 'lost' } };
+            const d = await openPropose(page);
+            await apply(d).click();
+            await expect(d.locator('.read-notice')).toContainText('The research did not confirm the reading in time.');
+            await expect(d.locator('#read-title')).toHaveText('Suggest for the tree');
+            // Not a second start while it may run.
+            await expect(apply(d)).toBeDisabled();
+            if (taken) {
+                await expect.poll(() => b.read!.reads[0].version).toBe(2);
+                await poll(page);
+                await expect(d.locator('.read-p-progress')).toContainText('The second reader is reading');
+                await expect(d.locator('.read-notice')).toHaveCount(0);
+                const r = b.read!.reads[0];
+                r.state = 'done';
+                r.done = 2;
+                r.readers = 2;
+                r.since = new Date().toISOString();
+                b.read!.results.set(READ_ID, baptism({ readers: { asked: 2, ran: 2, agree: 'same' }, version: 2 }, { variants: [] }));
+                await poll(page);
+                await expect(d.locator('.read-notice')).toHaveText('The second reader is done. Both readings agree.');
+            } else {
+                await expect.poll(async () => { await poll(page); return apply(d).isEnabled(); }, { timeout: 15_000 }).toBe(true);
+                await expect(d.locator('.read-notice')).toContainText('most likely did not start');
+                await expect(d.locator('.read-p-progress')).toHaveCount(0);
+            }
+            await expect.poll(() => b.read!.agains.length).toBe(1);
+        });
+    }
+
     test('a second reader that agrees: the notice says the readings agree, nothing marked new', async ({ page }) => {
         const b = await setup(page, baptism({ readers: { asked: 1, ran: 1, agree: null } }, { variants: [] }));
         const d = await openPropose(page);
@@ -477,12 +544,13 @@ for (const viewport of [DESKTOP, { width: 1024, height: 768 }, { width: 390, hei
             await page.evaluate((id) => (window.Strom.UI as any).showReadDocumentDialog({ readId: id }), READ_ID);
             await expect(dialog(page).locator('#read-result')).toBeVisible();
             if (viewport.width <= 640) {
-                // The result's footer: the secondary buttons side by side, the main one across.
-                const close = (await dialog(page).locator('.read-footer [data-act="close"]').boundingBox())!;
-                const another = (await dialog(page).locator('.read-footer [data-act="another"]').boundingBox())!;
+                // The result's footer on a phone (spec 059 P7 §10): its sentence and the main action across, 48 px;
+                // Close is the × in the header.
+                await expect(dialog(page).locator('.read-footer [data-act="close"]')).toBeHidden();
+                const footer = (await dialog(page).locator('.read-footer').boundingBox())!;
                 const propose = (await dialog(page).locator('.read-footer [data-act="propose"]').boundingBox())!;
-                expect(Math.abs(close.y - another.y)).toBeLessThan(2);
-                expect(propose.width).toBeGreaterThan(close.width + another.width);
+                expect(propose.width).toBeGreaterThan(footer.width * 0.85);
+                expect(propose.height).toBeGreaterThanOrEqual(48);
                 await noOverflow(dialog(page).locator('.read-footer'));
             }
             await dialog(page).locator('.read-footer [data-act="propose"]').click();

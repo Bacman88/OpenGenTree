@@ -7,7 +7,7 @@
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'fs';
 import { getStringsForLang, setLanguage, SUPPORTED_LANGUAGES } from '../strings.js';
-import { APP_VERSION } from '../types.js';
+import { APP_VERSION } from '../version.js';
 import { applyBrandStrings, brandAboutDialog, brandAboutTexts, BRAND_ABOUT, OGT_CHANGELOG_URL } from '../ogt/branding.js';
 import { OGT_VERSION } from '../ogt/version.js';
 

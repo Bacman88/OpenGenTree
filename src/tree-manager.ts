@@ -3,6 +3,7 @@
  * Handles tree CRUD operations and storage via IndexedDB
  */
 
+import { forgetShowcaseResearch } from './showcase-bridge.js';
 import {
     TreeId,
     TreeMetadata,
@@ -15,36 +16,50 @@ import {
     PartnershipId,
     Person,
     Partnership,
-    generateTreeId,
-    uniqueIdSuffix,
-    LAST_FOCUSED,
+    TreeSampleMark,
+    TreeNameDisplay,
     LastFocusedMarker,
-    STROM_DATA_VERSION
 } from './types.js';
-import { strings } from './strings.js';
-import { isEncrypted, EncryptedData, CryptoSession, decrypt } from './crypto.js';
+import { generateTreeId, uniqueIdSuffix } from './ids.js';
+import { LAST_FOCUSED } from './model-values.js';
+import { STROM_DATA_VERSION } from './version.js';
+import { strings, getCurrentLanguage } from './strings.js';
+import { isEncrypted, EncryptedData, CryptoSession, decrypt, classifyCryptoError, CryptoFailure } from './crypto.js';
 import { SettingsManager } from './settings.js';
 import { peekReloadPoint, forgetLastView } from './resume-view.js';
 import { AuditLogManager } from './audit-log.js';
 import { StorageManager } from './storage.js';
-import { createSnapshot, SnapshotResearchBase } from './snapshots.js';
-import { researchAutoState, patchResearchAutoState } from './research-device.js';
+import { createSnapshot, listSnapshots, SnapshotResearchBase } from './snapshots.js';
+import { researchAutoState, patchResearchAutoState, type ResearchAutoState } from './research-device.js';
 import { researchBaseKey, isHistoryKey } from './storage-keys.js';
 import { deleteHistoryStore } from './history-store.js';
 import { deleteQualityBridgeRecord } from './quality-bridge.js';
 import { deleteSurnamesBridgeRecord } from './surname-suggest-bridge.js';
 import { VIEW_LINK_KEY_PREFIXES, forgetViewLinks } from './view-links.js';
 import { unknownSexFromTie, fingerprintLike, normalizeResearchId } from './research-link.js';
-import { unknownSexInResearchCopies } from './research-copy.js';
+import { unknownSexInResearchCopies, loadResearchCopy, rebaseResearchCopies } from './research-copy.js';
+import { joinQualityOnlySources, qualityOnlySources } from './citation-quality.js';
+import { cleanEventShares } from './shared-events.js';
+import { convertLegacyCensusEvents } from './events.js';
+import { fillResearchConfirmedValues, hasUnvaluedResearchConfirmations } from './verify.js';
 import { requestPersistentStorage } from './persistence.js';
 import { newTieSendMode } from './research-sync.js';
+import { isResearchOwner, researchCopyOrigin, planSharedTieRepair, researchOriginalOf, transferResearchTie } from './research-owner.js';
+import { importOriginOf, treeSampleKind, type TreeSampleKind } from './tree-row.js';
 import { asciiSlug } from './filenames.js';
+import { browserMediaFingerprint } from './browser-media.js';
+import { looksLikeSampleTree } from './demo-sample.js';
 import { announceTreeSaved, clearTreeStale, isTreeStale } from './tab-sync.js';
 import { cloneTreeDataAsJson, estimateJsonBytes } from './clone.js';
+import { imageLoads, type PendingImageNotes } from './image-loads.js';
 import {
-    withPoolLock, collectPoolable, storeImages, stringifyPooled, replacePooled,
-    unpoolJson, unpoolObject, registerPoolReferences, forgetPoolScope, seedPoolScope, notePoolSizes,
+    withPoolLock, poolImages, stringifyPooled, replacePooled,
+    unpoolJson, registerPoolReferences, forgetPoolScope, notePoolSizes,
+    packImageMeta, unpackImageMeta,
 } from './media-pool.js';
+import { treeImages, settleStoredImages, imagesInterned, pooledImageChars } from './image-intern.js';
+import { POOL_REF } from './image-ref.js';
+import type { ImageMetaRecord } from './image-meta.js';
 
 /** People in a tree, without the "?" stand-ins (as the focus bar counts them). */
 function realPersonCount(data: StromData): number {
@@ -67,7 +82,7 @@ export type TreeReadResult =
  * before its save landed: `<prefix><tree id>@<window>` — one per window, so
  * another window's save never drops it (N60-1); beta.58–60 wrote `<prefix><tree id>`.
  */
-const RESCUE_PREFIX = 'strom-save-rescue:';
+export const RESCUE_PREFIX = 'strom-save-rescue:';
 /** This window's part of its rescue keys. */
 const RESCUE_WINDOW = uniqueIdSuffix();
 /** Larger states are not rescued: localStorage holds about 5 million characters per origin. */
@@ -142,6 +157,12 @@ function forgetResearchKeysOfGoneTrees(ids: ReadonlySet<string>): void {
 /** A tree's data were stored with another research base than this window's link (see ResearchBase). */
 export const RESEARCH_BASE_EVENT = 'strom:research-base-changed';
 
+/**
+ * Window event: the backup before a stored tree's data update could not be
+ * written, so the tree was left as stored (updateStoredData); detail: { treeId }.
+ */
+export const UPDATE_BACKUP_FAILED_EVENT = 'strom:update-backup-failed';
+
 /** The research base stored with a tree's data (store `researchBases`, key = tree id). */
 interface StoredResearchBase extends ResearchBase {
     researchId: string;
@@ -165,6 +186,8 @@ interface PooledTreeRecord {
     data?: StromData;
     encrypted?: EncryptedData;
     media: Record<string, number>;
+    /** The images' catalog entries (image-meta.ts; encrypted with the data); filled in by image-meta-backfill.ts. */
+    imageMeta?: ImageMetaRecord | EncryptedData;
 }
 
 function isPooledTree(raw: unknown): raw is PooledTreeRecord {
@@ -185,12 +208,34 @@ function slugify(text: string): string {
     return asciiSlug(text);
 }
 
+/**
+ * Whether a tree an older app stored is updated to this data version when it
+ * is read (TreeManagerClass.updateStoredData: a backup, then saved once): a
+ * tree of 3.26 with sources made only for another QUAY (v19), and from v20
+ * on every tree with persons (shared events, spec 085: the backup is taken
+ * even though nothing is joined, as the data version changes). An empty tree
+ * needs nothing. Such a tree is never stored updated without that backup:
+ * when it cannot be written, the read leaves the tree as stored, and so does
+ * its first write here (takePreMigrationBackup).
+ */
+function needsDataUpdate(data: StromData, version: number): boolean {
+    if (version < 19 && qualityOnlySources(data.sources).size > 0) return true;
+    return version < 20 && Object.keys(data.persons ?? {}).length > 0;
+}
+
 class TreeManagerClass {
     private index: TreeIndex = {
         version: TREE_INDEX_VERSION,
         activeTreeId: null,
         trees: []
     };
+
+    /**
+     * A satellite window (spec 079, 097 K1.3) has no index of its own: the
+     * main window's metadata of the tree it shows, as the agent's mirror
+     * carries it (src/windows/agent-mirror.ts). Read only, never stored.
+     */
+    private windowMeta: TreeMetadata | null = null;
 
     private initialized = false;
 
@@ -211,6 +256,8 @@ class TreeManagerClass {
             this.initialized = true;
             // Self-heal: an earlier bug could persist a hidden ACTIVE tree.
             this.ensureActiveVisible();
+            // Before anything can send: no two trees of this browser write to one research.
+            await this.repairSharedResearchTies();
             forgetResearchKeysOfGoneTrees(new Set(storedIndex.trees.map(t => t.id)));
             this.restoreRescuedSaves();
             return;
@@ -244,6 +291,8 @@ class TreeManagerClass {
             this.index.trees.push(metadata);
             this.index.activeTreeId = treeId;
         }
+        // A new index never held trees sharing one research (repairSharedResearchTies).
+        this.index.researchTiesRepaired = new Date().toISOString();
 
         // Save the index
         this.saveIndex();
@@ -267,6 +316,21 @@ class TreeManagerClass {
             console.error('Saving the tree index failed', err);
             dispatchSaveFailed(null, err);
         });
+    }
+
+    /**
+     * Note the images of the research's version the stored tree still lacks
+     * (spec 116, I1); none or empty: the note goes. The index is stored only
+     * when the note changed.
+     */
+    setPendingImages(id: TreeId, notes: PendingImageNotes | null): void {
+        const tree = this.index.trees.find(t => t.id === id);
+        if (!tree) return;
+        const next = notes && Object.keys(notes).length ? notes : undefined;
+        if (JSON.stringify(tree.pendingImages ?? null) === JSON.stringify(next ?? null)) return;
+        if (next) tree.pendingImages = next;
+        else delete tree.pendingImages;
+        this.saveIndex();
     }
 
     /**
@@ -344,6 +408,20 @@ class TreeManagerClass {
     /**
      * Set tree visibility
      */
+    /** The tree is in view mode (spec 153): read only until Edit. */
+    isViewModeTree(id: TreeId): boolean {
+        return this.index.trees.find(t => t.id === id)?.viewMode === true;
+    }
+
+    /** Turn view mode on or off for a tree (a metadata choice, no edit of its data). */
+    setViewModeTree(id: TreeId, on: boolean): void {
+        const tree = this.index.trees.find(t => t.id === id);
+        if (!tree || (tree.viewMode === true) === on) return;
+        if (on) tree.viewMode = true;
+        else delete tree.viewMode;
+        this.saveIndex();
+    }
+
     /** Are automatic backups on for this tree (default yes)? */
     isAutoBackupEnabled(id: TreeId): boolean {
         return this.index.trees.find(t => t.id === id)?.autoBackups !== false;
@@ -393,7 +471,12 @@ class TreeManagerClass {
     setPersonPageExport(id: TreeId, value: NonNullable<TreeMetadata['personPageExport']>): void {
         const tree = this.index.trees.find(t => t.id === id);
         if (!tree) return;
-        tree.personPageExport = { groups: { ...value.groups }, privacy: value.privacy, ...(value.toc === false ? { toc: false } : {}) };
+        tree.personPageExport = {
+            groups: { ...value.groups },
+            ...(value.privacy ? { privacy: value.privacy } : {}),
+            ...(value.privacy && value.privacyChosen ? { privacyChosen: true } : {}),
+            ...(value.toc === false ? { toc: false } : {}),
+        };
         this.saveIndex();
     }
 
@@ -474,12 +557,14 @@ class TreeManagerClass {
         const idx = this.index.trees.findIndex(t => t.id === id);
         if (idx === -1) return false;
         const researchId = this.index.trees[idx].research?.id;
+        const showcase = !!this.index.trees[idx].sample;
 
         // Remove from the index FIRST: a save still queued for this tree
         // checks the index and skips, so it cannot resurrect the record after
         // the delete below (review S20). Then drain the tree's queue.
         this.index.trees.splice(idx, 1);
         this.unreadableTrees.delete(id);
+        this.preMigrationStates.delete(id);
         await this.flush(id);
         forgetRescues(id);
 
@@ -492,6 +577,8 @@ class TreeManagerClass {
             await deleteHistoryStore(researchId);
             await deleteQualityBridgeRecord(researchId);
             await deleteSurnamesBridgeRecord(researchId);
+            // A showcase's research (spec 143 K4): its snapshot goes with its last tree.
+            if (showcase) forgetShowcaseResearch(researchId);
         }
         forgetPoolScope(id);
 
@@ -541,6 +628,8 @@ class TreeManagerClass {
             tree.name = name;
             tree.lastModifiedAt = new Date().toISOString();
             this.saveIndex();
+            // The main window's title names the tree (spec 079).
+            if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('strom:tree-renamed', { detail: { treeId: id } }));
         }
     }
 
@@ -567,8 +656,9 @@ class TreeManagerClass {
             sizeBytes,
             // A newer app's tree stays one in its copy (read-only here too).
             dataVersion: sourceData.version ?? 1,
-            // A duplicate of a research tree can be sent back too, as a copy.
-            ...(source?.research ? { research: { ...withoutSendState(source.research), copy: true } } : {}),
+            // Every copy is a tree without research: one research, one tree (spec 139 K2.4, K5.1, K5.2). It
+            // only names the tree it was copied from (a copy of a copy: that copy).
+            ...(source ? { copyOf: { treeId: source.id, name: source.name } } : {}),
         };
 
         // Add to index, then save through the encrypting path — a direct
@@ -610,14 +700,56 @@ class TreeManagerClass {
                 changed = true;
             }
             if (tree?.research && 'sexU' in tree.research && !this.isTreeNewer(id)) result.data = await this.dropLegacySexU(id, tree, result.data);
+            if (!this.isTreeNewer(id) && hasUnvaluedResearchConfirmations(result.data)) await this.valueResearchConfirmations(id, result.data);
+            if (!this.isTreeNewer(id) && version < STROM_DATA_VERSION && needsDataUpdate(result.data, version)) {
+                result.data = await this.updateStoredData(id, tree, result.data, version);
+            } else {
+                this.notePreMigrationState(id, result.data, version);
+            }
             const count = realPersonCount(result.data);
             if (tree && tree.personCount !== count) {
                 tree.personCount = count;
                 changed = true;
             }
+            // Its pictures and files only the browser keeps (a tree saved before this was counted is learnt here).
+            const mediaFp = browserMediaFingerprint(result.data);
+            if (tree && tree.mediaFp !== mediaFp) {
+                tree.mediaFp = mediaFp;
+                changed = true;
+            }
             if (changed) this.saveIndex();
         }
         return result;
+    }
+
+    /**
+     * A tree linked to a research that an index saved before spec 108 knows
+     * no fingerprint of its pictures and files for (mediaFp) learns it from
+     * its stored record, so the "only in browser" indicator judges a tree not
+     * open yet by what it has. Only reads: no migration, no save of the tree.
+     * The open tree is left out (its fingerprint comes from memory), and so is
+     * one that cannot be read now (locked): it stays unknown until it opens.
+     * Returns how many trees learnt one while it read them (by this read or
+     * another one of the same tree).
+     */
+    async learnMediaFingerprints(): Promise<number> {
+        const unknown = this.index.trees.filter(t => t.research && t.mediaFp === undefined && t.id !== this.index.activeTreeId);
+        let learnt = 0;
+        for (const tree of unknown) {
+            // A read that fails here marks nothing: the tree is judged unreadable only when it is opened.
+            const wasUnreadable = this.unreadableTrees.has(tree.id);
+            const result = await this.readTreeRecord(tree.id).catch(() => null);
+            if (result?.status !== 'ok') {
+                if (!wasUnreadable) this.unreadableTrees.delete(tree.id);
+                continue;
+            }
+            // Another read of the tree meanwhile (the cards' badges, the tree list) may have learnt it first:
+            // it is known now either way, and the caller paints again.
+            if (tree.mediaFp === undefined) tree.mediaFp = browserMediaFingerprint(result.data);
+            learnt++;
+        }
+        if (learnt > 0) this.saveIndex();
+        return learnt;
     }
 
     /**
@@ -654,6 +786,146 @@ class TreeManagerClass {
     }
 
     /**
+     * A tree an older app stored that is read here as it was (no update on
+     * reading, see needsDataUpdate, or one left for want of its backup, see
+     * updateStoredData) still changes when this window first
+     * writes it: the data are moved over in memory (data v24: attachments
+     * become records of the tree's files) and the first save stamps this
+     * version. The state as stored is kept until then, and that first write
+     * takes the backup "Before the data update of a new version" from it
+     * (takePreMigrationBackup) — once per tree and data version, as the
+     * stored version is this one afterwards; a tree only opened is not
+     * backed up. An empty tree needs nothing. Any later version step works
+     * the same, the encrypted profile too (the backup is encrypted).
+     */
+    private notePreMigrationState(id: TreeId, data: StromData, version: number): void {
+        if (this.isTreeNewer(id) || version >= STROM_DATA_VERSION || Object.keys(data.persons ?? {}).length === 0) {
+            this.preMigrationStates.delete(id);
+            return;
+        }
+        // The copy shares its strings (photos, scans) with the read data: cheap even for a large tree.
+        this.preMigrationStates.set(id, {
+            data: cloneTreeDataAsJson(data), version,
+            base: this.backupResearchBase(id, this.researchBaseOf(id)),
+        });
+    }
+
+    /**
+     * The first write of a newer data version over a tree kept by
+     * notePreMigrationState: its backup first. A tree its read would have
+     * updated (needsDataUpdate: kept so because that backup failed then) is
+     * not written without the backup either: the write fails (the "saving
+     * failed" notice), the state stays kept and the next write tries the
+     * backup again. Any other tree is written as before, its backup best-effort.
+     */
+    private async takePreMigrationBackup(id: TreeId, writing: StromData): Promise<void> {
+        const kept = this.preMigrationStates.get(id);
+        if (!kept || (writing.version ?? 1) <= kept.version) return;
+        this.preMigrationStates.delete(id);
+        try {
+            await createSnapshot(id, kept.data, 'pre-migration', Date.now(), kept.base);
+        } catch (err) {
+            console.warn('The backup before the data update could not be written', err);
+            if (!needsDataUpdate(kept.data, kept.version)) return;
+            if (!this.preMigrationStates.has(id)) this.preMigrationStates.set(id, kept);
+            throw err;
+        }
+    }
+
+    /**
+     * A tree stored by an older app is brought to this data version once,
+     * with a backup of the tree as it was taken first ("Before the data
+     * update of a new version"); the tree is saved so, which stamps the
+     * version (no second backup on the next read).
+     * - v19 (spec 077 K1.5): the sources an import of 3.26 made only for a
+     *   citation of the same page with another QUAY join their entry again,
+     *   the QUAY going to the citation (joinQualityOnlySources);
+     * - v20 (spec 085): shared events. Nothing is joined (the same residence
+     *   at two persons stays two events, a godparent recorded by name stays
+     *   so); only invalid shares and roles are cleaned (cleanEventShares).
+     *   A person's custom event named only "Census" (how 3.27 and older read
+     *   a `1 CENS`) becomes a census, everything written at it kept
+     *   (convertLegacyCensusEvents), so the same file loaded again pairs.
+     * A tree in step with the research before stays in step (its fingerprint
+     * follows), and the kept copies of the research's version change the
+     * same way.
+     * Without the backup nothing is updated (Milan, 19 Nov 2026): when it
+     * cannot be written (storage full, encryption on but locked) the data are
+     * returned as read, nothing is saved (neither the tree nor the research's
+     * fingerprints and copies), a notice says so (UPDATE_BACKUP_FAILED_EVENT)
+     * and the next read tries again, backup first. Until then the tree is kept
+     * as stored (notePreMigrationState), so its first write here takes that
+     * backup too or is not written (takePreMigrationBackup). Automatic backups
+     * turned off do not matter: this backup is taken all the same.
+     */
+    private async updateStoredData(id: TreeId, tree: TreeMetadata | undefined, data: StromData, version: number): Promise<StromData> {
+        try {
+            await createSnapshot(id, data, 'pre-migration', Date.now(), this.backupResearchBase(id, this.researchBaseOf(id)));
+        } catch (err) {
+            console.warn('The backup before the data update could not be written: the tree stays as stored', err);
+            this.notePreMigrationState(id, data, version);
+            dispatchUpdateBackupFailed(id);
+            return data;
+        }
+        // Backed up: the save below is not backed up a second time.
+        this.preMigrationStates.delete(id);
+        const next = structuredClone(data);
+        const joined = version < 19 ? joinQualityOnlySources(next) : 0;
+        const censuses = version < 20 ? convertLegacyCensusEvents(next) : 0;
+        const cleaned = cleanEventShares(next);
+        const link = tree?.research;
+        if (tree && link && joined + censuses + cleaned > 0) await rebaseResearchCopies(id, this.followJoinedFingerprints(id, tree, link, data, next));
+        this.saveTreeData(id, next);
+        return next;
+    }
+
+    /**
+     * The fingerprints a tree in step with its research stands on follow its
+     * data from `before` to `after` (data version 19): the base's (in step with
+     * the version loaded) and a written send's (in step with what it wrote),
+     * with what the research's state of that send keeps of it. Returned:
+     * each fingerprint that followed, before → after, for the kept copies.
+     * A fingerprint the data no longer had (edited since) stays.
+     */
+    private followJoinedFingerprints(id: TreeId, tree: TreeMetadata, link: ResearchLink, before: StromData, after: StromData): Map<string, string> {
+        const moved = new Map<string, string>();
+        const follow = (fp: string | undefined): void => {
+            if (fp && !moved.has(fp) && fingerprintLike(before, fp) === fp) moved.set(fp, fingerprintLike(after, fp));
+        };
+        follow(link.fingerprint);
+        const sent = link.sent;
+        if (sent?.state === 'written') follow(sent.fingerprint);
+        if (moved.size === 0) return moved;
+        const next: ResearchLink = { ...link };
+        if (link.fingerprint && moved.has(link.fingerprint)) next.fingerprint = moved.get(link.fingerprint)!;
+        if (sent?.state === 'written' && moved.has(sent.fingerprint)) next.sent = { ...sent, fingerprint: moved.get(sent.fingerprint)! };
+        tree.research = next;
+        this.saveIndex();
+        const st = researchAutoState(id);
+        const patch: Partial<ResearchAutoState> = {};
+        if (st.lastWritten?.fingerprint && moved.has(st.lastWritten.fingerprint)) patch.lastWritten = { ...st.lastWritten, fingerprint: moved.get(st.lastWritten.fingerprint)! };
+        if (st.notWritten && moved.has(st.notWritten.fingerprint)) patch.notWritten = { ...st.notWritten, fingerprint: moved.get(st.notWritten.fingerprint)! };
+        if (Object.keys(patch).length > 0) patchResearchAutoState(id, patch);
+        return moved;
+    }
+
+    /**
+     * The research's confirmations of a tree stored before each kept the
+     * value it holds for (ResearchFactVerify.value): the value the fact has
+     * in the kept copy of the research's version of the tree, else (no copy)
+     * its current value — so a fact changed here since is no longer
+     * confirmed, as with a tree loaded now. Once: the tree is saved so —
+     * unless a newer state of it was handed to the queue while the copy was
+     * read (that one is written; this read's values are filled again next
+     * time).
+     */
+    private async valueResearchConfirmations(id: TreeId, data: StromData): Promise<void> {
+        const writes = this.queuedWrites.get(id) ?? 0;
+        const base = await loadResearchCopy(id);
+        if (fillResearchConfirmedValues(data, base) && (this.queuedWrites.get(id) ?? 0) === writes) this.saveTreeData(id, data);
+    }
+
+    /**
      * A backup taken at `createdAt` (ms) restored into tree `id`: its data
      * with the guessed sexes of the tie it was taken under (before data
      * version 12) turned Unknown as the tree's were (N31), or null when no
@@ -669,6 +941,11 @@ class TreeManagerClass {
         // Ensure this tree's queued saves (and any other pending writes) have
         // landed before reading (review S20).
         await this.flush(id);
+        return this.readStoredRecord(id);
+    }
+
+    /** readTreeRecord without waiting for the tree's queue (a step on that queue reads with it). */
+    private async readStoredRecord(id: TreeId): Promise<TreeReadResult> {
         const raw = await StorageManager.get<StromData | EncryptedData | PooledTreeRecord>('trees', id);
         if (!raw) {
             this.unreadableTrees.delete(id);
@@ -701,34 +978,27 @@ class TreeManagerClass {
     /** readTreeData for a tree stored with its images in the pool. */
     private async readPooledTree(id: TreeId, raw: PooledTreeRecord): Promise<TreeReadResult> {
         let data: StromData;
-        let missing: number;
-        let urls: Map<string, string>;
         if (raw.encrypted) {
             if (!CryptoSession.isUnlocked()) {
                 this.unreadableTrees.add(id);
                 return { status: 'locked' };
             }
             try {
-                const text = await CryptoSession.decrypt(raw.encrypted);
-                const out = await unpoolJson(text);
-                data = JSON.parse(out.json) as StromData;
-                missing = out.missing;
-                urls = out.urls;
+                data = JSON.parse(await CryptoSession.decrypt(raw.encrypted)) as StromData;
             } catch (err) {
                 console.error('Failed to decrypt tree data:', id, err);
                 this.unreadableTrees.add(id);
                 return { status: 'undecryptable' };
             }
         } else {
-            const out = await unpoolObject(raw.data as StromData);
-            data = out.data;
-            missing = out.missing;
-            urls = out.urls;
+            data = raw.data as StromData;
         }
-        // The ids and sizes came with the images: the next save need not
-        // hash them or read them back.
-        await seedPoolScope(id, urls, !!raw.encrypted).catch(() => {});
+        // The images stay references (spec 135, D6): the record's sizes and
+        // catalog first — they make the references this browser's own for
+        // the load sanitizer and answer sizes and fingerprints.
         notePoolSizes(raw.media);
+        await unpackImageMeta(raw.imageMeta);
+        const { missing } = await settleStoredImages(data);
         // Never expected (the cleanup keeps what a tree names); the rest of
         // the tree still loads, the load sanitiser drops the empty images.
         if (missing > 0) console.error('Tree images missing from the pool:', id, missing);
@@ -744,10 +1014,12 @@ class TreeManagerClass {
      * normally again.
      * - 'ok': readable now (re-encrypted, or it already was readable);
      * - 'wrong-password': the password does not open this tree, nothing changed;
+     * - 'unavailable' / 'error': no Web Crypto here (insecure address) or
+     *   another failure (corrupt record) — not a password issue;
      * - 'locked': the session itself is locked — unlock it first;
      * - 'missing': no such record.
      */
-    async recoverTreeWithPassword(id: TreeId, password: string): Promise<'ok' | 'wrong-password' | 'locked' | 'missing'> {
+    async recoverTreeWithPassword(id: TreeId, password: string): Promise<'ok' | CryptoFailure | 'locked' | 'missing'> {
         const current = await this.readTreeData(id);
         if (current.status === 'ok') return 'ok';
         if (current.status === 'missing') return 'missing';
@@ -761,8 +1033,9 @@ class TreeManagerClass {
                 const text = await decrypt(raw.encrypted, password);
                 const out = await unpoolJson(text, enc => decrypt(enc, password));
                 pooled = JSON.parse(out.json) as StromData;
-            } catch {
-                return 'wrong-password';
+            } catch (err) {
+                // Only an AES-GCM refusal is a wrong password (GitHub #13).
+                return classifyCryptoError(err);
             }
             // Re-saved under the session key: images get ids and encryption
             // of that key, the old ones go with the next pool cleanup.
@@ -777,8 +1050,8 @@ class TreeManagerClass {
         try {
             plainText = await decrypt(raw, password);
             data = JSON.parse(plainText) as StromData;
-        } catch {
-            return 'wrong-password';
+        } catch (err) {
+            return classifyCryptoError(err);
         }
         const reencrypted = await CryptoSession.encrypt(plainText);
         await StorageManager.set('trees', id, reencrypted);
@@ -848,9 +1121,26 @@ class TreeManagerClass {
 
     /** The newest state handed to the queue per tree until its write lands (see rescueUnsettledSaves). */
     private unsettledSaves = new Map<TreeId, { data: StromData; base: ResearchBase | null }>();
+    /** The research base this window last read or wrote with each tree (researchBaseKnownMatches). */
+    private storedBases = new Map<TreeId, ResearchBase & { researchId: string }>();
+
+    /** A tree's state as an older app stored it, until its first write here (notePreMigrationState). */
+    private preMigrationStates = new Map<TreeId, { data: StromData; version: number; base: SnapshotResearchBase | null }>();
+
+    /** How many states were handed to the queue per tree (a read can tell a write made meanwhile). */
+    private queuedWrites = new Map<TreeId, number>();
+    /** Trees whose latest write failed, until one of theirs lands (saveTreeDataConfirmed). */
+    private failedWrites = new Set<TreeId>();
+    /** Trees whose failed write the caller reports itself (saveTreeDataConfirmed `quiet`). */
+    private quietWrites = new Set<TreeId>();
 
     /** Rescue keys of closed windows this one stored at start, per tree, until that write lands. */
     private restoredRescues = new Map<TreeId, string>();
+
+    /** A state of the tree handed to the queue has not landed yet. */
+    hasUnsettledSave(id: TreeId): boolean {
+        return this.unsettledSaves.has(id);
+    }
 
     /** A write landed: when it carried the newest state, nothing of the tree waits any more. */
     private settle(id: TreeId, written: { data: StromData; base: ResearchBase | null }): void {
@@ -919,10 +1209,37 @@ class TreeManagerClass {
             for (const item of list) if (item !== store) void this.backUpRescue(id, item.key, item.rescued);
             if (!store) continue;
             store.rescued.data.version = STROM_DATA_VERSION;
+            // Its first write here may be the one that moves an older app's tree to this version (N1-b).
+            this.noteStoredPreMigrationState(id);
             this.queueWrite(id, { data: store.rescued.data, base: store.rescued.base ?? null });
             // Its key goes once the write lands (settle).
             this.restoredRescues.set(id, store.key);
         }
+    }
+
+    /**
+     * A rescued state goes over the tree as stored, which may still be an
+     * older app's (the page was left while the first write here waited for
+     * the backup before the data update): that stored state is kept as
+     * notePreMigrationState keeps it, so the rescued write takes the backup
+     * first (takePreMigrationBackup). Read on the tree's queue, ahead of the
+     * rescued write. Not when a backup of it was taken already (the page
+     * went away after the backup, before the write landed): never a second.
+     */
+    private noteStoredPreMigrationState(id: TreeId): void {
+        const storedAt = Date.parse(this.index.trees.find(t => t.id === id)?.lastModifiedAt ?? '');
+        const prev = this.saveQueues.get(id) ?? Promise.resolve();
+        const step = prev.then(async () => {
+            if (this.preMigrationStates.has(id)) return;
+            const stored = await this.readStoredRecord(id);
+            if (stored.status !== 'ok' || (stored.data.version ?? 1) >= STROM_DATA_VERSION) return;
+            const backups = await listSnapshots(id);
+            if (Number.isFinite(storedAt) && backups.some(m => m.reason === 'pre-migration' && m.createdAt >= storedAt)) return;
+            this.notePreMigrationState(id, stored.data, stored.data.version ?? 1);
+        }).catch((err) => {
+            console.warn('The tree as stored could not be read for the backup before the data update', err);
+        });
+        this.saveQueues.set(id, step);
     }
 
     /**
@@ -992,6 +1309,11 @@ class TreeManagerClass {
         // shares strings (photos, scans) with the live data, so it is cheap
         // even for a tree carrying tens of MB of images.
         const snapshot = cloneTreeDataAsJson(data);
+        // Images of a load still to come are not in the data stored (a field
+        // keeps its older image, or has none): noted with the tree, the next
+        // connect to the research asks for them (spec 116, I1).
+        const load = imageLoads.current();
+        if (load && load.treeId === id && !load.isAborted()) this.setPendingImages(id, load.notes(!SettingsManager.isEncryptionEnabled()));
         // The counts follow the data at once: the write lands later, and a
         // dialog opened meanwhile (deleting the tree) said "0 people".
         // Stored with the index when the write lands (updateMetadata).
@@ -1004,8 +1326,34 @@ class TreeManagerClass {
         this.queueWrite(id, { data: snapshot, base: this.researchBaseOf(id) });
     }
 
+    /**
+     * Save a tree's data and wait until the write has landed (spec 134 K0.5):
+     * true once stored, false when the save was refused (unreadable, newer,
+     * stale tree) or its write failed. A failure raises strom:save-failed
+     * as any save does, unless `quiet`: the caller says it itself (a merge's
+     * new tree, P0 N2 - the general toast would speak of lost edits).
+     */
+    async saveTreeDataConfirmed(id: TreeId, data: StromData, opts: { quiet?: boolean } = {}): Promise<boolean> {
+        const queued = this.queuedWrites.get(id) ?? 0;
+        if (opts.quiet) this.quietWrites.add(id);
+        try {
+            this.saveTreeData(id, data);
+            if ((this.queuedWrites.get(id) ?? 0) === queued) return false;
+            await this.flush(id);
+            return !this.failedWrites.has(id) && this.index.trees.some(t => t.id === id);
+        } finally {
+            if (opts.quiet) this.quietWrites.delete(id);
+        }
+    }
+
+    /** The tree's latest write failed and none of its writes landed since (e.g. no room left). */
+    hasFailedWrite(id: TreeId): boolean {
+        return this.failedWrites.has(id);
+    }
+
     /** Put a state on the tree's write queue (see saveTreeData). */
     private queueWrite(id: TreeId, entry: { data: StromData; base: ResearchBase | null }): void {
+        this.queuedWrites.set(id, (this.queuedWrites.get(id) ?? 0) + 1);
         // Not stored until its write lands: a page left before that keeps it in a rescue copy (rescueUnsettledSaves).
         this.unsettledSaves.set(id, entry);
         // A write for this tree still waiting in the queue takes this newer
@@ -1021,14 +1369,16 @@ class TreeManagerClass {
             const pending = this.pendingSaves.get(id);
             this.pendingSaves.delete(id);
             if (!pending) return;
+            this.failedWrites.delete(id);
             const latest = pending.data;
             // Deleted meanwhile: never resurrect the record (review S20).
             if (!this.index.trees.some(t => t.id === id)) {
                 this.settle(id, pending);
                 return;
             }
-            const images = collectPoolable(latest);
-            if (images.size > 0) {
+            await this.takePreMigrationBackup(id, latest);
+            const images = treeImages(latest);
+            if (images.urls.size > 0 || images.refIds.size > 0) {
                 await this.writePooledTree(id, latest, images, pending.base);
             } else if (SettingsManager.isEncryptionEnabled()) {
                 if (!CryptoSession.isUnlocked()) throw new Error('locked');
@@ -1048,7 +1398,8 @@ class TreeManagerClass {
             // Surface instead of swallowing: quota/lock failures used to be
             // completely silent, leaving memory and disk divergent.
             console.error('saveTreeData failed', id, err);
-            dispatchSaveFailed(id, err);
+            this.failedWrites.add(id);
+            if (!this.quietWrites.has(id)) dispatchSaveFailed(id, err);
         });
         this.saveQueues.set(id, next);
     }
@@ -1058,12 +1409,13 @@ class TreeManagerClass {
      * references to them. Under the pool lock, so a cleanup cannot remove an
      * image between finding it stored and this record naming it.
      */
-    private writePooledTree(id: TreeId, data: StromData, images: Set<string>, base: ResearchBase | null = null): Promise<void> {
+    private writePooledTree(id: TreeId, data: StromData, images: ReturnType<typeof treeImages>, base: ResearchBase | null = null): Promise<void> {
         return withPoolLock(async () => {
             if (!this.index.trees.some(t => t.id === id)) return;
             const encrypted = SettingsManager.isEncryptionEnabled();
             if (encrypted && !CryptoSession.isUnlocked()) throw new Error('locked');
-            const { ids, media } = await storeImages(images, encrypted, id);
+            const { ids, media, meta } = await poolImages(images.urls, images.refIds, encrypted, id);
+            const imageMeta = await packImageMeta(meta, encrypted);
             let record: PooledTreeRecord;
             let sizeBytes: number;
             if (encrypted) {
@@ -1072,10 +1424,15 @@ class TreeManagerClass {
                 sizeBytes = JSON.stringify(enc).length + Object.values(media).reduce((a, b) => a + b, 0);
             } else {
                 record = { pooled: 1, data: replacePooled(data, ids), media };
-                sizeBytes = estimateJsonBytes(data);
+                sizeBytes = estimateJsonBytes(data) + pooledImageChars(data);
             }
+            if (imageMeta) record.imageMeta = imageMeta;
             await this.writeTreeRecord(id, record, base);
             this.updateMetadata(id, data, sizeBytes);
+            // Named by the record now: the tree's states in memory take the references (image-intern.ts).
+            const interned = new Map<string, string>();
+            for (const [value, poolId] of ids) interned.set(value, POOL_REF + poolId);
+            imagesInterned(id, interned);
         });
     }
 
@@ -1101,6 +1458,7 @@ class TreeManagerClass {
             await StorageManager.set('trees', id, record);
             await StorageManager.set('trees', researchBaseKey(id), stored);
         }
+        this.storedBases.set(id, { researchId: link.id, head: base.head, fingerprint: base.fingerprint });
     }
 
     // ==================== RESEARCH BASE ====================
@@ -1164,6 +1522,10 @@ class TreeManagerClass {
     }
 
     private async reconcileResearchBase(id: TreeId): Promise<void> {
+        // This window's own writes land first: a migration on reading (data
+        // version 19) stores the tree with the base its fingerprint followed
+        // to, and the base stored before it must not take that back.
+        await this.flush(id);
         const link = this.index.trees.find(t => t.id === id)?.research;
         if (!link) return;
         let stored: StoredResearchBase | null = null;
@@ -1172,9 +1534,27 @@ class TreeManagerClass {
         } catch { return; }
         if (!stored || stored.researchId !== link.id) return;
         const base = { head: stored.head ?? '', fingerprint: stored.fingerprint ?? '' };
+        this.storedBases.set(id, { researchId: stored.researchId, ...base });
         if (sameBase(this.researchBaseOf(id), base)) return;
         console.warn('The research base stored with the tree differs from its link: taking the stored one', id);
         this.patchResearchLink(id, { head: base.head || undefined, fingerprint: base.fingerprint });
+    }
+
+    /**
+     * At once, without reading (leaving the page, audit 017 a-D1): the base
+     * this window last knew stored with the tree — the one its queued write
+     * stores, else the one read or written last — is the link's. False: the
+     * two drifted apart (a stored base taken over the window's while its own
+     * write was still on its way), and what this window holds must not go
+     * to the research. True when nothing is known.
+     */
+    researchBaseKnownMatches(id: TreeId): boolean {
+        const link = this.index.trees.find(t => t.id === id)?.research;
+        if (!link) return true;
+        const queued = this.unsettledSaves.get(id)?.base;
+        const known = queued ? { researchId: link.id, ...queued } : this.storedBases.get(id);
+        if (!known || known.researchId !== link.id) return true;
+        return sameBase(this.researchBaseOf(id), known);
     }
 
     /**
@@ -1204,6 +1584,8 @@ class TreeManagerClass {
             tree.personCount = realPersonCount(data);
             tree.partnershipCount = Object.keys(data.partnerships).length;
             tree.sizeBytes = sizeBytes;
+            tree.mediaFp = browserMediaFingerprint(data);
+            this.noteContents(tree, data);
             this.saveIndex();
         }
     }
@@ -1223,16 +1605,21 @@ class TreeManagerClass {
     // ==================== IMPORT ====================
 
     /**
-     * Create a new tree from imported data
+     * Create a new tree from imported data (or from a selection of another
+     * tree, `fromTree`); it never carries a research tie.
      */
-    createTreeFromImport(data: StromData, name: string, fromFile = true): TreeId {
+    createTreeFromImport(data: StromData, name: string, fromFile = true, fromTree?: TreeMetadata['fromTree']): TreeId {
         // Set current version on import
         data.version = STROM_DATA_VERSION;
 
         const treeId = generateTreeId();
         const now = new Date().toISOString();
-        const dataStr = JSON.stringify(data);
-        const sizeBytes = new Blob([dataStr]).size;
+        // Measured without building the JSON: a tree with its photos is 100 MB
+        // and more, and the text and its Blob are two more copies of them in
+        // memory at once (a phone's tab, opening a research). The save that
+        // follows sets the size as it is stored.
+        const sizeBytes = estimateJsonBytes(data);
+        const mediaFp = browserMediaFingerprint(data);
 
         const metadata: TreeMetadata = {
             id: treeId,
@@ -1242,9 +1629,15 @@ class TreeManagerClass {
             personCount: realPersonCount(data),
             partnershipCount: Object.keys(data.partnerships).length,
             sizeBytes,
+            mediaFp,
             // The file it came from is a copy (a split-off part is not).
-            ...(fromFile ? { fileCopyAt: now } : {})
+            ...(fromFile ? { fileCopyAt: now, fileCopyMediaFp: mediaFp } : {}),
+            // Made of a selection of another tree: names it, never takes its research (spec 139 K2.4).
+            ...(fromTree ? { fromTree: { ...fromTree } } : {}),
         };
+        // The file it came from and its merges, for the Manage trees row (spec 139 §7.2).
+        if (fromFile) this.noteContents(metadata, data);
+        else if (data.merges?.length) metadata.mergeCount = data.merges.length;
 
         // Add to index
         this.index.trees.push(metadata);
@@ -1260,12 +1653,27 @@ class TreeManagerClass {
     }
 
     /**
-     * Format bytes to human readable string
+     * A tree split off another (Split into families, Separate unconnected
+     * parts; spec 139 §11.1): it names the tree it came from and the part
+     * (fromTree) and never carries a research tie.
+     */
+    createTreeFromPart(sourceId: TreeId | null, data: StromData, name: string, what: string = name): TreeId {
+        const source = sourceId ? this.getTreeMetadata(sourceId) : undefined;
+        return this.createTreeFromImport(data, name, false, sourceId && source ? { treeId: sourceId, name: source.name, what } : undefined);
+    }
+
+    /**
+     * Format bytes to human readable string, with the decimal sign of the
+     * UI language ("46.3 MB" in English, "46,3 MB" in Czech, German, Polish).
      */
     formatBytes(bytes: number): string {
         if (bytes < 1024) return bytes + ' B';
-        if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
-        return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+        const num = (v: number): string => {
+            const s = v.toFixed(1);
+            return getCurrentLanguage() === 'en' ? s : s.replace('.', ',');
+        };
+        if (bytes < 1024 * 1024) return num(bytes / 1024) + ' KB';
+        return num(bytes / (1024 * 1024)) + ' MB';
     }
 
     // ==================== HELPERS ====================
@@ -1279,7 +1687,12 @@ class TreeManagerClass {
     }
 
     getTreeMetadata(id: TreeId): TreeMetadata | null {
-        return this.index.trees.find(t => t.id === id) || null;
+        return this.index.trees.find(t => t.id === id) || (this.windowMeta?.id === id ? this.windowMeta : null);
+    }
+
+    /** The main window's metadata of the tree a satellite shows (null: none); never stored, never in the list of trees. */
+    setWindowTreeMetadata(meta: TreeMetadata | null): void {
+        this.windowMeta = meta;
     }
 
     getFirstTree(): TreeMetadata | null {
@@ -1480,14 +1893,22 @@ class TreeManagerClass {
         if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('strom:user-change', { detail: { treeId } }));
     }
 
-    /** These trees were just written, whole, to a file (export, working file). */
-    noteFileCopy(treeIds: readonly TreeId[]): void {
+    /**
+     * These trees were just written, whole, to a file (export, working file).
+     * `written`: the data each file carried, so its pictures and files count
+     * as copied only when it had them (an export without photos does not
+     * copy them); without it they count as not known to be in the file.
+     */
+    noteFileCopy(treeIds: readonly TreeId[], written?: Readonly<Record<string, StromData | null | undefined>>): void {
         const now = new Date().toISOString();
         let any = false;
         for (const id of treeIds) {
             const tree = this.index.trees.find(t => t.id === id);
             if (!tree) continue;
             tree.fileCopyAt = now;
+            const data = written?.[id];
+            if (data) tree.fileCopyMediaFp = browserMediaFingerprint(data);
+            else delete tree.fileCopyMediaFp;
             any = true;
         }
         if (!any) return;
@@ -1507,7 +1928,7 @@ class TreeManagerClass {
 
     findTreeByExportId(exportId: string): TreeMetadata | null {
         return this.index.trees.find(t =>
-            t.sourceExportId === exportId || t.lastExportId === exportId
+            t.sourceExportId === exportId || t.lastExportId === exportId || t.sample?.exportId === exportId
         ) || null;
     }
 
@@ -1517,6 +1938,33 @@ class TreeManagerClass {
             tree.sourceExportId = exportId;
             this.saveIndex();
         }
+    }
+
+    /**
+     * How names show in a tree from someone else's HTML file (spec 166 C23):
+     * its author's Surname display and Show titles; null removes them.
+     */
+    setAuthorNames(treeId: TreeId, names: TreeNameDisplay | null): void {
+        const tree = this.index.trees.find(t => t.id === treeId);
+        if (!tree) return;
+        if (names) tree.authorNames = { ...names };
+        else delete tree.authorNames;
+        this.saveIndex();
+    }
+
+    /**
+     * The person chose how names show in Settings (spec 166 C23): the later
+     * choice wins over every author's default for that field.
+     */
+    dropAuthorNames(field: keyof TreeNameDisplay): void {
+        let changed = false;
+        for (const tree of this.index.trees) {
+            if (!tree.authorNames || tree.authorNames[field] === undefined) continue;
+            delete tree.authorNames[field];
+            if (Object.keys(tree.authorNames).length === 0) delete tree.authorNames;
+            changed = true;
+        }
+        if (changed) this.saveIndex();
     }
 
     setLastExportId(treeId: TreeId, exportId: string): void {
@@ -1549,10 +1997,27 @@ class TreeManagerClass {
         return this.index.trees.find(t => t.research?.id === id && !t.research.copy) || null;
     }
 
-    /** Every tree tied to the research, copies included (what can be sent back). */
+    /** Every tree tied to the research, copies included (only its owner writes to it: canSendToResearch). */
     findTreesByResearchId(researchId: string): TreeMetadata[] {
         const id = researchId.toLowerCase();
         return this.index.trees.filter(t => t.research?.id === id);
+    }
+
+    /**
+     * The tree may write to its research (spec 139 K5.1): it owns the tie — a
+     * copy, a second tree of the same research and the sample tree never do.
+     */
+    canSendToResearch(treeId: TreeId | null | undefined): boolean {
+        // A satellite window has no index: the main window mirrors its tree's tie only when that tree owns it.
+        if (treeId && this.windowMeta?.id === treeId && !this.index.trees.some(t => t.id === treeId)) {
+            return isResearchOwner([this.windowMeta], treeId);
+        }
+        return isResearchOwner(this.index.trees, treeId);
+    }
+
+    /** A copy of a tree with a research: the name of the tree it was copied from (src/research-owner.ts). */
+    researchCopyOrigin(treeId: TreeId): { name: string | null } | null {
+        return researchCopyOrigin(this.index.trees, treeId);
     }
 
     /**
@@ -1563,6 +2028,11 @@ class TreeManagerClass {
     setResearchLink(treeId: TreeId, link: ResearchLink | undefined, opts: { agentless?: boolean } = {}): void {
         const tree = this.index.trees.find(t => t.id === treeId);
         if (!tree) return;
+        // The sample tree is never tied to a research (it would go there as a family tree).
+        if (link && tree.demo) {
+            console.warn('Not tying the sample tree to a research', treeId);
+            return;
+        }
         const before = this.researchBaseOf(treeId);
         if (link) {
             const id = link.id.toLowerCase();
@@ -1574,12 +2044,14 @@ class TreeManagerClass {
             if (prev?.sentSources && link.sentSources === undefined) kept.sentSources = prev.sentSources;
             if (prev?.sendMode && link.sendMode === undefined) kept.sendMode = prev.sendMode;
             if (prev?.previewDue && link.previewDue === undefined) kept.previewDue = true;
+            if (prev?.mergeHold && link.mergeHold === undefined) kept.mergeHold = prev.mergeHold;
             // A new tie sends by hand until the user chooses otherwise (a tie from before 3.9 keeps "by itself");
             // a new tie to an archive (or a research waiting for its agent: `agentless`) by itself.
             if (!prev && link.sendMode === undefined) kept.sendMode = newTieSendMode(link.mode === 'archive' || !!opts.agentless);
             if (prev?.sendMedia === false && link.sendMedia === undefined) kept.sendMedia = false;
             if (prev?.autoLoadImages === false && link.autoLoadImages === undefined) kept.autoLoadImages = false;
             if (prev?.titlesIn && link.titlesIn === undefined) kept.titlesIn = prev.titlesIn;
+            if (prev?.deletedSources?.length && link.deletedSources === undefined) kept.deletedSources = prev.deletedSources;
             tree.research = { ...kept, ...link, id };
         } else delete tree.research;
         this.saveIndex();
@@ -1590,6 +2062,93 @@ class TreeManagerClass {
     private noteBaseChange(treeId: TreeId, before: ResearchBase | null): void {
         if (sameBase(before, this.researchBaseOf(treeId)) || typeof window === 'undefined') return;
         window.dispatchEvent(new CustomEvent(RESEARCH_BASE_EVENT, { detail: { treeId } }));
+    }
+
+    /**
+     * Make a tree a copy of `of` without research (spec 139 K5.1, K5.2): its
+     * tie goes, `copyOf` names the tree it is a copy of. The tree's data stay.
+     */
+    detachAsCopy(treeId: TreeId, of: { treeId: TreeId; name: string }): void {
+        const tree = this.index.trees.find(t => t.id === treeId);
+        if (!tree) return;
+        const before = this.researchBaseOf(treeId);
+        delete tree.research;
+        tree.copyOf = { treeId: of.treeId, name: of.name };
+        this.saveIndex();
+        this.noteBaseChange(treeId, before);
+    }
+
+    /** The tree whose research the copy `copyId` came from and that owns it now (research-owner.ts), or null. */
+    researchOriginalOf(copyId: TreeId): TreeMetadata | null {
+        return researchOriginalOf(this.index.trees, copyId);
+    }
+
+    /**
+     * The copy `toId` takes over the research of `fromId` (spec 139 K5.5):
+     * the original stays a tree without research, the copy is its owner and
+     * no copy any more (research-owner.ts transferResearchTie). Nothing is
+     * sent. False when nothing changed.
+     */
+    transferResearch(fromId: TreeId, toId: TreeId): boolean {
+        const before = [this.researchBaseOf(fromId), this.researchBaseOf(toId)];
+        if (!transferResearchTie(this.index.trees, fromId, toId)) return false;
+        this.saveIndex();
+        this.noteBaseChange(fromId, before[0]);
+        this.noteBaseChange(toId, before[1]);
+        return true;
+    }
+
+    /**
+     * The one-time repair of trees that share one research (package 134
+     * point 13; spec 139 K5.1): of every research tied to more than one tree
+     * here only one tree keeps it (planSharedTieRepair); every other is taken
+     * off it as a copy of that tree (detachAsCopy, its data untouched). Each
+     * such tree is backed up first ("Before the data update of a new
+     * version"); a tree whose data cannot be read now (encrypted and locked)
+     * is not read: only its index entry changes. The tie it had is kept in
+     * `researchDetached` (with what the one-time notice says). Runs once per
+     * index (`researchTiesRepaired`); an index without the mark (an older
+     * one brought back) is looked at again.
+     */
+    async repairSharedResearchTies(): Promise<void> {
+        if (this.index.researchTiesRepaired) return;
+        const plan = planSharedTieRepair(this.index.trees);
+        const at = new Date().toISOString();
+        for (const step of plan) {
+            const tree = this.index.trees.find(t => t.id === step.treeId);
+            const link = tree?.research;
+            if (!tree || !link) continue;
+            await this.backupBeforeTieRepair(tree.id);
+            const keeper = { treeId: step.keeper.treeId as TreeId, name: step.keeper.name };
+            this.detachAsCopy(tree.id, keeper);
+            tree.researchDetached = {
+                link, keeper, at,
+                ...(step.sentAfterCopy ? { sentAfterCopy: step.sentAfterCopy } : {}),
+            };
+        }
+        this.index.researchTiesRepaired = at;
+        this.saveIndex();
+    }
+
+    /** The backup before the tie repair: best-effort, never reading a tree that cannot be read now. */
+    private async backupBeforeTieRepair(id: TreeId): Promise<void> {
+        try {
+            const raw = await StorageManager.get<unknown>('trees', id);
+            if (!raw || (encryptedPart(raw) && !CryptoSession.isUnlocked()) || this.isTreeNewer(id)) return;
+            const read = await this.readStoredRecord(id);
+            if (read.status !== 'ok' || Object.keys(read.data.persons ?? {}).length === 0) return;
+            await createSnapshot(id, read.data, 'pre-migration', Date.now(), this.backupResearchBase(id, this.researchBaseOf(id)));
+        } catch (err) {
+            console.warn('The backup before taking a copy off its research could not be written', id, err);
+        }
+    }
+
+    /** The one-time notice of a tree taken off a shared research was shown. */
+    markResearchDetachedNoticed(treeId: TreeId): void {
+        const tree = this.index.trees.find(t => t.id === treeId);
+        if (!tree?.researchDetached || tree.researchDetached.noticed) return;
+        tree.researchDetached.noticed = true;
+        this.saveIndex();
     }
 
     /** Change part of a tree's research link (a send, its fate, the transcript setting); no-op without a link. */
@@ -1610,9 +2169,92 @@ class TreeManagerClass {
     setResearchAdoptToken(treeId: TreeId, value: { token: string; at: string; install?: true } | null): void {
         const tree = this.index.trees.find(t => t.id === treeId);
         if (!tree) return;
+        // The sample tree is never handed over to a research.
+        if (value && tree.demo) return;
         if (value) tree.researchAdoptToken = value;
         else delete tree.researchAdoptToken;
         this.saveIndex();
+    }
+
+    /** The tree is the bundled sample tree (TreeMetadata.demo). */
+    isDemoTree(treeId: TreeId | null | undefined): boolean {
+        return !!treeId && this.index.trees.find(t => t.id === treeId)?.demo === true;
+    }
+
+    /**
+     * Mark a tree as the sample tree: `data` given, only when it looks like
+     * one (an older sample without the mark, demo-sample.ts) and has no
+     * research tie (an older sample tied already keeps its tie).
+     */
+    markDemoTree(treeId: TreeId, data?: StromData): void {
+        const tree = this.index.trees.find(t => t.id === treeId);
+        if (!tree || tree.demo || (data && (tree.research || !looksLikeSampleTree(data)))) return;
+        tree.demo = true;
+        delete tree.researchAdoptToken;
+        this.saveIndex();
+    }
+
+    /**
+     * Mark a tree as the showcase (spec 143): what it keeps of its file's
+     * header, and the showcase's export id as the tree's source, so the next
+     * opening of the same showcase finds it (findTreeByExportId) and only
+     * switches to it. An update of the showcase marks it again with its new
+     * version. Never the bundled sample (TreeMetadata.demo): that one has no
+     * research at all.
+     */
+    markSampleTree(treeId: TreeId, header: TreeSampleMark): void {
+        const tree = this.index.trees.find(t => t.id === treeId);
+        if (!tree || tree.demo) return;
+        tree.sample = { exportId: header.exportId, lang: header.lang, sampleVersion: header.sampleVersion, asOf: header.asOf };
+        tree.sourceExportId = header.exportId;
+        delete tree.researchAdoptToken;
+        this.saveIndex();
+    }
+
+    /**
+     * Which sample a tree is, for its "Sample" tag: the showcase (opened
+     * from a showcase file), the bundled sample of the Berg family, or none.
+     */
+    sampleKindOf(treeId: TreeId | null | undefined): TreeSampleKind | null {
+        const tree = treeId ? this.index.trees.find(t => t.id === treeId) : undefined;
+        return tree ? treeSampleKind(tree) : null;
+    }
+
+    /**
+     * What the Manage trees row tells of a tree's data without reading it
+     * (spec 139 §7.2, §9.2): the number of its merges, and the file it was
+     * imported from when that is not known yet (an older tree, at its
+     * opening). Saves the index only when something changed.
+     */
+    noteTreeContents(treeId: TreeId, data: StromData): void {
+        const tree = this.index.trees.find(t => t.id === treeId);
+        if (tree && this.noteContents(tree, data)) this.saveIndex();
+    }
+
+    /** The JSON file a tree was imported from (its data carries no record of it). */
+    setImportedFrom(treeId: TreeId, file: string): void {
+        const tree = this.index.trees.find(t => t.id === treeId);
+        const name = file.trim();
+        if (!tree || !name) return;
+        tree.importedFrom = { file: name, kind: /\.(ged|gedcom)$/i.test(name) ? 'gedcom' : 'json' };
+        this.saveIndex();
+    }
+
+    /** noteTreeContents on a metadata record; true when it changed. */
+    private noteContents(tree: TreeMetadata, data: StromData): boolean {
+        let changed = false;
+        const merges = data.merges?.length ?? 0;
+        if ((tree.mergeCount ?? 0) !== merges) {
+            if (merges) tree.mergeCount = merges;
+            else delete tree.mergeCount;
+            changed = true;
+        }
+        // A tree made of another one (a selection, a split-off part) came from no file.
+        if (!tree.importedFrom && !tree.fromTree) {
+            const from = importOriginOf(data);
+            if (from) { tree.importedFrom = from; changed = true; }
+        }
+        return changed;
     }
 
     /** Mark (or unmark) a tree as moving to another browser for the research. */
@@ -1644,6 +2286,12 @@ function dispatchSaveFailed(treeId: TreeId | null, err: unknown): void {
     }));
 }
 
+/** Raise UPDATE_BACKUP_FAILED_EVENT (its notice in main.ts). */
+function dispatchUpdateBackupFailed(treeId: TreeId): void {
+    if (typeof window === 'undefined' || typeof CustomEvent === 'undefined') return;
+    window.dispatchEvent(new CustomEvent(UPDATE_BACKUP_FAILED_EVENT, { detail: { treeId } }));
+}
+
 /** Window event: a tree's file-copy state changed; detail: { treeId }. */
 export const FILE_COPY_EVENT = 'strom:file-copy';
 
@@ -1667,8 +2315,3 @@ registerPoolReferences('trees', async () => {
     return ids;
 });
 
-/** A research link without the state of a send (a duplicate starts with none). */
-function withoutSendState(link: ResearchLink): ResearchLink {
-    const { sent: _sent, refused: _refused, ...rest } = link;
-    return rest;
-}

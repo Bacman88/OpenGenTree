@@ -9,9 +9,10 @@
  */
 
 import {
-    ResearchLinkAction, LiveWaiting, LiveIntake, ResearchAccepts, sanitizeResearchLinks, sanitizeWaiting, WAITING_GROUPS_FEATURE, sanitizeUpdate, sanitizeIntake, sanitizeBusy, LiveBusy,
-    sanitizeAccepts, parseLiveBridge, isResearchHead, researchLinkScheme, DEFAULT_RESEARCH_SCHEME,
+    ResearchLinkAction, LiveWaiting, LiveIntake, ResearchAccepts, sanitizeResearchLinks, sanitizeWaiting, asideWaiting, sanitizeBooksAside, WAITING_GROUPS_FEATURE, sanitizeUpdate, sanitizeIntake, sanitizeBusy, LiveBusy,
+    sanitizeAccepts, parseLiveBridge, researchDeviceState, deviceBridgeBase, isResearchHead, researchLinkScheme, DEFAULT_RESEARCH_SCHEME,
     ResearchTreeKind, ResearchTreeState, sanitizeTreeKind, sanitizeTreeState,
+    researchConflictRef, sanitizeResearchClient, type SyncConflictSent, showcaseResearchKnown, showcaseBridgeBase,
 } from './research-link.js';
 import { ResearchConflict, ResearchSend } from './types.js';
 import type { NotWrittenItem } from './research-changes.js';
@@ -22,6 +23,21 @@ const WAITING_KEY = 'strom-research-waiting:';
 const BRIDGE_KEY = 'strom-research-bridge:';
 /** A remembered "Waiting for you" older than this is not shown any more. */
 const WAITING_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * This window never talks to a research's bridge (a satellite window, spec
+ * 097 K1.3): no bridge is known here, so nothing here reaches one; the
+ * research's state comes from the main window (src/windows/agent-mirror.ts).
+ */
+let bridgelessWindow = false;
+
+export function setBridgelessWindow(on: boolean): void {
+    bridgelessWindow = on;
+}
+
+export function isBridgelessWindow(): boolean {
+    return bridgelessWindow;
+}
 
 /**
  * Remember what the research on this computer announced, and the link scheme
@@ -99,9 +115,18 @@ export function noteResearchWaiting(
     items: readonly LiveWaiting[],
     extra: { update?: { version: string } | null; busy?: LiveBusy; lastIntake?: LiveIntake | null; features?: readonly string[] | null } = {}
 ): void {
+    // A showcase's research (spec 143 K4): its snapshot is read from the page, nothing of it kept as waiting here.
+    if (showcaseResearchKnown(researchId)) return;
     try {
         const groups = !!extra.features?.includes(WAITING_GROUPS_FEATURE);
-        const kept = items.map(w => ({
+        // A file of a book's inbox set aside is kept as the research said it (made an item again when read).
+        const aside = items.flatMap(w => (w.kind === 'aside' && w.aside ? [w.aside] : []));
+        // A question about a send of the app (1127) is kept as the research said it (read again only with it).
+        const imports = items.flatMap(w => (w.kind === 'import' && w.importAsk ? [{
+            id: w.id, what: w.what, at: w.at, kind: w.kind, section: w.section, ...(w.group ? { group: w.group } : {}),
+            ...(w.order !== undefined ? { order: w.order } : {}), ...w.importAsk,
+        }] : []));
+        const kept = items.filter(w => w.kind !== 'aside' && w.kind !== 'import').map(w => ({
             id: w.id, what: w.what, at: w.at, ...(w.person ? { person: w.person } : {}),
             // An archive's question keeps what answers it there, and its terms.
             ...(w.kind === 'permission' && w.host ? { kind: w.kind, host: w.host, on: w.on } : {}),
@@ -117,7 +142,9 @@ export function noteResearchWaiting(
             } : {}),
         }));
         localStorage.setItem(WAITING_KEY + researchId, JSON.stringify({
-            items: kept,
+            items: [...kept, ...imports],
+            ...(aside.length > 0 ? { aside } : {}),
+            ...(imports.length > 0 ? { imports: true } : {}),
             ...(groups ? { groups: true } : {}),
             at: new Date().toISOString(),
             ...(extra.update ? { update: extra.update } : {}),
@@ -143,11 +170,11 @@ export function storedResearchWaiting(researchId: string, now = Date.now()): Sto
     try {
         const raw = localStorage.getItem(WAITING_KEY + researchId);
         if (!raw) return null;
-        const parsed = JSON.parse(raw) as { items?: unknown; groups?: unknown; at?: unknown; update?: unknown; busy?: unknown; lastIntake?: unknown };
+        const parsed = JSON.parse(raw) as { items?: unknown; aside?: unknown; groups?: unknown; imports?: unknown; at?: unknown; update?: unknown; busy?: unknown; lastIntake?: unknown };
         const at = typeof parsed.at === 'string' ? Date.parse(parsed.at) : NaN;
         if (!Number.isFinite(at) || now - at > WAITING_MAX_AGE_MS) return null;
         return {
-            items: sanitizeWaiting(parsed.items, parsed.groups === true),
+            items: [...sanitizeWaiting(parsed.items, parsed.groups === true, false, false, false, false, parsed.imports === true), ...asideWaiting({ aside: sanitizeBooksAside(parsed.aside) })],
             at,
             update: sanitizeUpdate(parsed.update),
             ...(sanitizeBusy(parsed.busy) ? { busy: sanitizeBusy(parsed.busy)! } : {}),
@@ -174,26 +201,55 @@ export interface StoredResearchBridge {
     tree?: StoredResearchTree;
 }
 
-/** `tree.kind` and `tree.state` of the last status, each only when the bridge said it. */
+/** `tree.kind`, `tree.state` and `tree.demo` of the last status, each only when the bridge said it. */
 export interface StoredResearchTree {
     kind?: ResearchTreeKind;
     state?: ResearchTreeState;
+    /** The showcase `strom demo` made (spec 143 K2): its tag, nothing of the agent's. */
+    demo?: true;
 }
 
 function storedTree(value: unknown): StoredResearchTree | undefined {
     if (!value || typeof value !== 'object') return undefined;
-    const v = value as { kind?: unknown; state?: unknown };
+    const v = value as { kind?: unknown; state?: unknown; demo?: unknown };
     const kind = sanitizeTreeKind(v.kind);
     const state = sanitizeTreeState(v.state);
-    return kind || state ? { ...(kind ? { kind } : {}), ...(state ? { state } : {}) } : undefined;
+    const demo = v.demo === true;
+    return kind || state || demo ? { ...(kind ? { kind } : {}), ...(state ? { state } : {}), ...(demo ? { demo: true as const } : {}) } : undefined;
+}
+
+/**
+ * Whether this browser keeps an address of the research's bridge (read from
+ * storage only, the bridge is not asked). Another window of the app may ask
+ * before it takes over as the main window (spec 097 §7): only the main
+ * window it becomes then talks to the bridge.
+ */
+export function hasStoredResearchBridge(researchId: string): boolean {
+    if (showcaseResearchKnown(researchId)) return true;
+    try {
+        const raw = localStorage.getItem(BRIDGE_KEY + researchId);
+        if (!raw) return !!deviceTreeBridge(researchId);
+        return !!parseLiveBridge((JSON.parse(raw) as { base?: unknown }).base);
+    } catch {
+        return false;
+    }
+}
+
+/** A device (spec 094 P3): a tree its pairing opens has its bridge through the gateway, before any status said so. */
+function deviceTreeBridge(researchId: string): StoredResearchBridge | null {
+    return researchDeviceState()?.trees.includes(researchId) ? { base: deviceBridgeBase(researchId), accepts: null, head: '' } : null;
 }
 
 export function storedResearchBridge(researchId: string): StoredResearchBridge | null {
+    // Another window of the app (spec 097 K1.3): only the main window talks to a bridge.
+    if (bridgelessWindow) return null;
+    // A showcase (spec 143 K4): its snapshot answers in the page; nothing of it is stored as a bridge.
+    if (showcaseResearchKnown(researchId)) return { base: showcaseBridgeBase(researchId), accepts: null, head: '' };
     try {
         const raw = localStorage.getItem(BRIDGE_KEY + researchId);
-        if (!raw) return null;
+        if (!raw) return deviceTreeBridge(researchId);
         const parsed = JSON.parse(raw) as { base?: unknown; accepts?: unknown; head?: unknown; tree?: unknown };
-        const base = parseLiveBridge(parsed.base)?.base ?? '';
+        const base = parseLiveBridge(parsed.base)?.base ?? deviceTreeBridge(researchId)?.base ?? '';
         const head = isResearchHead(parsed.head) ?? '';
         const tree = storedTree(parsed.tree);
         return { base, accepts: sanitizeAccepts(parsed.accepts), head, ...(tree ? { tree } : {}) };
@@ -203,6 +259,8 @@ export function storedResearchBridge(researchId: string): StoredResearchBridge |
 }
 
 function writeBridge(researchId: string, value: StoredResearchBridge): void {
+    // A showcase's bridge is its snapshot in the page: never kept as a bridge of this computer.
+    if (showcaseResearchKnown(researchId)) return;
     try {
         localStorage.setItem(BRIDGE_KEY + researchId, JSON.stringify({
             base: value.base,
@@ -211,6 +269,8 @@ function writeBridge(researchId: string, value: StoredResearchBridge): void {
                 verified: value.accepts.verified, ...(value.accepts.media ? { media: {
                     ...(value.accepts.mediaMaxBytes ? { max: value.accepts.mediaMaxBytes } : {}),
                     ...(value.accepts.mediaRegion ? { region: true } : {}),
+                    // A couple's original (spec 108 K2.4): a photo chosen while the bridge is not there still keeps its original.
+                    ...(value.accepts.mediaFamily ? { family: true } : {}),
                     ...(value.accepts.mediaBatch ? { batch: value.accepts.mediaBatch } : {}),
                     ...(value.accepts.mediaEstimate ? { estimate: value.accepts.mediaEstimate } : {}),
                 } } : {}),
@@ -295,8 +355,14 @@ export function noteResearchBridgeStatus(researchId: string, accepts: ResearchAc
 }
 
 /** The tree as a status says it (`tree.kind`, `tree.state`), for noteResearchBridgeStatus. */
-export function researchTreeOfStatus(status: { treeKind?: ResearchTreeKind; treeState?: ResearchTreeState }): StoredResearchTree {
-    return { ...(status.treeKind ? { kind: status.treeKind } : {}), ...(status.treeState ? { state: status.treeState } : {}) };
+export function researchTreeOfStatus(status: { treeKind?: ResearchTreeKind; treeState?: ResearchTreeState; treeDemo?: true }): StoredResearchTree {
+    return { ...(status.treeKind ? { kind: status.treeKind } : {}), ...(status.treeState ? { state: status.treeState } : {}),
+        ...(status.treeDemo ? { demo: true as const } : {}) };
+}
+
+/** The research is the showcase `strom demo` made, as its last status said (spec 143 K2; read from storage only). */
+export function storedResearchDemo(researchId: string | null | undefined): boolean {
+    return !!researchId && storedResearchBridge(researchId)?.tree?.demo === true;
 }
 
 // ==================== "WHAT WILL BE SENT" FIRST (per tree, this browser) ====================
@@ -321,7 +387,202 @@ const INTRO_KEY = 'strom-research-auto-intro-seen';
  * new version), the research's mode as last shown (a switch is said once),
  * the one-time offer to send by itself, and the user's edits not sent yet.
  */
+/** The most batches one action sends (1500 files; spec 102 K1.12, the research's `SORT_RUN_MOST_FILES`). */
+const SORT_RUN_MAX_BATCHES = 30;
+/** The most files one batch (one sorting) takes. */
+const SORT_BATCH_MAX_FILES = 50;
+/** The most earlier sortings one proposal keeps (Try again and Continue over a whole run). */
+const SORT_EARLIER_MAX = 60;
+const SORT_ID = /^sort-[0-9A-Za-z-]{1,60}$/;
+const FILE_REF = /^I\d{1,7}$/;
+
+/** Why a batch of a run did not run (spec 102 §3). */
+export type SortRunErrorCode = 'limit' | 'queue' | 'agent' | 'other';
+
+/**
+ * A run of batches (spec 102 §2, §3): one action of a person sorts more than
+ * one batch. Missing: one batch (the sorting before 3.30).
+ */
+export interface ResearchSortRun {
+    /** The research's run (`run-…`, when the research keeps the run: `material.sortRun`); else the app sends the batches. */
+    id?: string;
+    /** The files (I…) of each batch, in the order sent; at most SORT_RUN_MAX_BATCHES. */
+    batches: string[][];
+    /** The sortings (`sort-…`) of the batches finished and at work (index = batch). */
+    sorts: string[];
+    /** The batch that runs or is to run next (index). */
+    next: number;
+    /** What the dialog sorted. */
+    scope: 'all' | 'selection' | 'batch' | 'filter';
+    /** A batch did not run (spec 102 §3). */
+    error?: { batch: number; code: SortRunErrorCode; reason?: string };
+    /** The run stopped before all its batches ran and not here (cancelled elsewhere): it goes on only with a new action. */
+    stopped?: true;
+    /** Cancelled here (Cancel): the batches not run stay unsorted, nothing to go on with. */
+    cancelled?: true;
+    /** The batches finished (index), kept once the run ended: their proposals; the others are what is left. */
+    done?: number[];
+    /** The error or the stop was closed here (Close): not said again. */
+    closed?: true;
+}
+
+/** The agent's sorting of materials the app asked for (spec 102 §13): kept so its proposal outlives the window and a reload. */
+export interface ResearchSortRemembered {
+    /** The research's sorting (`sort-…`): of the batch at work or the last one. */
+    id: string;
+    /** The files sent (I…) in that batch. */
+    files: string[];
+    /** What was said about the files (sent as it is). */
+    text: string;
+    /** The batch the files came in (its name, for the header), when all of one batch. */
+    batch?: string;
+    at: string;
+    /** The rows decided here (I… → accepted / rejected), over every batch of the run. */
+    decided: Record<string, 'accepted' | 'rejected'>;
+    /** What undoes each accepted row (I… → SortRevert of src/material-sort.ts, checked when used). */
+    reverts?: Record<string, unknown>;
+    /** The sorting ended without a proposal (failed, cancelled): said once in the strip. */
+    ended?: 'failed' | 'cancelled';
+    /** A run of batches (spec 102 §2, §3); missing: one batch. */
+    run?: ResearchSortRun;
+    /**
+     * The finished sortings of the same proposal before Try again or Continue
+     * (spec 102 §3): their proposals stay in it beside the new batches'.
+     */
+    earlier?: string[];
+    /** Files deleted for good while it was remembered (spec 102 §9, §12): their proposals are not shown. */
+    gone?: string[];
+}
+
+/**
+ * A sorting's proposal closed (spec 102 §6): what the strip says after it
+ * ("Done: 40 handled · 10 unassigned · 17 unsorted left") until the next
+ * sorting starts or the line is closed with its ×.
+ */
+export interface ResearchSortClosed {
+    at: string;
+    /** Rows accepted or rejected. */
+    handled: number;
+    /** Files without a proposal (or not about the family). */
+    unassigned: number;
+    /** Files sent over the whole run and its batches. */
+    files: number;
+    batches: number;
+}
+
+/** A file the agent left unassigned (spec 102 §4.4): not sent again unless selected. */
+export interface ResearchSortLeft {
+    at: string;
+    /** The research's reason (`unproposed[].why`), when it said one. */
+    why?: string;
+}
+
+function sortRunFrom(v: unknown): ResearchSortRun | null {
+    if (!v || typeof v !== 'object') return null;
+    const o = v as Record<string, unknown>;
+    if (!Array.isArray(o.batches)) return null;
+    const batches = o.batches.slice(0, SORT_RUN_MAX_BATCHES)
+        .map(b => Array.isArray(b) ? b.filter((f): f is string => typeof f === 'string' && FILE_REF.test(f)).slice(0, SORT_BATCH_MAX_FILES) : [])
+        .filter(b => b.length > 0);
+    if (!batches.length) return null;
+    const sorts = Array.isArray(o.sorts) ? o.sorts.filter((x): x is string => typeof x === 'string' && SORT_ID.test(x)).slice(0, batches.length) : [];
+    const next = typeof o.next === 'number' && Number.isFinite(o.next) ? Math.max(0, Math.min(batches.length, Math.floor(o.next))) : 0;
+    const scope = o.scope === 'selection' || o.scope === 'batch' || o.scope === 'filter' ? o.scope : 'all';
+    const run: ResearchSortRun = { batches, sorts, next, scope };
+    if (typeof o.id === 'string' && /^run-[0-9A-Za-z-]{1,60}$/.test(o.id)) run.id = o.id;
+    const e = o.error as Record<string, unknown> | undefined;
+    if (e && typeof e === 'object' && typeof e.batch === 'number' && e.batch >= 0 && e.batch < batches.length) {
+        const code: SortRunErrorCode = e.code === 'limit' || e.code === 'queue' || e.code === 'agent' ? e.code : 'other';
+        run.error = { batch: Math.floor(e.batch), code, ...(typeof e.reason === 'string' && e.reason ? { reason: e.reason.slice(0, 300) } : {}) };
+    }
+    if (o.stopped === true) run.stopped = true;
+    if (o.cancelled === true) run.cancelled = true;
+    if (o.closed === true) run.closed = true;
+    if (Array.isArray(o.done)) {
+        run.done = [...new Set(o.done.filter((i): i is number => typeof i === 'number' && Number.isInteger(i) && i >= 0 && i < batches.length))].sort((a, b) => a - b);
+    }
+    return run;
+}
+
+/** A remembered sorting as stored; one stored before runs of batches reads as a run of one batch (no `run`). */
+export function sortRememberedFrom(v: unknown): ResearchSortRemembered | null {
+    if (!v || typeof v !== 'object') return null;
+    const o = v as Record<string, unknown>;
+    if (typeof o.id !== 'string' || !SORT_ID.test(o.id) || !Array.isArray(o.files)) return null;
+    const files = o.files.filter((f): f is string => typeof f === 'string' && FILE_REF.test(f)).slice(0, SORT_BATCH_MAX_FILES);
+    const run = sortRunFrom(o.run);
+    const earlier = Array.isArray(o.earlier)
+        ? [...new Set(o.earlier.filter((x): x is string => typeof x === 'string' && SORT_ID.test(x)))].slice(-SORT_EARLIER_MAX) : [];
+    // Decided rows of every batch of the run (one batch: its files); with earlier sortings their files too (not known here).
+    const sent = new Set([...files, ...(run?.batches.flat() ?? [])]);
+    const decided: Record<string, 'accepted' | 'rejected'> = {};
+    if (o.decided && typeof o.decided === 'object') {
+        for (const [k, d] of Object.entries(o.decided as Record<string, unknown>)) {
+            if ((sent.has(k) || (earlier.length && FILE_REF.test(k))) && (d === 'accepted' || d === 'rejected')) decided[k] = d;
+        }
+    }
+    return {
+        id: o.id, files, decided,
+        text: typeof o.text === 'string' ? o.text.slice(0, 2000) : '',
+        at: typeof o.at === 'string' ? o.at : '',
+        ...(typeof o.batch === 'string' && o.batch ? { batch: o.batch.slice(0, 200) } : {}),
+        ...(o.ended === 'failed' || o.ended === 'cancelled' ? { ended: o.ended } : {}),
+        ...sortReverts(o.reverts, decided),
+        ...(run ? { run } : {}),
+        ...(earlier.length ? { earlier } : {}),
+        ...goneFrom(o.gone),
+    };
+}
+
+/** Files deleted for good while a sorting was remembered, as stored (at most SORT_GONE_KEPT, the newest kept). */
+const SORT_GONE_KEPT = 1500;
+function goneFrom(v: unknown): { gone?: string[] } {
+    if (!Array.isArray(v)) return {};
+    const gone = [...new Set(v.filter((f): f is string => typeof f === 'string' && FILE_REF.test(f)))].slice(-SORT_GONE_KEPT);
+    return gone.length ? { gone } : {};
+}
+
+/** The closed proposal's line as stored (anything off: none). */
+export function sortClosedFrom(v: unknown): ResearchSortClosed | null {
+    if (!v || typeof v !== 'object') return null;
+    const o = v as Record<string, unknown>;
+    const n = (x: unknown) => typeof x === 'number' && Number.isFinite(x) && x >= 0 ? Math.min(Math.floor(x), 1_000_000) : 0;
+    if (typeof o.at !== 'string' || !Number.isFinite(Date.parse(o.at))) return null;
+    return { at: o.at, handled: n(o.handled), unassigned: n(o.unassigned), files: n(o.files), batches: Math.max(1, n(o.batches)) };
+}
+
+/** The files the agent left unassigned, as stored (I… → when, why); at most SORT_LEFT_MAX, the newest kept. */
+export const SORT_LEFT_MAX = 5000;
+export function sortLeftFrom(v: unknown): Record<string, ResearchSortLeft> {
+    const out: Record<string, ResearchSortLeft> = {};
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return out;
+    const rows = Object.entries(v as Record<string, unknown>)
+        .filter(([k, x]) => FILE_REF.test(k) && !!x && typeof x === 'object' && typeof (x as Record<string, unknown>).at === 'string')
+        .slice(-SORT_LEFT_MAX);
+    for (const [k, x] of rows) {
+        const o = x as Record<string, unknown>;
+        out[k] = { at: (o.at as string).slice(0, 40), ...(typeof o.why === 'string' && /^[a-z-]{1,24}$/.test(o.why) ? { why: o.why } : {}) };
+    }
+    return out;
+}
+
+/** The accepted rows' reverts as stored (only of accepted rows; their shape is checked when used). */
+function sortReverts(v: unknown, decided: Record<string, 'accepted' | 'rejected'>): { reverts?: Record<string, unknown> } {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
+    const out: Record<string, unknown> = {};
+    for (const [k, r] of Object.entries(v as Record<string, unknown>)) {
+        if (decided[k] === 'accepted' && r && typeof r === 'object') out[k] = r;
+    }
+    return Object.keys(out).length ? { reverts: out } : {};
+}
+
 export interface ResearchAutoState {
+    /** The agent's sorting of materials (spec 102 §13). */
+    materialSort?: ResearchSortRemembered;
+    /** The last sorting's proposal closed (spec 102 §6): the strip's "Done: …" line. */
+    sortClosed?: ResearchSortClosed;
+    /** Files the agent left unassigned (spec 102 §4.4, a research without `material.left`): I… → when, why. */
+    sortLeft?: Record<string, ResearchSortLeft>;
     /** The last send the research wrote, and the conflicts it left. */
     lastWritten?: { at: string; changes: number | null; conflicts: number; persons?: string[]; conflictIds?: string[]; intake?: string; fingerprint?: string };
     /** The research's mode the user last saw ("switched" is said once). */
@@ -372,6 +633,28 @@ export interface ResearchAutoState {
     loadBackup?: { id: string; at: string; fingerprint: string; before?: ResearchLinkBefore };
     /** A backup was taken before this tree's first send from this browser. */
     firstSendBackup?: true;
+    /**
+     * The research (its id) a write of this tree went to saying it carries
+     * every file of the tree (`POST /sync?media=app`, spec 108 K2.7): the
+     * tree's portraits, couples' photos and attachments reached its archive.
+     * Until then one write goes by itself, even with nothing else to send.
+     */
+    appMediaSent?: string;
+    /**
+     * The places of the tree's own files in the last version of the research
+     * (its id) that came with them (`tree.ged?…&media=app`, researchMediaKeys):
+     * the next such version is read against it (carryOverMedia) — a file it
+     * gave that is gone now was taken off there, one not in it is kept.
+     */
+    mediaBase?: { research: string; keys: string[] };
+    /**
+     * The research (its id) whose last version came without the tree's own
+     * files although it keeps them (its images by hash could not all be had,
+     * so the file with its images in it was taken, which never has them):
+     * the tree may lack files its archive holds, so a write only adds
+     * (researchSendDeclaresMedia) until a version with them comes.
+     */
+    mediaMissed?: string;
     /** How changes go was chosen or asked once (the hand-over, or the one-time question after 3.9). */
     modeAsked?: true;
     /** Sends by hand the research wrote: after a few, sending by itself is offered (once). */
@@ -393,6 +676,111 @@ export interface ResearchAutoState {
      * imported or linked with a research, `done` once it was offered (or there was nothing to offer).
      */
     placesOffer?: 'armed' | 'done';
+    /**
+     * Conflicts between two sends (spec 094 K2.4) as a send's answer named them (`conflicts[].sent`): which
+     * device's edit stands in the research and which came later. Said only in that answer, the conflict is
+     * shown later too; newest last, at most {@link CONFLICT_SENT_MOST}, forgotten as the conflict is decided here.
+     */
+    conflictSent?: StoredConflictSent[];
+}
+
+/** A device as remembered for a side of a conflict (none said: neither). */
+export interface ConflictSideDevice {
+    id?: string;
+    name?: string;
+}
+
+/** One conflict between two sends, remembered (see ResearchAutoState.conflictSent). */
+export interface StoredConflictSent {
+    /** The research's conflict ("X0007"). */
+    id: string;
+    /** The send whose value stands in the research; `input` its research input (I…) when said. */
+    earlier: ConflictSideDevice & { input?: string };
+    /** The later send (the one that met the conflict). */
+    later: ConflictSideDevice;
+}
+
+/** The devices of a conflict's two sends (an empty side: that send carried none). */
+export interface ConflictSides {
+    /** With the research's input its send wrote (`I0412`), when the answer said it. */
+    earlier: ConflictSideDevice & { input?: string };
+    later: ConflictSideDevice;
+}
+
+/** Most conflicts between sends remembered per tree. */
+export const CONFLICT_SENT_MOST = 50;
+
+const deviceOf = (c: { id: string; name?: string } | undefined): ConflictSideDevice =>
+    c ? { id: c.id, ...(c.name ? { name: c.name } : {}) } : {};
+
+/**
+ * The remembered conflicts with those of a new answer: a conflict named again takes its new sides and
+ * moves last; the oldest go past `most`. Pure.
+ */
+export function mergeConflictSent(stored: readonly StoredConflictSent[] | undefined, incoming: readonly SyncConflictSent[],
+    most = CONFLICT_SENT_MOST): StoredConflictSent[] {
+    const fresh: StoredConflictSent[] = incoming.map(c => ({
+        id: c.id,
+        earlier: { ...deviceOf(c.earlier.client), ...(c.earlier.input ? { input: c.earlier.input } : {}) },
+        later: deviceOf(c.later.client),
+    }));
+    const ids = new Set(fresh.map(c => c.id));
+    return [...(stored ?? []).filter(c => !ids.has(c.id)), ...fresh].slice(-most);
+}
+
+/** A conflict's two sides as remembered (null: not a conflict between two sends known here). Pure. */
+export function conflictSidesOf(stored: readonly StoredConflictSent[] | undefined, conflictId: string): ConflictSides | null {
+    const id = researchConflictRef(conflictId);
+    const c = id ? stored?.find(x => x.id === id) : undefined;
+    if (!c) return null;
+    const side = (d: ConflictSideDevice): ConflictSideDevice => ({ ...(d.id ? { id: d.id } : {}), ...(d.name ? { name: d.name } : {}) });
+    return { earlier: { ...side(c.earlier), ...(c.earlier.input ? { input: c.earlier.input } : {}) }, later: side(c.later) };
+}
+
+/** Remember the conflicts between two sends a send's answer named (none: nothing changes). */
+export function rememberConflictSent(treeId: string, incoming: readonly SyncConflictSent[]): void {
+    if (!incoming.length) return;
+    patchResearchAutoState(treeId, { conflictSent: mergeConflictSent(researchAutoState(treeId).conflictSent, incoming) });
+}
+
+/** The devices of a conflict's two sends in this tree (null: none known). */
+export function researchConflictSides(treeId: string, conflictId: string): ConflictSides | null {
+    return conflictSidesOf(researchAutoState(treeId).conflictSent, conflictId);
+}
+
+/** A conflict was decided: its sides are no longer kept. */
+export function forgetConflictSent(treeId: string, conflictId: string): void {
+    const id = researchConflictRef(conflictId);
+    const stored = researchAutoState(treeId).conflictSent;
+    if (!id || !stored?.some(c => c.id === id)) return;
+    const rest = stored.filter(c => c.id !== id);
+    patchResearchAutoState(treeId, { conflictSent: rest.length ? rest : undefined });
+}
+
+/** A stored device of a side, checked (the stored state is read like any outside input). */
+function storedSideDevice(value: unknown): ConflictSideDevice | null {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const v = value as Record<string, unknown>;
+    if (v.id === undefined) return {};
+    const client = sanitizeResearchClient(v);
+    return client ? deviceOf(client) : null;
+}
+
+function storedConflictSentFrom(value: unknown): StoredConflictSent[] {
+    if (!Array.isArray(value)) return [];
+    const out: StoredConflictSent[] = [];
+    for (const item of value.slice(-CONFLICT_SENT_MOST)) {
+        if (!item || typeof item !== 'object') continue;
+        const r = item as Record<string, unknown>;
+        const id = researchConflictRef(r.id);
+        const earlier = storedSideDevice(r.earlier);
+        const later = storedSideDevice(r.later);
+        if (!id || !earlier || !later || out.some(c => c.id === id)) continue;
+        const e = r.earlier as Record<string, unknown>;
+        const input = typeof e.input === 'string' && /^I\d{1,9}$/.test(e.input) ? e.input : '';
+        out.push({ id, earlier: { ...earlier, ...(input ? { input } : {}) }, later });
+    }
+    return out;
 }
 
 /**
@@ -431,6 +819,29 @@ export interface ResearchNotWritten {
     /** Changes it counted but neither wrote nor named. */
     unexplained: number;
     seen?: true;
+    /** Told by a research with `sync.notWritten.codes`: its items carry codes (a send that wrote nothing is "not taken"). */
+    codes?: true;
+}
+
+/** A kept item's params: short words by short keys (at most 12), or null when none. */
+function storedParams(value: unknown): Record<string, string> | null {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>).slice(0, 12)) {
+        if (/^[a-z][a-zA-Z]{0,19}$/.test(k) && typeof v === 'string' && v.trim()) out[k] = v.slice(0, 200);
+    }
+    return Object.keys(out).length ? out : null;
+}
+
+/** A kept item's cited sources (`cites`, the research's or the file's refs) and their ids here (`citeIds`), at most 20. */
+function storedCites(cites: unknown, ids: unknown): { cites?: string[]; citeIds?: string[] } {
+    if (!Array.isArray(cites)) return {};
+    const refs = cites.slice(0, 20).filter((c): c is string => typeof c === 'string' && /^(S\d{1,9}|@[A-Za-z0-9_-]{1,20}@)$/.test(c));
+    if (!refs.length) return {};
+    // The ids go by the order of the refs: kept only while each ref was kept.
+    const own = refs.length === Math.min(cites.length, 20) && Array.isArray(ids) && ids.length === refs.length && ids.every(x => typeof x === 'string')
+        ? (ids as string[]).map(x => x.slice(0, 80)) : [];
+    return { cites: refs, ...(own.some(Boolean) ? { citeIds: own } : {}) };
 }
 
 /** The tie as it stood before the research's version was loaded: what a restore of that backup builds on again (V-B). */
@@ -593,14 +1004,28 @@ export function researchAutoState(treeId: string): ResearchAutoState {
             out.loadBackup = { id: lb.id, at: lb.at, fingerprint: lb.fingerprint, ...(before ? { before } : {}) };
         }
         if (p.firstSendBackup === true) out.firstSendBackup = true;
+        if (typeof p.appMediaSent === 'string' && p.appMediaSent && p.appMediaSent.length <= 80) out.appMediaSent = p.appMediaSent;
+        const mb = p.mediaBase as Record<string, unknown> | undefined;
+        if (mb && typeof mb.research === 'string' && mb.research && mb.research.length <= 80 && Array.isArray(mb.keys)) {
+            out.mediaBase = { research: mb.research, keys: mb.keys.filter((k): k is string => typeof k === 'string' && /^[0-9a-z]{1,8}\.[0-9a-z]{1,8}$/.test(k)).slice(0, 20000) };
+        }
+        if (typeof p.mediaMissed === 'string' && p.mediaMissed && p.mediaMissed.length <= 80) out.mediaMissed = p.mediaMissed;
         if (p.modeAsked === true) out.modeAsked = true;
         if (typeof p.manualWrites === 'number' && p.manualWrites > 0) out.manualWrites = Math.min(Math.floor(p.manualWrites), 9999);
         if (p.skipPreview === true) out.skipPreview = true;
         if (p.placesOffer === 'armed' || p.placesOffer === 'done') out.placesOffer = p.placesOffer;
+        const cs = storedConflictSentFrom(p.conflictSent);
+        if (cs.length) out.conflictSent = cs;
         const sc = p.settledConflicts as Record<string, unknown> | undefined;
         if (sc && typeof sc.base === 'string' && Array.isArray(sc.ids)) {
             out.settledConflicts = { base: sc.base, ids: sc.ids.filter((x): x is string => typeof x === 'string' && /^X\d{1,9}$/.test(x)).slice(0, 50) };
         }
+        const sort = sortRememberedFrom(p.materialSort);
+        if (sort) out.materialSort = sort;
+        const closed = sortClosedFrom(p.sortClosed);
+        if (closed) out.sortClosed = closed;
+        const left = sortLeftFrom(p.sortLeft);
+        if (Object.keys(left).length) out.sortLeft = left;
         if (Array.isArray(p.removedAsk)) {
             const asks = p.removedAsk.slice(0, 20).map(removedAskFrom).filter((a): a is ResearchRemovedAsk => !!a);
             if (asks.length) out.removedAsk = asks;
@@ -618,9 +1043,14 @@ export function researchAutoState(treeId: string): ResearchAutoState {
                         ...(typeof i.source === 'string' && /^(S\d{1,9}|@[A-Za-z0-9_-]{1,20}@)$/.test(i.source) ? { source: i.source } : {}),
                         ...(typeof i.sourceId === 'string' && i.sourceId ? { sourceId: i.sourceId.slice(0, 80) } : {}),
                         ...(typeof i.place === 'string' && i.place.trim() ? { place: i.place.slice(0, 200) } : {}),
-                        ...(typeof i.removedBy === 'string' && /^I\d{1,9}$/.test(i.removedBy) ? { removedBy: i.removedBy } : {}) })),
+                        ...(typeof i.removedBy === 'string' && /^I\d{1,9}$/.test(i.removedBy) ? { removedBy: i.removedBy } : {}),
+                        ...(typeof i.code === 'string' && /^[A-Za-z][A-Za-z0-9.-]{0,47}$/.test(i.code) ? { code: i.code } : {}),
+                        ...(storedParams(i.params) ? { params: storedParams(i.params)! } : {}),
+                        ...storedCites(i.cites, i.citeIds),
+                        ...(i.skipped === true ? { skipped: true as const } : {}) })),
                 unexplained: typeof nw.unexplained === 'number' && nw.unexplained > 0 ? Math.floor(nw.unexplained) : 0,
                 ...(nw.seen === true ? { seen: true as const } : {}),
+                ...(nw.codes === true ? { codes: true as const } : {}),
             };
         }
         return out;

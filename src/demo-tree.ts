@@ -30,11 +30,14 @@
 
 import {
     StromData, Person, Partnership, PersonId, PartnershipId, Gender, PlaceGeo, Source, LifeEvent,
-    EventParticipant, toPersonId, toPartnershipId, STROM_DATA_VERSION,
+    EventParticipant, Attachment, 
 } from './types.js';
+import { toPersonId, toPartnershipId } from './ids.js';
+import { STROM_DATA_VERSION } from './version.js';
 import { strings } from './strings.js';
 import { localAge } from './recorded-age.js';
 import { placeKey } from './places.js';
+import { givePortraitsRecords } from './media.js';
 
 /** A drawn register entry: the page it sits on and the crop of the entry. */
 export interface DemoEntryImage {
@@ -81,6 +84,7 @@ class DemoFamily {
     readonly persons: Record<PersonId, Person> = {};
     readonly partnerships: Record<PartnershipId, Partnership> = {};
     readonly sources: Record<string, Source> = {};
+    readonly media: Record<string, Attachment> = {};
     private seq = 0;
 
     private next(prefix: string): string {
@@ -149,17 +153,26 @@ class DemoFamily {
         return id;
     }
 
+    /** A file of the tree (data v24: StromData.media) at its places. */
+    file(att: Attachment): void {
+        this.media[att.id] = att;
+    }
+
     build(): StromData {
         const places: Record<string, PlaceGeo> = {};
         for (const [name, geo] of Object.entries(PLACES)) places[placeKey(name)] = geo;
-        return {
+        const data: StromData = {
             version: STROM_DATA_VERSION,
             persons: this.persons,
             partnerships: this.partnerships,
             sources: this.sources,
+            ...(Object.keys(this.media).length ? { media: this.media } : {}),
             places,
             surnameVariants: [['Berg', 'Bergh']],
         };
+        // Every portrait is in a record of the tree's files (data v25).
+        givePortraitsRecords(data);
+        return data;
     }
 }
 
@@ -264,13 +277,14 @@ export function getDemoTree(images?: DemoImageMaker): StromData {
             { type: 'naturalization', date: '1874', place: 'Minneapolis' },
             { type: 'burial', date: '1899-11-05', place: 'Minneapolis' },
         ],
-        ...(baptismImage && baptismPage ? {
-            attachments: [{
-                id: baptismPage, name: t.pageName('Voss', 112), mimeType: 'image/jpeg',
-                dataUrl: baptismImage.page.dataUrl, sizeBytes: baptismImage.page.sizeBytes, sourceId: srcBaptism,
-            }],
-        } : {}),
     });
+    if (baptismImage && baptismPage) {
+        f.file({
+            id: baptismPage, name: t.pageName('Voss', 112), mimeType: 'image/jpeg',
+            dataUrl: baptismImage.page.dataUrl, sizeBytes: baptismImage.page.sizeBytes,
+            places: [{ personId: johan }, { sourceId: srcBaptism }],
+        });
+    }
     // Karl stayed behind and moved to the coast.
     const karl = f.person('karl', 'Karl', 'Berg', 'male', {
         birthDate: '1829-05', birthPlace: 'Voss', deathDate: '1915', deathPlace: 'Bergen',

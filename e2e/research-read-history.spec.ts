@@ -127,7 +127,7 @@ test.describe('Read a document: the history', () => {
         const d = dialog(page);
         await expect(d.locator('#read-result')).toBeVisible();
         await expect(d.locator('#read-transcript')).toContainText('Maria filia legitima');
-        await expect(d.locator('.read-kept')).toHaveText('The result stays in the reading history');
+        await expect(d.locator('.read-kept .read-foot-line').last()).toHaveText('The result stays in the reading history.');
         await expect(d.locator('.read-footer [data-act="close"]')).toBeVisible();
         await d.locator('.read-footer [data-act="close"]').click();
         await expect(d).toHaveCount(0);
@@ -142,6 +142,31 @@ test.describe('Read a document: the history', () => {
         await expect(d.locator('.read-error')).toHaveAttribute('data-error', 'unreadable');
         await expect(d.locator('.read-error-title')).toContainText('blurred');
         expect(b.read!.agains).toEqual([]);
+    });
+
+    test('a row says its work from the click while the result loads; the dialog opens with it, never empty', async ({ page }) => {
+        await setup(page);
+        const l = await openList(page);
+        let release = (): void => undefined;
+        const held = new Promise<void>(r => { release = r; });
+        let gets = 0;
+        await page.route(u => /\/read\/D[^/]+$/.test(u.pathname), async (route) => {
+            if (route.request().method() === 'GET') { gets++; await held; }
+            await route.fallback();
+        });
+        const r = l.locator('.read-history-row').nth(1);
+        await r.click();
+        await expect(r).toHaveAttribute('data-busy', 'busy');
+        await expect(r).toContainText('Loading…');
+        // The list stays, no empty dialog meanwhile; a second click asks nothing more.
+        await expect(dialog(page)).toHaveCount(0);
+        await r.click({ force: true });
+        expect(gets).toBe(1);
+        release();
+        const d = dialog(page);
+        await expect(d.locator('#read-transcript')).toContainText('Maria filia legitima');
+        await expect(r).not.toHaveAttribute('data-busy', 'busy');
+        expect(gets).toBe(1);
     });
 
     test('an older research without the history: no row; an archive (404 read.none): no row', async ({ page }) => {
@@ -209,7 +234,7 @@ test.describe('Read a document: from a source and a person', () => {
         // Research for this tree: the row starts where the dialog's text does.
         const modal = await openSettings(page);
         await expect(row(page)).toBeVisible();
-        expect(await left(row(page))).toBe(await left(modal.locator('.research-trial-sentence')));
+        expect(await left(row(page))).toBe(await left(modal.locator('.audit-log-subtitle')));
     });
 
     test('a person\'s sources: the link under the row of a source from a reading only', async ({ page }) => {

@@ -9,39 +9,42 @@
  * the place left, with an immigration record that follows it as the
  * destination; an immigration record, whose place is the place reached; or a
  * move between two located places in different countries). The history
- * layer adds the events of the line's places within the line's period: of a
- * place of the line or of its whole region; an event of the kind "other" only
- * with a place of the line.
+ * layer adds, within the line's period, the events of the places the line's
+ * people lived at in the years they lived there (the rule of a person's
+ * history, livedSpan in history.ts): of such a place or of its whole region;
+ * an event of the kind "other" only with a place.
  *
  * A protected person (living, privacy other than full) has no event and does
  * not count: the generation bars end at the last unprotected record. Pure.
  */
 
 import { Partnership, PartnershipId, Person, PersonId, StromData } from './types.js';
-import { yearOf, yearFraction } from './dates.js';
+import { ageReached, shownYear, widenYearSpan, joinYearSpans, yearOf, yearFraction, type AgeReached, type YearSpan } from './dates.js';
 import { placeKey, townOfPlace } from './places.js';
 import { Rod, RodId, RodPlaceSpan, placeSpans, rodGenerations } from './lineage.js';
-import { HistoryKind, HistoryPayload, PersonHistoryEnv, effectiveHidden, matchHistoryPlace, pickHistoryText } from './history.js';
-import { ProtectedPersonPageTree } from './person-page.js';
+import { NOT_RESIDENCE_EVENT_TYPES } from './events.js';
+import { HISTORY_KINDS, HistoryKind, HistoryPayload, HistoryScope, PersonHistoryEnv, computeTimelineHistory, pickHistoryText } from './history.js';
+import { ProtectedPersonPageTree, protectedHouseOutputs } from './person-page.js';
+import type { HouseLifeEvent } from './house-events.js';
 import { countryIdAt } from './map-context.js';
 import { Language } from './strings.js';
 
-export type RodTimelineKind = 'birth' | 'marriage' | 'death' | 'move' | 'emigration' | 'history';
-/** The chips of the page (§5.2): moves and emigration share one. */
-export type RodTimelineChip = 'birth' | 'marriage' | 'death' | 'move' | 'hist';
-export const ROD_TIMELINE_CHIPS: readonly RodTimelineChip[] = ['birth', 'marriage', 'death', 'move', 'hist'];
+export type RodTimelineKind = 'birth' | 'marriage' | 'death' | 'move' | 'emigration' | 'house' | 'history';
+/** The chips of the page (§5.2): moves and emigration share one; the houses' events (spec 030 §13) have theirs. */
+export type RodTimelineChip = 'birth' | 'marriage' | 'death' | 'move' | 'houses' | 'hist';
+export const ROD_TIMELINE_CHIPS: readonly RodTimelineChip[] = ['birth', 'marriage', 'death', 'move', 'houses', 'hist'];
 
 /**
  * The symbol of a chip's kind, the same the rows draw before a marriage's partner and a move's place (and the person
- * page's chart uses for its marks). History has none of its own (each kind of history event has its symbol), so its
- * chip keeps a dot.
+ * page's chart uses for its marks). History has no character of its own: its chip draws the symbol of the kind
+ * "other" (each kind of history event has its symbol, `historyKindSvg`).
  */
 export const ROD_TIMELINE_SYMBOLS: Readonly<Record<RodTimelineChip, string>> = {
-    birth: '*', marriage: '⚭', death: '†', move: '→', hist: '',
+    birth: '*', marriage: '⚭', death: '†', move: '→', houses: '⌂', hist: '',
 };
 
 export function rodTimelineChip(kind: RodTimelineKind): RodTimelineChip {
-    return kind === 'history' ? 'hist' : kind === 'emigration' ? 'move' : kind;
+    return kind === 'history' ? 'hist' : kind === 'emigration' ? 'move' : kind === 'house' ? 'houses' : kind;
 }
 
 export interface RodTimelineHistory {
@@ -51,13 +54,19 @@ export interface RodTimelineHistory {
     kind: HistoryKind;
     text: string;
     textLang: string;
+    /** Where it comes from: the whole region, the place's history or a finding of the research's records. */
+    scope: HistoryScope;
     /** The line's spelling of the place the event belongs to; none for an event of the whole region. */
     place?: string;
+    /** An event of the whole region: the region's name, only when the line's history has two regions or more. */
+    region?: string;
 }
 
 export interface RodTimelineEvent {
     kind: RodTimelineKind;
     year: number;
+    /** The year as its record shows it when that says more than the bare year ("~1798", ">1880", spec 166 C19). */
+    yearLabel?: string;
     /** The year with its fraction, for the order. */
     sort: number;
     /** The person the row is about (none for history). */
@@ -71,12 +80,14 @@ export interface RodTimelineEvent {
     from?: string;
     /** A marriage: the partner's birth line ('birth') or the line the member married into ('to'). */
     rod?: { id: RodId; rel: 'birth' | 'to' };
-    /** A death: the age in years when the birth year is known. */
-    age?: number;
+    /** A death: the age as precisely as the dates allow ("about 63"; none when they say nothing, spec 166 X2). */
+    age?: AgeReached;
     history?: RodTimelineHistory;
+    /** A house's event (spec 030 §13): a marriage into a house, a leaving, the last of a house. */
+    house?: HouseLifeEvent;
 }
 
-export interface RodTimelineGeneration {
+export interface RodTimelineGeneration extends YearSpan {
     /** 1 = the founder's. */
     gen: number;
     from: number;
@@ -93,8 +104,8 @@ export interface RodTimelineCentury {
 
 export interface RodTimeline {
     rodId: RodId;
-    /** First and last year of the line's records the page shows (null without any). */
-    period: { from: number; to: number } | null;
+    /** First and last year of the line's records the page shows, each as shown ("~1798", spec 166 C19; null without any). */
+    period: YearSpan | null;
     generations: RodTimelineGeneration[];
     /** The places' rows (max 6) and how many more there are. */
     places: RodPlaceSpan[];
@@ -116,13 +127,20 @@ export interface RodTimelineInput {
     history?: { payload: HistoryPayload; env?: PersonHistoryEnv } | null;
     /** The group "History" of the set (§5.5); off: no bands, no rows, no chip. */
     historyOn?: boolean;
+    /** The houses' events (spec 030 §13); false: a set without houses (spec 145 T6). Default true. */
+    houses?: boolean;
 }
 
 /** Rows of places on the overview (§5.2). */
 export const ROD_TIMELINE_PLACES = 6;
 
-/** Events of a person's own that say nothing of where the person lived. */
-const NOT_RESIDENCE = new Set(['death', 'burial', 'cremation', 'probate', 'will', 'emigration', 'immigration']);
+/**
+ * Events of a person's own that say nothing of where the person lived: the
+ * shared set (rites, the body and the estate, a will, a part at another's
+ * rite), a death record (the line shows deaths as their own events) and the
+ * emigration records, which `points` takes apart as the place left and reached.
+ */
+const NOT_RESIDENCE: ReadonlySet<string> = new Set<string>([...NOT_RESIDENCE_EVENT_TYPES, 'death', 'emigration', 'immigration']);
 
 function isWedding(u: Partnership): boolean {
     return u.status === 'married' || u.status === 'divorced';
@@ -170,6 +188,14 @@ export function buildRodTimeline(input: RodTimelineInput): RodTimeline | null {
     const spouses = [...new Set(rod.spouses.map(s => s.personId))].filter(id => !!real(id));
     const events: RodTimelineEvent[] = [];
     const sortOf = (date: string | undefined, year: number): number => year + yearFraction(date);
+    // A row's year as its record shows it, when that says more than the bare year (spec 166 C19).
+    const labelOf = (date: string | undefined, year: number): { yearLabel?: string } => {
+        const shown = widenYearSpan(null, date)?.fromLabel ?? '';
+        return shown && shown !== String(year) ? { yearLabel: shown } : {};
+    };
+    // The period's ends, as the rows show them.
+    let span: YearSpan | null = null;
+    const spanOf = (date: string | undefined): void => { span = widenYearSpan(span, date); };
 
     // Countries of located places, once per place.
     const countries = new Map<string, number>();
@@ -210,7 +236,19 @@ export function buildRodTimeline(input: RodTimelineInput): RodTimeline | null {
                 if (c) add(c.birthDate, c.birthPlace);
             }
         }
-        return out.sort((a, b) => a.sort - b.sort);
+        out.sort((a, b) => a.sort - b.sort);
+        // No birth point: the first baptism stands in for it, up to the first real point, with the birthplace
+        // when it is known (only the birth date is missing), else with the baptism's place (as on the person's
+        // chart, residencePoints).
+        const born = p.birthPlace?.trim();
+        if (!born || yearOf(p.birthDate) === null) {
+            const before = out.length;
+            const first = out[0];
+            for (const ev of p.events ?? []) if (ev.type === 'baptism') add(ev.date, born || ev.place);
+            const baptisms = out.splice(before).sort((a, b) => a.sort - b.sort);
+            if (baptisms[0] && (!first || baptisms[0].sort < first.sort)) out.unshift(baptisms[0]);
+        }
+        return out;
     };
 
     const seenMove = new Set<string>();
@@ -267,16 +305,21 @@ export function buildRodTimeline(input: RodTimelineInput): RodTimeline | null {
     const death = (id: PersonId, p: Person): void => {
         const y = yearOf(p.deathDate);
         if (y === null) return;
-        const b = yearOf(p.birthDate);
-        const age = b !== null && y >= b ? y - b : undefined;
-        events.push({ kind: 'death', year: y, sort: sortOf(p.deathDate, y) + 0.001, personId: id, ...(p.deathPlace?.trim() ? { place: p.deathPlace.trim() } : {}), ...(age !== undefined ? { age } : {}) });
+        // The age as precisely as the dates allow: "about 63" of a birth about 1798, none of "~1829" and ">1880".
+        const age = yearOf(p.birthDate) !== null ? ageReached(p.birthDate, p.deathDate) : null;
+        events.push({ kind: 'death', year: y, ...labelOf(p.deathDate, y), sort: sortOf(p.deathDate, y) + 0.001, personId: id,
+            ...(p.deathPlace?.trim() ? { place: p.deathPlace.trim() } : {}), ...(age ? { age } : {}) });
+        spanOf(p.deathDate);
     };
 
     const seenUnion = new Set<PartnershipId>();
     for (const id of members) {
         const p = real(id)!;
         const b = yearOf(p.birthDate);
-        if (b !== null) events.push({ kind: 'birth', year: b, sort: sortOf(p.birthDate, b) - 0.001, personId: id, ...(p.birthPlace?.trim() ? { place: p.birthPlace.trim() } : {}) });
+        if (b !== null) {
+            events.push({ kind: 'birth', year: b, ...labelOf(p.birthDate, b), sort: sortOf(p.birthDate, b) - 0.001, personId: id, ...(p.birthPlace?.trim() ? { place: p.birthPlace.trim() } : {}) });
+            spanOf(p.birthDate);
+        }
         death(id, p);
         for (const uid of p.partnerships) {
             const u = tree.partnerships[uid];
@@ -295,8 +338,9 @@ export function buildRodTimeline(input: RodTimelineInput): RodTimeline | null {
                 if (carrier === partnerId) rel = { id: partnerRod, rel: 'to' };
                 else if (other.founderId !== partnerId) rel = { id: partnerRod, rel: 'birth' };
             }
+            spanOf(u.startDate);
             events.push({
-                kind: 'marriage', year: y, sort: sortOf(u.startDate, y), personId: id, partnerId, partnershipId: uid,
+                kind: 'marriage', year: y, ...labelOf(u.startDate, y), sort: sortOf(u.startDate, y), personId: id, partnerId, partnershipId: uid,
                 ...(u.startPlace?.trim() ? { place: u.startPlace.trim() } : {}), ...(rel ? { rod: rel } : {}),
             });
         }
@@ -324,68 +368,79 @@ export function buildRodTimeline(input: RodTimelineInput): RodTimeline | null {
     // The period: the records shown (the history layer is cut to it).
     let from = Infinity, to = -Infinity;
     for (const e of events) { from = Math.min(from, e.year); to = Math.max(to, e.year); }
-    const period = from <= to ? { from, to } : null;
+    // Each end with the label of its record (a move's year is a bare one; spec 166 C19).
+    const dated = span as YearSpan | null;
+    const period: YearSpan | null = from > to ? null : {
+        from, to,
+        fromLabel: dated && dated.from === from ? dated.fromLabel : String(from),
+        toLabel: dated && dated.to === to ? dated.toLabel : String(to),
+    };
 
     // The generations (§5.2): a bar per generation of unprotected members; a living one (full data) up to now.
     const nowYear = input.now.getFullYear();
     const generations: RodTimelineGeneration[] = [];
     rodGenerations(index, rodId).forEach((ids, i) => {
-        let a = Infinity, b = -Infinity, count = 0;
+        let gen: YearSpan | null = null, count = 0;
         for (const id of ids) {
             const p = real(id);
             if (!p) continue;
             count++;
-            const by = yearOf(p.birthDate);
-            const dy = yearOf(p.deathDate);
-            const end = dy ?? (prot.living.has(id) ? nowYear : by);
-            const start = by ?? end;
-            if (start === null) continue;
-            a = Math.min(a, start);
-            b = Math.max(b, end ?? start, start);
+            // Each end as its record shows it ("~1798", ">1880"); a living one (full data) up to now.
+            const born = widenYearSpan(null, p.birthDate);
+            const died = widenYearSpan(null, p.deathDate);
+            const end: YearSpan | null = died ?? (prot.living.has(id) ? { from: nowYear, to: nowYear, fromLabel: String(nowYear), toLabel: String(nowYear) } : born);
+            const one = born && end ? { from: born.from, to: Math.max(born.to, end.to), fromLabel: born.fromLabel, toLabel: end.to >= born.to ? end.toLabel : born.toLabel }
+                : born ?? end;
+            if (one) gen = gen ? joinYearSpans([gen, one]) : one;
         }
-        if (count && a <= b) generations.push({ gen: i + 1, from: a, to: b, count });
+        if (count && gen) generations.push({ gen: i + 1, ...gen, count });
     });
 
     const allPlaces = placeSpans(tree, [...rod.memberIds, ...rod.spouses.map(s => s.personId)], rod.familyIds, memberSet, id => shielded(id));
 
-    // The history layer (§5.1, §5.5).
+    // The history layer (§5.1, §5.5): the events of the places the line's people lived at in the years they
+    // lived there (spec 166 N8: the rule of a person's history, livedSpan, not every place of the line over its
+    // whole period), each once; hidden as each person's history hides it. A protected person counts for none.
     const hist = input.history && input.historyOn !== false ? input.history : null;
     if (hist && period) {
         const p = hist.payload;
-        const hidden = effectiveHidden(p, hist.env?.queue ?? []);
         const byId = new Map(p.events.map(e => [e.id, e]));
-        const keys = new Map<string, string>();
-        for (const s of allPlaces) {
-            const key = matchHistoryPlace(p, s.name);
-            if (key && !keys.has(key)) keys.set(key, s.name);
-        }
+        const people = [...new Set<PersonId>([...rod.memberIds, ...rod.spouses.map(s => s.personId)])].filter(id => !!real(id));
+        const lived = computeTimelineHistory(tree, people, p, lang, {
+            ...(hist.env?.queue ? { queue: hist.env.queue } : {}), ...(hist.env?.kinds ? { kinds: hist.env.kinds } : {}), now: nowYear,
+        });
         const done = new Set<string>();
-        for (const [key, name] of keys) {
-            for (const evId of p.places[key]?.events ?? []) {
-                if (done.has(evId)) continue;
-                const ev = byId.get(evId);
-                if (!ev) continue;
-                if (hist.env?.kinds && !hist.env.kinds[ev.scope]) continue;
-                if (ev.from < period.from || ev.from > period.to) continue;
-                // "Other" says something only of a place of the line, not of the whole region.
-                if (ev.kind === 'other' && ev.scope === 'region') continue;
-                const wide = hidden.some(h => (!h.event && !!h.region && ev.scope === 'region' && ev.region?.id === h.region) || (h.tree && h.event === ev.id));
-                if (wide) { done.add(evId); continue; }
-                const here = hidden.some(h => h.event === ev.id && !h.tree && !!h.place
-                    && (placeKey(h.place) === placeKey(key) || matchHistoryPlace(p, h.place) === key));
-                if (here) continue;
-                const t = pickHistoryText(ev.text, lang, p.lang);
-                if (!t) continue;
-                done.add(evId);
-                events.push({
-                    kind: 'history', year: ev.from, sort: ev.from,
-                    history: {
-                        id: ev.id, from: ev.from, ...(ev.to !== undefined && ev.to > ev.from ? { to: ev.to } : {}), kind: ev.kind,
-                        text: t.text, textLang: t.lang, ...(ev.scope !== 'region' ? { place: name } : {}),
-                    },
-                });
+        // The regions of the region events kept: named on their rows only when there are two or more.
+        const regionNames = new Map<string, string>();
+        const regionOf = new Map<RodTimelineHistory, string>();
+        const add = (id: string, place?: string): void => {
+            const ev = byId.get(id);
+            if (!ev || done.has(id)) return;
+            if (ev.from < period.from || ev.from > period.to) return;
+            // "Other" says something only of a place of the line, not of the whole region.
+            if (ev.kind === 'other' && ev.scope === 'region') return;
+            const t = pickHistoryText(ev.text, lang, p.lang);
+            if (!t) return;
+            done.add(id);
+            const history: RodTimelineHistory = {
+                id: ev.id, from: ev.from, ...(ev.to !== undefined && ev.to > ev.from ? { to: ev.to } : {}), kind: ev.kind,
+                text: t.text, textLang: t.lang, scope: ev.scope, ...(ev.scope !== 'region' && place ? { place } : {}),
+            };
+            if (ev.scope === 'region' && ev.region) {
+                regionOf.set(history, ev.region.id);
+                if (!regionNames.has(ev.region.id)) regionNames.set(ev.region.id, pickHistoryText(ev.region.name, lang, p.lang)?.text ?? ev.region.id);
             }
-        }
+            events.push({ kind: 'history', year: ev.from, sort: ev.from, history });
+        };
+        for (const e of lived.events) add(e.id);
+        for (const id of people) for (const e of lived.local.get(id) ?? []) add(e.id, e.place);
+        if (regionNames.size >= 2) for (const [h, id] of regionOf) h.region = regionNames.get(id);
+    }
+
+    // The houses' events of the line's people (spec 030 §13), as the set's outputs show the houses.
+    const ofLine = new Set<PersonId>([...members, ...spouses]);
+    for (const h of input.houses === false ? [] : protectedHouseOutputs(prot, input.now).events) {
+        if (ofLine.has(h.personId)) events.push({ kind: 'house', year: h.year, sort: h.year + 0.5, personId: h.personId, house: h });
     }
 
     events.sort((a, b) => a.sort - b.sort || (a.kind === 'history' ? -1 : 0) - (b.kind === 'history' ? -1 : 0));
@@ -400,6 +455,13 @@ export function buildRodTimeline(input: RodTimelineInput): RodTimeline | null {
         places: allPlaces.slice(0, ROD_TIMELINE_PLACES), morePlaces: Math.max(0, allPlaces.length - ROD_TIMELINE_PLACES),
         events, centuries, history: !!hist,
     };
+}
+
+/** The kinds of history on the timeline, in the order of the kinds (the page's second row of chips, 121 §9). */
+export function rodTimelineHistKinds(tl: RodTimeline): HistoryKind[] {
+    const on = new Set<HistoryKind>();
+    for (const e of tl.events) if (e.history) on.add(e.history.kind);
+    return HISTORY_KINDS.filter(k => on.has(k));
 }
 
 /** The century opened at first (§5.2): the one with the most events, the earlier on a tie; null without events. */

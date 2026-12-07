@@ -1,9 +1,9 @@
-import { test, expect, Page } from '@playwright/test';
-import { openApp, createFirstPerson, card, openTreeStructure } from './helpers.js';
+import { test, expect, Page, Locator } from '@playwright/test';
+import { openApp, createFirstPerson, card } from './helpers.js';
 
-/** The open tree's sheet (More → Tree: {name}), menu 1020 §3.1: headings and rows (Change structure folded). */
+/** The open tree's sheet (More → Tree: {name}), menu 1020 §3.1: headings and rows (Change structure… one row). */
 const TREE_SHEET_HEADERS = ['Research', 'Tree settings'];
-const TREE_SHEET_KEYS = ['overview', 'overview-quality', 'snapshots', 'researchInfo',
+const TREE_SHEET_KEYS = ['overview', 'stats', 'overview-quality', 'snapshots', 'researchInfo',
     'rename', 'defaultPerson', 'startup', 'lifeline', 'places', 'surnames', 'structure',
     'visibility', 'lock', 'delete', 'manageTrees'];
 
@@ -141,8 +141,8 @@ test('the bottom bar carries the three primary views + a raised FAB', async ({ p
 
     const bar = page.locator('#bottom-bar');
     await expect(bar).toBeVisible();
-    // Three primary view tabs live on the bar (fan/map moved to the More sheet).
-    for (const id of ['bb-view-family', 'bb-view-descendants', 'bb-view-timeline', 'bb-view-more']) {
+    // Three primary view tabs live on the bar (fan, map and timeline are in the More sheet; spec 082 K1.1).
+    for (const id of ['bb-view-family', 'bb-view-descendants', 'bb-view-table', 'bb-view-more']) {
         await expect(page.locator(`#${id}`)).toBeVisible();
     }
     // The old hamburger is gone.
@@ -154,18 +154,26 @@ test('the bottom bar carries the three primary views + a raised FAB', async ({ p
     await expect(page.locator('#person-modal')).toBeVisible();
 });
 
-test('a bottom-bar tab switches the view and lights up copper', async ({ page }) => {
+test('a bottom-bar tab switches the view and lights up copper; the timeline from More lights up More (spec 082 K1.1)', async ({ page }) => {
     await openApp(page);
     await createFirstPerson(page, 'Jan', 'Novak');
 
-    await page.locator('#bb-view-timeline').tap();
-    await expect(page.locator('#bb-view-timeline')).toHaveClass(/active/);
+    await expect(page.locator('#bb-view-timeline')).toHaveCount(0);
+    await page.locator('#bb-view-table').tap();
+    await expect(page.locator('#bb-view-table')).toHaveClass(/active/);
     await expect(page.locator('#bb-view-family')).not.toHaveClass(/active/);
-    // Timeline view is now on screen.
+    await expect(page.locator('#bb-view-more')).not.toHaveClass(/active/);
+    await expect(page.locator('#table-container')).toBeVisible();
+
+    // The timeline is a tile of More's View row: it lights up More, not a tab of its own.
+    await page.locator('#bb-view-more').tap();
+    await page.locator('.bottom-sheet-menu .bottom-sheet-pair[aria-label="View"] .bottom-sheet-item', { hasText: 'Timeline' }).tap();
     await expect(page.locator('#timeline-container')).toBeVisible();
+    await expect(page.locator('#bb-view-more')).toHaveClass(/active/);
+    await expect(page.locator('#bb-view-table')).not.toHaveClass(/active/);
 });
 
-test('the "More" sheet (menu 1020 §7): Undo|Redo tiles, content, For the family ›, View tiles, the Tree row, Settings|About tiles', async ({ page }) => {
+test('the "More" sheet (menu 1020 §7): Undo|Redo tiles, content, For the family ›, View tiles, the Tree row, Settings|How Strom works|About tiles', async ({ page }) => {
     await openApp(page);
     await createFirstPerson(page, 'Jan', 'Novak');
 
@@ -186,14 +194,16 @@ test('the "More" sheet (menu 1020 §7): Undo|Redo tiles, content, For the family
         expect((await tile.boundingBox())!.height).toBeGreaterThanOrEqual(44);
     }
 
-    // The rows (no section headers), then the View tiles, then Settings | About (no version: it is in About).
+    // The rows (no section headers), then the View tiles, then Settings | How Strom works | About (no version: it is in About).
     await expect(sheet.locator('.bottom-sheet-section')).toHaveCount(0);
     const rows = (await sheet.locator('.bottom-sheet-items > .bottom-sheet-item:not(.bottom-sheet-storage-row)').allInnerTexts()).map(t => t.replace(/\s+/g, ' ').trim());
     // "Ancestor research · New" only while it is new (menu 1020 §1.1); seen here: in the tree's sheet.
-    expect(rows).toEqual(['Anniversaries', 'Export…', 'For the family ›', 'Tree: My Family Tree ›', 'Add family…']);
+    // The window's selection under the View tiles in every tree (spec 098 §10).
+    // View mode's row with its description right under Undo | Redo (spec 153 §9).
+    expect(rows).toEqual(['View mode The tree read-only: no editing, checks or research actions.', 'Anniversaries', 'Lists of people', 'Export…', 'For the family ›', 'Selection No selection ›', 'Full screen', 'Tree: My Family Tree ›', 'Add family…']);
     await expect(pairs.nth(1)).toHaveAttribute('aria-label', 'View');
-    await expect(pairs.nth(1).locator('.bottom-sheet-item')).toHaveText(['Fan', 'Map']);
-    await expect(pairs.nth(2).locator('.bottom-sheet-item')).toHaveText(['Settings', 'About Strom']);
+    await expect(pairs.nth(1).locator('.bottom-sheet-item')).toHaveText(['Fan', 'Map', 'Timeline', 'Statistics']);
+    await expect(pairs.nth(2).locator('.bottom-sheet-item')).toHaveText(['Settings', 'How Strom works', 'About Strom']);
     // Tree management left the first level (Tree › and the tree switcher carry it).
     await expect(sheet.locator('.bottom-sheet-item', { hasText: 'Manage trees' })).toHaveCount(0);
 
@@ -207,7 +217,8 @@ test('the "More" sheet (menu 1020 §7): Undo|Redo tiles, content, For the family
     const sub = sheet.locator('.bottom-sheet-subpage');
     await expect(sub).toBeVisible();
     await expect(sub.locator('.sheet-subhead-title')).toHaveText('For the family');
-    await expect(sub.locator('.bottom-sheet-items .bottom-sheet-item')).toHaveText(['Family book', 'Family pages', 'Pages for the whole tree', 'Poster…', 'Slideshow (TV)']);
+    // Materials head the page on a phone (the desktop has them beside For the family ›).
+    await expect(sub.locator('.bottom-sheet-items .bottom-sheet-item')).toHaveText(['Give a family tree…', /^Materials\s*0$/, 'Family book', 'Family pages', 'Pages for the whole tree', 'Poster…', 'Slideshow (TV)']);
     await expect(sheet.locator(':scope > .bottom-sheet-items')).toBeHidden();
     await sub.locator('.sheet-back').tap();
     await expect(sub).toHaveCount(0);
@@ -222,7 +233,7 @@ test('the "More" sheet (menu 1020 §7): Undo|Redo tiles, content, For the family
 
 test('More: Family book, Poster…, Slideshow, Settings and Import… are all within reach on a phone', async ({ page }) => {
     await openApp(page);
-    await page.getByRole('button', { name: 'Try a sample tree' }).click();
+    await page.getByRole('button', { name: 'Try the small sample' }).click();
     await expect(page.locator('.person-card').first()).toBeVisible();
     const more = async () => {
         await page.locator('#bb-view-more').tap();
@@ -267,6 +278,13 @@ test.describe('More on a small phone and held sideways', () => {
         const sheet = page.locator('.bottom-sheet-menu');
         await expect(sheet).toBeVisible();
         await expect.poll(() => sheet.evaluate(el => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(1);
+        // View mode (spec 153 §9) has no height for a row here: one 44px tile beside Full screen, its description
+        // for assistive technology only.
+        const browse = sheet.locator('.bottom-sheet-pair:has(#sheet-fullscreen) > #sheet-browse');
+        await expect(browse).toBeVisible();
+        expect(Math.round((await browse.boundingBox())!.height)).toBe(44);
+        await expect(browse.locator('.bottom-sheet-sub')).toHaveText('The tree read-only: no editing, checks or research actions.');
+        expect(await browse.locator('.bottom-sheet-sub').evaluate(el => el.getBoundingClientRect().width)).toBeLessThanOrEqual(1);
     });
 
     test('360 × 640: no row runs past the sheet\'s right edge, the Tree row sits evenly inside', async ({ page }) => {
@@ -291,6 +309,7 @@ test.describe('More on a small phone and held sideways', () => {
         await openApp(page);
         await createFirstPerson(page, 'Jan', 'Novak');
         await page.locator('#bb-view-more').tap();
+        await moreSidewaysFits(page);
         const sheet = page.locator('.bottom-sheet-menu');
         await expect(sheet).toBeVisible();
         await expect(sheet.locator(':scope > .bottom-sheet-items')).toHaveCSS('display', 'grid');
@@ -303,9 +322,143 @@ test.describe('More on a small phone and held sideways', () => {
         expect(undo.height).toBeGreaterThanOrEqual(44);
         const tree = (await sheet.locator('.bottom-sheet-tree-row').boundingBox())!;
         expect(tree.height).toBeLessThan(46);
+        // Full screen joins the View line as a fourth tile (spec 082 K1.3), the window's selection closes it
+        // (spec 098 §10): no extra row to scroll to.
+        await expect(sheet.locator('.bottom-sheet-pair[aria-label="View"] .bottom-sheet-item'))
+            .toHaveText(['Fan', 'Map', 'Timeline', 'Statistics', 'Full screen', /^Selection\s*No selection\s*›$/]);
+        await expect(sheet.locator(':scope > .bottom-sheet-items > .more-rod-row')).toHaveCount(0);
+        // View mode (spec 153 §9) closes the Undo | Redo line.
+        const browse = (await page.locator('#sheet-browse').boundingBox())!;
+        expect(Math.abs(browse.y - undo.y)).toBeLessThan(2);
+        expect(browse.x).toBeGreaterThan(redo.x + redo.width - 1);
         await expect.poll(() => sheet.evaluate(el => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(1);
     });
+
+    // German has the longest names (menu 1020 §7): "So funktioniert Strom" on one line, no scrolling (153).
+    test('640 × 360 sideways in German: Settings · How Strom works · About on one 44px line, no scrolling', async ({ page }) => {
+        await page.setViewportSize({ width: 640, height: 360 });
+        await openApp(page);
+        await createFirstPerson(page, 'Jan', 'Novak');
+        await page.evaluate(() => window.Strom.UI.setLanguage('de' as never));
+        await page.locator('#bb-view-more').tap();
+        await moreSidewaysFits(page);
+        await expect(page.locator('#sheet-help')).toHaveText('So funktioniert Strom');
+    });
+
+    // The first level without scrolling held sideways in every language (menu 1020 §7, 153): at 568 × 320 it ran
+    // 37 px over with the storage row; there Anniversaries · Lists of people · Export… · For the family › are four
+    // tiles of one line. A birthday in two days puts the count beside "Anniversaries" (fixed clock, mid-afternoon).
+    for (const [w, h] of [[568, 320], [640, 360]] as const) {
+        for (const lang of ['en', 'cs', 'de', 'pl'] as const) {
+            test(`${w} × ${h} sideways in ${lang}: the first level without scrolling, every name whole on one line`, async ({ page }) => {
+                await page.clock.setFixedTime(new Date(2026, 5, 15, 14, 30));
+                await page.setViewportSize({ width: w, height: h });
+                await openApp(page);
+                await createFirstPerson(page, 'Jan', 'Novak', { birthDate: '1952-06-17' });
+                await page.evaluate((l) => window.Strom.UI.setLanguage(l as never), lang);
+                await page.locator('#bb-view-more').tap();
+                const sheet = page.locator('.bottom-sheet-menu');
+                await expect(sheet).toBeVisible();
+                await expect.poll(() => sheet.evaluate(el => getComputedStyle(el).transform)).toMatch(/^(none|matrix\(1, 0, 0, 1, 0, 0\))$/);
+                await expect(sheet.locator('.bottom-sheet-storage-row')).toBeVisible();
+                await expect(sheet.locator('#sheet-ann .tree-switcher-badge')).toHaveText('1');
+                await expect.poll(() => sheet.evaluate(el => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(1);
+                const faults = await sheet.evaluate(el => {
+                    const box = el.getBoundingClientRect();
+                    const out: string[] = [];
+                    const items = [...el.querySelectorAll<HTMLElement>('.bottom-sheet-item')].filter(i => i.getClientRects().length > 0);
+                    for (const i of items) {
+                        const r = i.getBoundingClientRect();
+                        const name = i.id || (i.textContent ?? '').trim();
+                        if (r.left < box.left - 0.5 || r.right > box.right + 0.5 || r.bottom > box.bottom + 0.5) out.push(`${name}: outside`);
+                        // (The selection's value ends in "…" by design: its tile is measured by the edges only.)
+                        if (i.id !== 'sheet-rod' && i.scrollWidth > i.clientWidth + 1) out.push(`${name}: runs over by ${i.scrollWidth - i.clientWidth}`);
+                        const label = i.querySelector<HTMLElement>(':scope > .bottom-sheet-label');
+                        if (!label) continue;
+                        const line = parseFloat(getComputedStyle(label).lineHeight) || 18;
+                        if (label.getBoundingClientRect().height > line * 1.5) out.push(`${name}: wraps`);
+                        if (label.scrollWidth > label.clientWidth + 1) out.push(`${name}: cut by ${label.scrollWidth - label.clientWidth}`);
+                    }
+                    const rects = items.map(i => i.getBoundingClientRect());
+                    for (let a = 0; a < rects.length; a++) {
+                        for (let b = a + 1; b < rects.length; b++) {
+                            const p = rects[a], q = rects[b];
+                            if (items[a].contains(items[b]) || items[b].contains(items[a])) continue;
+                            if (p.left < q.right - 0.5 && q.left < p.right - 0.5 && p.top < q.bottom - 0.5 && q.top < p.bottom - 0.5) {
+                                out.push(`${items[a].id || items[a].textContent?.trim()} over ${items[b].id || items[b].textContent?.trim()}`);
+                            }
+                        }
+                    }
+                    return out;
+                });
+                expect(faults).toEqual([]);
+                // The four on one line held this short; two by two where the sheet has the height.
+                const ys = await Promise.all(['#sheet-ann', '#sheet-lists', '#sheet-export', '#sheet-family']
+                    .map(async id => Math.round((await page.locator(id).boundingBox())!.y)));
+                expect(new Set(ys).size).toBe(h < 360 ? 1 : 2);
+            });
+        }
+    }
 });
+
+/** More held sideways, slid in: no scrolling, the Settings line one 44px row with no tile past the sheet. */
+async function moreSidewaysFits(page: Page): Promise<void> {
+    const sheet = page.locator('.bottom-sheet-menu');
+    await expect(sheet).toBeVisible();
+    await expect.poll(() => sheet.evaluate(el => getComputedStyle(el).transform)).toMatch(/^(none|matrix\(1, 0, 0, 1, 0, 0\))$/);
+    await expect.poll(() => sheet.evaluate(el => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(1);
+    const tiles = await sheet.evaluate(el => {
+        const box = el.getBoundingClientRect();
+        return ['#sheet-settings', '#sheet-help', '#sheet-about'].map(id => {
+            const r = el.querySelector(id)!.getBoundingClientRect();
+            return { y: Math.round(r.y), h: Math.round(r.height), inside: r.right <= box.right + 0.5 };
+        });
+    });
+    for (const t of tiles) expect(t).toEqual({ y: tiles[0].y, h: 44, inside: true });
+}
+
+/** Each word of a tile's name narrower than the name's box: no word broken inside the tile. */
+async function tileWordsFit(tile: Locator): Promise<{ text: string; fits: boolean; lines: number; overflow: number }> {
+    return tile.locator('.bottom-sheet-label').evaluate(el => {
+        const probe = document.createElement('span');
+        probe.style.cssText = 'position:absolute;visibility:hidden;white-space:nowrap';
+        el.appendChild(probe);
+        const words = (el.firstChild?.textContent ?? '').trim().split(/\s+/);
+        const widest = Math.max(...words.map(w => { probe.textContent = w; return probe.getBoundingClientRect().width; }));
+        probe.remove();
+        const r = el.getBoundingClientRect();
+        const line = parseFloat(getComputedStyle(el).lineHeight) || 18;
+        return { text: el.textContent ?? '', fits: widest <= r.width + 0.5, lines: Math.round(r.height / line), overflow: el.scrollWidth - el.clientWidth };
+    });
+}
+
+for (const touch of [true, false]) {
+    test.describe(`More, German, 360 × 640 ${touch ? 'by touch' : 'with a mouse'}: Undo | Redo`, () => {
+        test.use({ viewport: { width: 360, height: 640 }, hasTouch: touch, isMobile: touch });
+        test('neither "Rückgängig" nor "Wiederholen" breaks inside the word, the tiles keep 44 px', async ({ page }) => {
+            await openApp(page);
+            await createFirstPerson(page, 'Jan', 'Novak');
+            await page.evaluate(() => window.Strom.UI.setLanguage('de' as never));
+            await page.locator('#bb-view-more').click();
+            const sheet = page.locator('.bottom-sheet-menu');
+            await expect(sheet.locator('#sheet-redo .bottom-sheet-label')).toHaveText('↷ Wiederholen');
+            // With a mouse the shortcut chips stand in the tiles too.
+            await expect(sheet.locator('#sheet-redo .menu-kbd')).toBeVisible({ visible: !touch });
+            for (const id of ['#sheet-undo', '#sheet-redo']) {
+                const tile = sheet.locator(id);
+                const m = await tileWordsFit(tile);
+                expect(m.fits, `${m.text}: a word broken inside`).toBe(true);
+                expect(m.lines).toBeLessThanOrEqual(2);
+                expect(m.overflow).toBeLessThanOrEqual(0);
+                const box = (await tile.boundingBox())!;
+                expect(box.height).toBeGreaterThanOrEqual(44);
+                expect(box.height).toBeLessThanOrEqual(48);
+            }
+            const items = sheet.locator(':scope > .bottom-sheet-items');
+            expect(await items.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+        });
+    });
+}
 
 test('the Tree row opens the tree-actions sheet: name, summary, the groups of the one list as 48px rows', async ({ page }) => {
     await openApp(page);
@@ -322,17 +475,16 @@ test('the Tree row opens the tree-actions sheet: name, summary, the groups of th
     await expect(sheet.locator('.tree-actions-summary')).toContainText('edited');
 
     // Menu 1020 §3.1: no Export, Save to file nor Send changes here (one level up / the manager's ⋯);
-    // the structure actions fold under "Change structure ⌄"; Manage trees… last.
+    // the structure actions are one row, Change structure…; Manage trees… last.
     await expect(sheet.locator('.bottom-sheet-section')).toHaveText(TREE_SHEET_HEADERS);
     // Sentence case as in design 3d (not the uppercase labels of other sheets).
     expect(await sheet.locator('.bottom-sheet-section').first().evaluate(el => getComputedStyle(el).textTransform)).toBe('none');
     await expect(sheet.locator('[data-action="defaultPerson"] .tree-actions-value')).toHaveText('First person');
     const keys = () => sheet.locator('.tree-actions-row:visible').evaluateAll(els => els.map(el => (el as HTMLElement).dataset.action));
     expect(await keys()).toEqual(TREE_SHEET_KEYS);
-    await openTreeStructure(page, sheet);
-    expect(await keys()).toEqual([...TREE_SHEET_KEYS.slice(0, TREE_SHEET_KEYS.indexOf('structure') + 1),
-        'makeTree', 'mergeView', 'splitFamilies', 'split', 'mergeInto', 'duplicate',
-        ...TREE_SHEET_KEYS.slice(TREE_SHEET_KEYS.indexOf('structure') + 1)]);
+    // Spec 139 §1: one row leading on (›) to the Change structure… dialog.
+    await expect(sheet.locator('[data-action="structure"]')).toContainText('Change structure…');
+    await expect(sheet.locator('[data-action="structure"] .tree-actions-chevron')).toHaveText('›');
     for (const box of await sheet.locator('.tree-actions-row:visible').evaluateAll(els => els.map(el => el.getBoundingClientRect().height))) {
         expect(Math.round(box)).toBeGreaterThanOrEqual(48); // subpixel layout
     }
@@ -362,10 +514,10 @@ test('the tree manager on a phone: ⋯ opens the sheet over it; another tree has
     await page.evaluate(() => window.Strom.UI.showTreeManagerDialog());
     const manager = page.locator('#tree-manager-modal');
 
-    // The open tree's row: a label instead of Open; Close gives way to × and the drag.
+    // The open tree's row: its chip at the name, no Open (spec 139 §7.2); Close gives way to × and the drag.
     const active = manager.locator('.tree-manager-item.active');
-    await expect(active.locator('.tree-opened-label')).toBeVisible();
-    await expect(active.locator('.tree-open-btn')).toBeHidden();
+    await expect(active.locator('.active-badge')).toBeVisible();
+    await expect(active.locator('.tree-open-btn')).toHaveCount(0);
     await expect(manager.locator('.tree-manager-footer [data-dismiss]')).toBeHidden();
     const more = (await active.locator('.tree-row-menu-btn').boundingBox())!;
     expect(more.width).toBeGreaterThanOrEqual(44);
@@ -391,6 +543,37 @@ test('the tree manager on a phone: ⋯ opens the sheet over it; another tree has
     await expect(manager).toHaveClass(/active/);
 });
 
+// Spec 139 §10.1–10.2: a phone's row has Open and ⋯ only (44 px, ⋯ 48 wide); the ⋯ sheet starts with
+// Change structure… and Export…, Delete tree… last.
+test('the tree manager on a phone: Open and ⋯ 44 px, the sheet starts with Change structure… and Export…', async ({ page }) => {
+    await openApp(page);
+    await createFirstPerson(page, 'Vojtěch', 'Jesenský');
+    await page.evaluate(() => window.Strom.DataManager.importAsNewTree({ persons: {}, partnerships: {} } as never, 'Jesenští'));
+    await page.evaluate(() => window.Strom.UI.showTreeManagerDialog());
+    const manager = page.locator('#tree-manager-modal');
+    const other = manager.locator('.tree-manager-item:not(.active)').first();
+    await expect(other.locator('[data-row-action="structure"]')).toBeHidden();
+    await expect(other.locator('[data-row-action="export"]')).toBeHidden();
+    const open = (await other.locator('.tree-open-btn').boundingBox())!;
+    const more = (await other.locator('.tree-row-menu-btn').boundingBox())!;
+    expect(open.height).toBeGreaterThanOrEqual(44);
+    expect(more.height).toBeGreaterThanOrEqual(44);
+    expect(more.width).toBeGreaterThanOrEqual(48);
+    // One column: Open under the facts.
+    const info = (await other.locator('.tree-manager-item-info').boundingBox())!;
+    expect(open.y).toBeGreaterThanOrEqual(info.y + info.height - 1);
+    expect(await other.locator('.tree-manager-item-stats-row').evaluate(el => getComputedStyle(el).fontSize)).toBe('13.5px');
+
+    await other.locator('.tree-row-menu-btn').tap();
+    const sheet = page.locator('.bottom-sheet-tree-actions');
+    await expect(sheet).toBeVisible();
+    const rows = sheet.locator('.tree-actions-list [data-action]');
+    expect((await rows.evaluateAll(els => els.map(el => (el as HTMLElement).dataset.action))).slice(0, 2)).toEqual(['structure', 'export']);
+    await expect(rows.nth(0)).toContainText('Change structure…');
+    await expect(rows.nth(1)).toContainText('Export…');
+    await expect(rows.last()).toHaveAttribute('data-action', 'delete');
+});
+
 // The top bar ⋯ opening the same "More" sheet: toolbar-responsive.spec.ts
 // (the mobile ⋯ stays ghost … when its sheet is open).
 
@@ -398,7 +581,7 @@ test('bottom-bar tabs, the FAB and sheet rows meet the 44px touch target', async
     await openApp(page);
     await createFirstPerson(page, 'Jan', 'Novak');
 
-    for (const sel of ['#bb-view-family', '#bb-view-descendants', '#bb-view-timeline', '#bb-view-more']) {
+    for (const sel of ['#bb-view-family', '#bb-view-descendants', '#bb-view-table', '#bb-view-more']) {
         const box = (await page.locator(sel).boundingBox())!;
         expect(box.height, `${sel} height`).toBeGreaterThanOrEqual(44);
     }

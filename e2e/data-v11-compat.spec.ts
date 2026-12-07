@@ -43,8 +43,8 @@ test('a 3.8.1 (v10) JSON tree imports with everything kept and is stored as the 
     await openApp(page);
     await page.locator('#file-input').setInputFiles({ name: 'strom-381.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(v10Tree())) });
 
-    // An older format is no warning (no "Validation failed"): straight to the import, images along (the setting).
-    await expect(page.locator('#validation-modal')).not.toHaveClass(/active/);
+    // An older format is no warning (no "The file cannot be imported"): straight to the import, images along (the setting).
+    await expect(page.locator('#file-check-modal')).not.toHaveClass(/active/);
 
     const dialog = page.locator('#import-tree-modal');
     await expect(dialog).toBeVisible();
@@ -55,17 +55,20 @@ test('a 3.8.1 (v10) JSON tree imports with everything kept and is stored as the 
     const stored = await page.evaluate(async () => {
         const id = window.Strom.TreeManager.getActiveTreeId()!;
         const d = await window.Strom.TreeManager.getTreeData(id);
-        const p1 = d!.persons['p1' as never] as { photo?: string; events?: unknown[]; attachments?: unknown[]; birthSourceIds?: string[] };
+        const p1 = d!.persons['p1' as never] as { photo?: string; events?: unknown[]; birthSourceIds?: string[] };
+        // Since data v24 the tree's files are records of `media`, each with its places.
+        const p1Files = Object.values(d!.media ?? {}).filter(a => a.places.some(pl => 'personId' in pl && pl.personId === 'p1'));
         const u1 = d!.partnerships['u1' as never] as { events?: unknown[]; sourceIds?: string[] };
         return {
             version: d!.version, persons: Object.keys(d!.persons).length, partnerships: Object.keys(d!.partnerships).length,
-            photo: !!p1.photo, events: p1.events?.length, attachments: p1.attachments?.length, birthSources: p1.birthSourceIds,
+            photo: !!p1.photo, events: p1.events?.length, attachments: p1Files.length,
+            attachmentSources: p1Files.flatMap(a => a.places.flatMap(pl => 'sourceId' in pl ? [pl.sourceId] : [])), birthSources: p1.birthSourceIds,
             coupleEvents: u1.events?.length, coupleSources: u1.sourceIds,
             excerpts: d!.sources?.s1?.excerpts?.length, transcript: d!.sources?.s1?.transcript,
         };
     });
     expect(stored).toEqual({
-        version: 14, persons: 3, partnerships: 1, photo: true, events: 1, attachments: 1, birthSources: ['s1'],
+        version: 28, persons: 3, partnerships: 1, photo: true, events: 1, attachments: 1, attachmentSources: ['s1'], birthSources: ['s1'],
         coupleEvents: 1, coupleSources: ['s1'], excerpts: 1, transcript: 'Jan a Marie oddani',
     });
     await expect(page.locator('.person-card').first()).toBeVisible();
@@ -80,7 +83,7 @@ test('newer data embedded in an HTML file opens read-only, its import disabled',
 
     const modal = page.locator('#newer-version-viewmode-modal');
     await expect(modal).toBeVisible();
-    await expect(modal.locator('#viewmode-your-version')).toHaveText('14');
+    await expect(modal.locator('#viewmode-your-version')).toHaveText('28');
     await expect(modal.locator('#viewmode-data-version')).toHaveText('99');
     await modal.getByRole('button', { name: 'View only (read-only)' }).click();
 
@@ -99,7 +102,7 @@ test('newer data embedded in an HTML file opens read-only, its import disabled',
 
 test('a browser database left by a newer app: this build still starts, opens it as it is and keeps the trees', async ({ page }) => {
     await openApp(page);
-    await page.getByRole('button', { name: 'Try a sample tree' }).click();
+    await page.getByRole('button', { name: 'Try the small sample' }).click();
     await expect(page.locator('.person-card').first()).toBeVisible();
     // A newer build upgrades the database (as 3.9 did to one of 3.8.1): this
     // tab's connection closes, and the reload opens it with a lower version.
@@ -119,7 +122,7 @@ test('a browser database left by a newer app: this build still starts, opens it 
 
 test('3.9 keeps the browser database at version 5: an older build (3.8.x, an older exported file) still opens it', async ({ page }) => {
     await openApp(page);
-    await page.getByRole('button', { name: 'Try a sample tree' }).click();
+    await page.getByRole('button', { name: 'Try the small sample' }).click();
     await expect(page.locator('.person-card').first()).toBeVisible();
     const dbs = await page.evaluate(async () => (await indexedDB.databases()).map(d => ({ name: d.name, version: d.version })));
     expect(dbs).toContainEqual({ name: 'strom-db', version: 5 });

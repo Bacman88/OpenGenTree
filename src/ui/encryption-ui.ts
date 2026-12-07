@@ -3,6 +3,13 @@
  * see src/ui/module.ts for the composition pattern.
  */
 
+import { runBusy, isBusy, busyStep } from './busy.js';
+import { imagesToAwait } from '../image-loads.js';
+import { imagesBeforeOutput } from './output-images.js';
+import { confirmMemoryForOutput } from './memory-limit-ui.js';
+import { holdLeave } from './busy-leave.js';
+import { releaseImageUrls } from '../image-src.js';
+import { allMedia, hasTreeMedia, mediaSourceIds } from '../media.js';
 import { DataManager, auditPersonName, storedTreeForExport } from '../data.js';
 import { TreeManager } from '../tree-manager.js';
 import { TreeRenderer } from '../renderer.js';
@@ -18,11 +25,12 @@ import {
     RelationContext,
     StromData,
     TreeId,
-    LAST_FOCUSED,
     LastFocusedMarker
 } from '../types.js';
-import { strings } from '../strings.js';
-import { PrivacyMode, ContentOptions, ContentPreset, CONTENT_PRESETS, matchContentPreset, applyContentOptions, applyLivingPrivacy } from '../privacy.js';
+import { LAST_FOCUSED } from '../model-values.js';
+import { strings, getCurrentLanguage } from '../strings.js';
+import { PrivacyMode, ContentOptions, ContentPreset, CONTENT_PRESETS, matchContentPreset, applyContentOptions, applyLivingPrivacy, countLivingPersons, inferBirthUpperBounds, isLivingPerson } from '../privacy.js';
+import { privacyBlockHtml, bindPrivacyBlock, privacyBlockMode, type PrivacyOrigin } from './privacy-block.js';
 import { totalPhotoBytes } from '../photo.js';
 import { totalAttachmentBytes, totalExcerptBytes } from '../attachments.js';
 import { parseGedcom, convertToStrom, GedcomConversionResult } from '../ged-parser.js';
@@ -38,12 +46,16 @@ import {
 import { PersonPicker } from '../person-picker.js';
 import { AppExporter } from '../export.js';
 import { SettingsManager } from '../settings.js';
-import { ThemeMode, LanguageSetting, AppMode, AuditLog, PERSON_CITATION_FIELDS } from '../types.js';
-import { CryptoSession, isEncrypted, encrypt, decrypt, EncryptedData } from '../crypto.js';
+import { ThemeMode, LanguageSetting, AppMode, AuditLog } from '../types.js';
+import { PERSON_CITATION_FIELDS } from '../model-values.js';
+import { CryptoSession, isEncrypted, encrypt, decrypt, EncryptedData, isCryptoAvailable } from '../crypto.js';
+import { cryptoErrorText, cryptoFailureText, resetPasswordError, requireCrypto } from '../crypto-errors.js';
 import { validateTreeData, ValidationResult as TreeValidationResult, ValidationIssue } from '../validation.js';
 import * as CrossTree from '../cross-tree.js';
 import { AuditLogManager } from '../audit-log.js';
 import { uiModule } from './module.js';
+import { overviewChanged } from '../windows/overview-window.js';
+import { watchStorageNotices } from './notice-place.js';
 
 /** A button on a storage notice. */
 interface NoticeAction { label: string; run: () => void; /** A quiet text link instead of a button. */ link?: boolean }
@@ -53,22 +65,64 @@ export type ExportFormat = 'json' | 'html' | 'gedcom' | 'csv' | 'all';
 
 /** The dialog is the narrowed full backup (button says "Save to file"). */
 let exportQuick = false;
+/** Which export the dialog is for: GEDCOM keeps the deceased's sources under a privacy mode (spec 066 §4). */
+let exportFormat: ExportFormat = 'json';
 /** The export takes every tree (only the current one is measured; the others may hold sources). */
 let exportAllTrees = false;
+/** The one tree the dialog exports (null: the open one, or every tree). */
+let exportTreeIdFor: TreeId | null = null;
 /**
  * The one tree exported when it is not the open one (the tree manager's export
  * of another tree): the estimate and the privacy note are its own, read from
  * storage. `data` stays null until it is read; null id: the open tree.
  */
-let exportOtherTree: { id: TreeId; data: StromData | null } | null = null;
+let exportOtherTree: { id: TreeId; data: StromData | null; read?: boolean } | null = null;
 /** The encryption block while taken out of the dialog (GEDCOM, CSV). */
 let detachedEncryptBlock: HTMLElement | null = null;
+/**
+ * The protection of the living the dialog shows (spec 151 §2): preset by the
+ * format (JSON Full data, an output that leaves the tree the Settings' mode)
+ * until it is changed by hand (`exportPrivacyTouched`); then a switch of the
+ * format leaves it as chosen.
+ */
+let exportPrivacyMode: PrivacyMode = 'full';
+let exportPrivacyTouched = false;
+/** The exported people (a view, a person's family tree, a list); null: the whole tree. */
+let exportScopeIds: ReadonlySet<string> | null = null;
+
+/** JSON (a backup, a view, a person, a list, every tree): an output for oneself (spec 151 B1). */
+function isSelfFormat(format: ExportFormat): boolean {
+    return format === 'json' || format === 'all';
+}
+
+/** The mode a format starts with (spec 151 §2): JSON Full data, the rest the Settings' default. */
+export function exportPresetPrivacy(format: ExportFormat): { mode: PrivacyMode; origin: PrivacyOrigin } {
+    return isSelfFormat(format) ? { mode: 'full', origin: null } : { mode: SettingsManager.getOutputPrivacy(), origin: 'settings' };
+}
+
+/**
+ * The living people of what the dialog exports (B2), counted once per opening:
+ * the tree, or the people of the scope; null while unknown (every tree, or
+ * another tree not read yet) — the block is shown then.
+ */
+export function exportLivingCount(data: StromData | null, allTrees: boolean, scope: ReadonlySet<string> | null): number | null {
+    if (allTrees || !data) return null;
+    if (!scope) return countLivingPersons(data);
+    const year = new Date().getFullYear();
+    const bounds = inferBirthUpperBounds(data);
+    let n = 0;
+    for (const id of scope) {
+        const p = data.persons[id as PersonId];
+        if (p && !p.isPlaceholder && isLivingPerson(p, year, bounds)) n++;
+    }
+    return n;
+}
 
 /** The tree holds anything a privacy mode leaves out of an export: sources, citations, attachments. */
 function hasSourcesOrAttachments(data: StromData): boolean {
     if (Object.keys(data.sources ?? {}).length > 0) return true;
-    return Object.values(data.persons).some(p => (p.attachments?.length ?? 0) > 0
-        || PERSON_CITATION_FIELDS.some(f => (p[f]?.length ?? 0) > 0));
+    if (hasTreeMedia(data)) return true;
+    return Object.values(data.persons).some(p => PERSON_CITATION_FIELDS.some(f => (p[f]?.length ?? 0) > 0));
 }
 
 export const encryptionUiMethods = uiModule({
@@ -103,12 +157,9 @@ export const encryptionUiMethods = uiModule({
             return;
         }
 
-        // Clear fields
+        // Clear fields (outside a secure context the notice shows at once)
         input.value = '';
-        if (error) {
-            error.style.display = 'none';
-            error.textContent = '';
-        }
+        resetPasswordError(error);
 
         // Set callback for password verification - callback manages dialog
         this.passwordPromptCallback = async (password: string) => {
@@ -125,9 +176,9 @@ export const encryptionUiMethods = uiModule({
      */
     async tryDisableEncryption(password: string): Promise<void> {
         const error = document.getElementById('password-prompt-error');
-        const showWrongPassword = () => {
+        const showFailure = (text: string) => {
             if (error) {
-                error.textContent = strings.encryption.wrongPassword;
+                error.textContent = text;
                 error.style.display = 'block';
             }
             // Clear input for retry
@@ -150,20 +201,24 @@ export const encryptionUiMethods = uiModule({
         if (probe) {
             try {
                 await decrypt(probe, password);
-            } catch {
-                showWrongPassword();
+                // Password verified - unlock session to decrypt data
+                const salt = new Uint8Array(atob(probe.salt).split('').map(c => c.charCodeAt(0)));
+                await CryptoSession.unlock(password, salt);
+            } catch (err) {
+                // Only an AES-GCM refusal is a wrong password (GitHub #13).
+                showFailure(cryptoErrorText(err));
                 return;
             }
-            // Password verified - unlock session to decrypt data
-            const salt = new Uint8Array(atob(probe.salt).split('').map(c => c.charCodeAt(0)));
-            await CryptoSession.unlock(password, salt);
         }
 
-        // Close dialog first: from here on failures are not a password issue.
-        document.getElementById('password-prompt-modal')?.classList.remove('active');
+        // From here on failures are not a password issue. The dialog stays while the trees are
+        // decrypted (§1: its OK working, above the footer which tree of how many), then goes.
         this.passwordPromptCallback = null;
         this.passwordPromptCallbackManagesDialog = false;
         this.passwordPromptOnCancel = null;
+        const ok = document.querySelector<HTMLElement>('#password-prompt-form button[type="submit"]');
+        const line = ok && isBusy(ok) ? busyStep(ok, strings.busy.decrypting) : null;
+        const release = holdLeave('export');
 
         try {
             // Disable encryption setting FIRST (so saves will be unencrypted)
@@ -171,7 +226,9 @@ export const encryptionUiMethods = uiModule({
 
             // Re-save all trees to decrypt them
             const trees = TreeManager.getTrees();
+            let k = 0;
             for (const tree of trees) {
+                line?.set(strings.busy.decryptingK(++k, trees.length));
                 const data = await TreeManager.getTreeData(tree.id as TreeId);
                 if (data) {
                     TreeManager.saveTreeData(tree.id as TreeId, data, { asStored: true });
@@ -191,8 +248,13 @@ export const encryptionUiMethods = uiModule({
             this.updateEncryptionStatus();
             this.showToast(strings.errors.saveFailed, 6000);
         } finally {
+            line?.clear();
+            release();
+            document.getElementById('password-prompt-modal')?.classList.remove('active');
             // Now lock the session
             CryptoSession.lock();
+            // No image read with the key stays at hand.
+            releaseImageUrls();
         }
     },
 
@@ -224,13 +286,10 @@ export const encryptionUiMethods = uiModule({
 
         if (!modal || !input || !confirm) return;
 
-        // Clear fields
+        // Clear fields (outside a secure context the notice shows at once)
         input.value = '';
         confirm.value = '';
-        if (error) {
-            error.style.display = 'none';
-            error.textContent = '';
-        }
+        resetPasswordError(error);
 
         modal.classList.add('active');
         input.focus();
@@ -272,6 +331,9 @@ export const encryptionUiMethods = uiModule({
         const password = input.value;
         const confirmPassword = confirm.value;
 
+        // No Web Crypto at this address: no password can help (GitHub #13).
+        if (!requireCrypto(error)) return;
+
         // Validate password
         if (password.length < 6) {
             if (error) {
@@ -289,6 +351,17 @@ export const encryptionUiMethods = uiModule({
             return;
         }
 
+        // The dialog's Save carries the encrypting (§1): "Encrypting…", above the footer which tree of how many.
+        const btn = document.querySelector<HTMLElement>('#password-setup-form button[type="submit"]');
+        if (btn && isBusy(btn)) return;
+        if (!btn) { await this.encryptAllTrees(password, error, null); return; }
+        await runBusy(btn, () => this.encryptAllTrees(password, error, btn), { label: strings.busy.encrypting, kind: 'local' });
+    },
+
+    /** The trees encrypted with a new password (see confirmPasswordSetup); `btn`: the line of k of n above its footer. */
+    async encryptAllTrees(password: string, error: HTMLElement | null, btn: HTMLElement | null): Promise<void> {
+        const line = btn ? busyStep(btn, strings.busy.encrypting) : null;
+        const release = holdLeave('export');
         try {
             // Unlock session with new password
             await CryptoSession.unlock(password);
@@ -298,7 +371,9 @@ export const encryptionUiMethods = uiModule({
 
             // Re-save all trees to encrypt them immediately
             const trees = TreeManager.getTrees();
+            let k = 0;
             for (const tree of trees) {
+                line?.set(strings.busy.encryptingK(++k, trees.length));
                 const data = await TreeManager.getTreeData(tree.id as TreeId);
                 if (data) {
                     TreeManager.saveTreeData(tree.id as TreeId, data, { asStored: true });
@@ -318,9 +393,12 @@ export const encryptionUiMethods = uiModule({
             if (failed > 0) this.showToast(strings.storageSafety.reencodeFailed(failed), 6000);
         } catch (err) {
             if (error) {
-                error.textContent = strings.encryption.decryptionFailed;
+                error.textContent = cryptoErrorText(err, 'encrypt');
                 error.style.display = 'block';
             }
+        } finally {
+            line?.clear();
+            release();
         }
     },
 
@@ -338,12 +416,9 @@ export const encryptionUiMethods = uiModule({
 
         if (!modal || !input) return;
 
-        // Clear fields
+        // Clear fields (outside a secure context the notice shows at once)
         input.value = '';
-        if (error) {
-            error.style.display = 'none';
-            error.textContent = '';
-        }
+        resetPasswordError(error);
 
         modal.classList.add('active');
         input.focus();
@@ -361,12 +436,25 @@ export const encryptionUiMethods = uiModule({
      * Submit password from prompt dialog
      */
     async submitPasswordPrompt(): Promise<void> {
+        // The one working state on OK (C10): "Unlocking…" while the key is derived and the data read;
+        // a second OK or Enter meanwhile does nothing.
+        const ok = document.querySelector<HTMLElement>('#password-prompt-form button[type="submit"]');
+        if (!ok) { await this.submitPasswordPromptNow(); return; }
+        if (isBusy(ok)) return;
+        await runBusy(ok, () => this.submitPasswordPromptNow(), { label: strings.busy.unlocking });
+    },
+
+    async submitPasswordPromptNow(): Promise<void> {
         const input = document.getElementById('password-prompt-input') as HTMLInputElement;
         const error = document.getElementById('password-prompt-error');
 
         if (!input || !this.passwordPromptCallback) return;
 
         const password = input.value;
+
+        // Every prompt here ends in Web Crypto: without it (an insecure
+        // address) say so instead of judging the password (GitHub #13).
+        if (!requireCrypto(error)) return;
 
         if (!password) {
             if (error) {
@@ -395,10 +483,10 @@ export const encryptionUiMethods = uiModule({
                 this.pendingEncryptedData = null;
                 this.passwordPromptOnCancel = null;
                 callback(password);
-            } catch {
-                // Wrong password
+            } catch (err) {
+                // Wrong password, or another failure said as what it is
                 if (error) {
-                    error.textContent = strings.encryption.wrongPassword;
+                    error.textContent = cryptoErrorText(err);
                     error.style.display = 'block';
                 }
                 input.select();
@@ -502,16 +590,13 @@ export const encryptionUiMethods = uiModule({
         if (!modal || !input) return;
 
         input.value = '';
-        if (error) {
-            error.style.display = 'none';
-            error.textContent = '';
-        }
+        resetPasswordError(error);
         this.pendingEncryptedData = null;
         this.passwordPromptCallback = async (password: string) => {
-            const ok = await DataManager.decryptEmbeddedData(password);
-            if (!ok) {
+            const result = await DataManager.decryptEmbeddedData(password);
+            if (result !== 'ok') {
                 if (error) {
-                    error.textContent = strings.encryption.wrongPassword;
+                    error.textContent = cryptoFailureText(result);
                     error.style.display = 'block';
                 }
                 input.select();
@@ -566,6 +651,8 @@ export const encryptionUiMethods = uiModule({
         close.addEventListener('click', () => el.remove());
         el.appendChild(close);
         document.body.appendChild(el);
+        // In the Table view it stands below the table's controls (P1a).
+        watchStorageNotices();
         requestAnimationFrame(() => el.classList.add('show'));
     },
 
@@ -616,7 +703,11 @@ export const encryptionUiMethods = uiModule({
             this.hideContextMenu();
             this.hideBottomSheet();
         }
-        if (locked !== was) this.refreshUndoRedoToolbar();
+        if (locked !== was) {
+            this.refreshUndoRedoToolbar();
+            // An overview in its own window says the tree is locked, or draws it again once it is not (spec 079 §3.6).
+            overviewChanged();
+        }
     },
 
     /**
@@ -658,16 +749,13 @@ export const encryptionUiMethods = uiModule({
         };
 
         input.value = '';
-        if (error) {
-            error.style.display = 'none';
-            error.textContent = '';
-        }
+        resetPasswordError(error);
         this.pendingEncryptedData = null;
         this.passwordPromptCallback = async (password: string) => {
             const result = await TreeManager.recoverTreeWithPassword(treeId, password);
-            if (result === 'wrong-password') {
+            if (result === 'wrong-password' || result === 'unavailable' || result === 'error') {
                 if (error) {
-                    error.textContent = strings.encryption.wrongPassword;
+                    error.textContent = cryptoFailureText(result);
                     error.style.display = 'block';
                 }
                 input.select();
@@ -720,15 +808,70 @@ export const encryptionUiMethods = uiModule({
      * @param callback Called with password (or null for no password) when user confirms
      * @param includeAuditLogOption Show audit log checkbox (only for full backup / Export All)
      */
-    /** Current value of the export dialog's privacy-mode selector. */
+    /** The protection of the living the export dialog has (its block's choice, spec 151 §2). */
     readExportPrivacyMode(): PrivacyMode {
-        const sel = document.getElementById('export-privacy-mode') as HTMLSelectElement | null;
-        const v = sel?.value;
-        return (v === 'initials' || v === 'anonymous' || v === 'minimal') ? v : 'full';
+        // GEDCOM "Back to {prog}": everyone's full data.
+        const override = this.exportGedcomPrivacyOverride();
+        if (override) return override;
+        const host = document.getElementById('export-privacy-section');
+        // No living people (the block is one sentence): the preset stays, nothing is filtered anyway.
+        return (host ? privacyBlockMode(host) : null) ?? exportPrivacyMode;
+    },
+
+    /**
+     * Draw the block "Protecting living people" of the export dialog (spec 151
+     * §2): the format's preset, where it came from, the sentence; JSON at Full
+     * data says it is an output for oneself (K3.1). Without living people one
+     * sentence (B2), and no K3.1 either.
+     */
+    renderExportPrivacyBlock(): void {
+        const host = document.getElementById('export-privacy-section');
+        if (!host) return;
+        const living = exportLivingCount(this.exportMeasuredData(), exportAllTrees, exportScopeIds);
+        const preset = exportPresetPrivacy(exportFormat);
+        const origin: PrivacyOrigin = exportPrivacyTouched ? null : preset.origin;
+        host.innerHTML = privacyBlockHtml({
+            name: 'export-privacy', mode: exportPrivacyMode, origin, heading: 'field', living: living ?? 1, noCount: living === null,
+        });
+        // Another tree not read yet: drawn again once its living people are known.
+        host.toggleAttribute('data-pending', !!exportOtherTree && !exportOtherTree.read);
+        this.syncExportSelfLine();
+        bindPrivacyBlock(host, (mode) => {
+            exportPrivacyMode = mode;
+            exportPrivacyTouched = true;
+            // Chosen by hand: no longer "default from Settings".
+            host.querySelector('.pv-origin')?.remove();
+            this.syncExportSelfLine();
+            this.syncExportPrivacyEffects();
+        });
+    },
+
+    /** JSON at Full data: the block's sentence is the one of an output for oneself (spec 151 §11, K3.1). */
+    syncExportSelfLine(): void {
+        const desc = document.querySelector<HTMLElement>('#export-privacy-section .pv-desc');
+        if (!desc) return;
+        const self = isSelfFormat(exportFormat) && this.readExportPrivacyMode() === 'full';
+        desc.classList.toggle('pv-self', self);
+        if (self) desc.textContent = strings.privacy.selfOnly;
+    },
+
+    /**
+     * Another format in the open dialog (spec 151 §2): the preset follows it
+     * (JSON Full data, out the Settings' mode) unless the mode was chosen by
+     * hand.
+     */
+    switchExportPrivacyFormat(format: ExportFormat): void {
+        exportFormat = format;
+        if (!exportPrivacyTouched) exportPrivacyMode = exportPresetPrivacy(format).mode;
+        this.renderExportPrivacyBlock();
+        this.syncExportPrivacyEffects();
     },
 
     /** The four export-content checkboxes as a ContentOptions object. */
     readExportContentOptions(): ContentOptions {
+        // GEDCOM "Back to {prog}": its own content, the Content section hidden.
+        const override = this.exportGedcomContentOverride();
+        if (override) return override;
         const on = (id: string) => (document.getElementById(id) as HTMLInputElement | null)?.checked ?? true;
         return {
             photos: on('export-content-photos'),
@@ -737,7 +880,59 @@ export const encryptionUiMethods = uiModule({
             sources: on('export-content-sources'),
             // Source images, when the tree has images from its research (chosen apart from attachments).
             ...this.exportSourceImagesOption(exportQuick),
+            // The HTML: the houses' locations (spec 145 T10); one hidden by hand never goes out.
+            ...(exportFormat === 'html' && !exportQuick ? { houseLocations: this.exportHouseLocationOn() } : {}),
         };
+    },
+
+    /** The export's switch "House locations and maps" (spec 145 T10): on unless switched off (from Settings). */
+    exportHouseLocationOn(): boolean {
+        const b = document.querySelector<HTMLElement>('#export-house-location .osw');
+        return b ? b.getAttribute('aria-checked') !== 'false' : SettingsManager.isOutputHouseLocation();
+    },
+
+    /** Flip the export's switch "House locations and maps". */
+    toggleExportHouseLocation(): void {
+        const b = document.querySelector<HTMLElement>('#export-house-location .osw');
+        if (b) b.setAttribute('aria-checked', String(b.getAttribute('aria-checked') === 'false'));
+    },
+
+    /**
+     * The switch at the dialog's opening (spec 145 T10): for the HTML only, from Settings → Data; shown for a tree
+     * with a house whose location may go out (all trees or another tree: shown, not read here).
+     */
+    setupExportHouseLocation(format: ExportFormat, treeId: string | null, quick: boolean): void {
+        const row = document.getElementById('export-house-location');
+        if (!row) return;
+        const active = !treeId || treeId === TreeManager.getActiveTreeId();
+        const has = exportAllTrees || !active
+            || Object.values(DataManager.getData().houses ?? {}).some(h => !!h.location && !h.hideLocation);
+        row.hidden = quick || format !== 'html' || !has;
+        row.querySelector('.osw')?.setAttribute('aria-checked', String(SettingsManager.isOutputHouseLocation()));
+    },
+
+    /**
+     * Export → HTML's switch "Open in View mode" (spec 153 §7, K2.3): for the HTML only (not a quick save),
+     * off at every opening — a choice of this one file, never remembered.
+     */
+    setupExportViewMode(format: ExportFormat, quick: boolean): void {
+        const row = document.getElementById('export-view-mode');
+        if (!row) return;
+        row.hidden = quick || format !== 'html';
+        row.querySelector('.osw')?.setAttribute('aria-checked', 'false');
+    },
+
+    /** Flip the export's switch "Open in View mode". */
+    toggleExportViewMode(): void {
+        const b = document.querySelector<HTMLElement>('#export-view-mode .osw');
+        if (b) b.setAttribute('aria-checked', String(b.getAttribute('aria-checked') !== 'true'));
+    },
+
+    /** The HTML file opens in View mode: the switch shown and on. */
+    readExportViewMode(): boolean {
+        if (exportFormat !== 'html' || exportQuick) return false;
+        const row = document.getElementById('export-view-mode');
+        return !!row && !row.hidden && row.querySelector('.osw')?.getAttribute('aria-checked') === 'true';
     },
 
     /** UTF-8 byte length of a string (data URLs are ASCII, notes may not be). */
@@ -763,11 +958,12 @@ export const encryptionUiMethods = uiModule({
                 if (ev.sourceIds) sourcesSlice.push(ev.sourceIds);
                 for (const part of ev.participants ?? []) if (part.note) notesSlice.push(part.note);
             }
-            for (const att of person.attachments ?? []) if (att.sourceId) sourcesSlice.push(att.sourceId);
         }
+        for (const att of allMedia(data)) for (const sid of mediaSourceIds(att)) sourcesSlice.push(sid);
         for (const partnership of Object.values(data.partnerships)) {
             if (partnership.note) notesSlice.push(partnership.note);
             if (partnership.sourceIds) sourcesSlice.push(partnership.sourceIds);
+            if (partnership.divorceSourceIds) sourcesSlice.push(partnership.divorceSourceIds);
             for (const ev of partnership.events ?? []) {
                 if (ev.note) notesSlice.push(ev.note);
                 if (ev.sourceIds) sourcesSlice.push(ev.sourceIds);
@@ -793,8 +989,8 @@ export const encryptionUiMethods = uiModule({
         if (!sizes || !el) return;
         const opts = this.readExportContentOptions();
         // Source images offered apart: attachments count without the file's excerpts, the choice adds its own.
-        // A privacy mode drops the sources, and their images with them.
-        const images = this.readExportPrivacyMode() === 'full' ? this.exportSourceImagesBytes() : null;
+        // A privacy mode drops the living's sources only: the deceased keep theirs and their images (spec 151 §12).
+        const images = this.exportSourceImagesBytes();
         const total = sizes.base
             + (opts.photos ? sizes.photos : 0)
             + (opts.attachments ? sizes.attachments - (images ? sizes.excerpts : 0) : 0)
@@ -840,47 +1036,30 @@ export const encryptionUiMethods = uiModule({
         }
         this.updateExportSizeEstimate();
         this.syncExportPresetHighlight();
+        this.syncExportSourcesWarning();
+    },
+
+    /** The tree the export dialog measures: the exported one (null while another tree is read). */
+    exportMeasuredData(): StromData | null {
+        return exportOtherTree ? exportOtherTree.data : DataManager.getData();
     },
 
     /**
-     * The privacy choice changed (or the dialog opened). Any mode but Full data
-     * drops the source catalog, every citation and every attachment, for the
-     * deceased too (applyLivingPrivacy). When the tree has any, say so under
-     * the choice and in Content, dim the two checkboxes (and source images)
-     * they would otherwise light, and size the estimate on the filtered tree.
+     * The privacy choice changed (or the dialog opened): the estimate on what
+     * remains. Every mode keeps the deceased's sources, citations and
+     * attachments (spec 151 §12, K1.4), so the content's choices stay as they
+     * are; the block's sentence says the deceased stay whole.
      */
     syncExportPrivacyEffects(): void {
         const mode = this.readExportPrivacyMode();
         // The exported tree: another than the open one is measured once it is read.
-        const data = exportOtherTree ? exportOtherTree.data : DataManager.getData();
+        const data = this.exportMeasuredData();
         const section = document.getElementById('export-content-section');
         const showContent = !!section && section.style.display !== 'none';
-        const drops = mode !== 'full' && showContent && (exportAllTrees || (!!data && hasSourcesOrAttachments(data)));
-        const p = strings.privacy;
-        const privacyNote = document.getElementById('export-privacy-drops');
-        if (privacyNote) {
-            privacyNote.textContent = drops ? p.dropsSources(p.modeFull) : '';
-            privacyNote.hidden = !drops;
-        }
-        const contentNote = document.getElementById('export-content-privacy-note');
-        if (contentNote) {
-            contentNote.textContent = drops ? p.dropsSourcesContent : '';
-            contentNote.hidden = !drops;
-        }
-        for (const id of ['export-content-attachments', 'export-content-sources']) {
-            const input = document.getElementById(id) as HTMLInputElement | null;
-            if (!input) continue;
-            // The ticks stay as chosen: Full data takes them again.
-            input.disabled = drops;
-            if (drops) input.setAttribute('aria-describedby', 'export-content-privacy-note');
-            else input.removeAttribute('aria-describedby');
-            input.closest('.content-check')?.classList.toggle('is-inert', drops);
-        }
-        const images = document.getElementById('export-source-images') as HTMLFieldSetElement | null;
-        if (images) images.disabled = drops;
         if (showContent && data) {
             // Per-category sizes computed here (open, privacy change); toggling never re-stringifies.
-            this.readExportContentSizes(mode === 'full' ? data : applyLivingPrivacy(data, mode));
+            this.readExportContentSizes(mode === 'full' ? data
+                : applyLivingPrivacy(data, mode, undefined, { keepDeceasedSources: true }));
             this.updateExportSizeEstimate();
         } else if (showContent) {
             // Another tree not read yet: no estimate rather than the open tree's.
@@ -888,6 +1067,9 @@ export const encryptionUiMethods = uiModule({
             const el = document.getElementById('export-content-size');
             if (el) el.textContent = '';
         }
+        // GEDCOM: the "Back" summary of the tree read, and what the choices leave out of its sources.
+        this.syncExportGedcomBack();
+        this.syncExportSourcesWarning();
     },
 
     /**
@@ -896,13 +1078,17 @@ export const encryptionUiMethods = uiModule({
      */
     async setExportMeasuredTree(treeId: TreeId | null): Promise<void> {
         const other = treeId && treeId !== DataManager.getCurrentTreeId() ? treeId : null;
-        const target = other ? { id: other, data: null as StromData | null } : null;
+        const target: typeof exportOtherTree = other ? { id: other, data: null } : null;
         exportOtherTree = target;
         if (!target) return;
         const data = await storedTreeForExport(target.id).catch(() => null);
         // A dialog opened meanwhile for another tree keeps its own.
         if (exportOtherTree !== target) return;
         target.data = data;
+        target.read = true;
+        // Its living people known now (B2): the block drawn again, the choice kept.
+        exportPrivacyMode = this.readExportPrivacyMode();
+        this.renderExportPrivacyBlock();
         this.syncExportPrivacyEffects();
     },
 
@@ -910,13 +1096,19 @@ export const encryptionUiMethods = uiModule({
     onExportContentChange(): void {
         this.updateExportSizeEstimate();
         this.syncExportPresetHighlight();
+        this.syncExportSourcesWarning();
     },
 
     showExportPasswordDialog(
         callback: (password: string | null) => void,
         includeAuditLogOption = false,
         options: {
-            defaultPrivacy?: PrivacyMode; passwordless?: boolean; content?: boolean;
+            passwordless?: boolean; content?: boolean;
+            /**
+             * The people exported when not the whole tree (a view, a person's
+             * family tree, a list): the living among them decide the block (B2).
+             */
+            scopeIds?: Iterable<string>;
             /** Which export: sets the title and the lead sentence. */
             format?: ExportFormat;
             /**
@@ -933,13 +1125,17 @@ export const encryptionUiMethods = uiModule({
             treeId?: TreeId;
             /** Every tree goes into the file (not only the current one). */
             allTrees?: boolean;
+            /** GEDCOM: what the file is for, preselected ("back" from the What next card). */
+            gedcomPurpose?: 'back' | 'share';
         } = {}
     ): void {
         this.exportPasswordCallback = callback;
         const quick = options.quick;
         exportQuick = !!quick;
         exportAllTrees = !!options.allTrees;
+        exportTreeIdFor = options.treeId ?? null;
         const format = options.format ?? 'json';
+        exportFormat = format;
         const e = strings.encryption;
 
         const title = document.getElementById('export-dialog-title');
@@ -949,9 +1145,11 @@ export const encryptionUiMethods = uiModule({
         const privacySection = document.getElementById('export-privacy-section');
         if (privacySection) privacySection.style.display = quick ? 'none' : '';
 
-        // Privacy mode selector: default per caller (share exports -> initials).
-        const privacySelect = document.getElementById('export-privacy-mode') as HTMLSelectElement | null;
-        if (privacySelect) privacySelect.value = options.defaultPrivacy ?? 'full';
+        // Protecting living people (spec 151 §2): JSON Full data for oneself, an output that
+        // leaves the tree the Settings' mode; the block is drawn once the measured tree is set below.
+        exportPrivacyTouched = false;
+        exportPrivacyMode = exportPresetPrivacy(format).mode;
+        exportScopeIds = options.scopeIds ? new Set(options.scopeIds) : null;
 
         // Encryption is an option, off by default; formats that cannot be
         // encrypted (GEDCOM, CSV) do not render it at all.
@@ -986,8 +1184,13 @@ export const encryptionUiMethods = uiModule({
         this.setupExportSourceImages(showContent ? options.treeId ?? null : null);
         // What the chosen privacy leaves out, and the estimate on what remains: the exported tree's.
         void this.setExportMeasuredTree(exportAllTrees ? null : options.treeId ?? null);
+        this.setupExportHouseLocation(format, options.treeId ?? null, !!quick);
+        this.setupExportViewMode(format, !!quick);
+        this.renderExportPrivacyBlock();
+        // GEDCOM: what the file is for (spec 066 §4); "Back" hides privacy and content.
+        this.setupExportGedcomPurpose(format === 'gedcom' && !quick, options.gedcomPurpose ?? 'share');
         this.syncExportPrivacyEffects();
-        if (showContent) this.syncExportPresetHighlight();
+        if (showContent && this.exportGedcomPurpose() !== 'back') this.syncExportPresetHighlight();
 
         const modal = document.getElementById('export-password-modal');
         const input = block.querySelector<HTMLInputElement>('#export-password-input');
@@ -1007,6 +1210,8 @@ export const encryptionUiMethods = uiModule({
             error.style.display = 'none';
             error.textContent = '';
         }
+        // A quick save starts with encryption on: the insecure-address notice at once.
+        if (quick) resetPasswordError(error);
 
         // Show audit log checkbox only for full backup (Export All) when audit logging is enabled
         const auditLogSection = document.getElementById('export-audit-log-section');
@@ -1069,8 +1274,11 @@ export const encryptionUiMethods = uiModule({
      */
     exportEncryptBlock(present: boolean): HTMLElement {
         const block = document.getElementById('export-encrypt-block') ?? detachedEncryptBlock!;
-        const buttons = document.querySelector('#export-password-modal .export-buttons');
-        if (present && !block.isConnected && buttons) buttons.before(block);
+        // Back to its place in the markup: before the images progress, inside the
+        // dialog's padded body (the buttons sit in the footer outside it).
+        const anchor = document.getElementById('export-images-progress')
+            ?? document.querySelector('#export-password-modal .export-buttons');
+        if (present && !block.isConnected && anchor) anchor.before(block);
         if (!present && block.isConnected) {
             block.remove();
             detachedEncryptBlock = block;
@@ -1096,6 +1304,9 @@ export const encryptionUiMethods = uiModule({
             if (input) input.value = '';
             if (confirm) confirm.value = '';
             if (error) error.style.display = 'none';
+        } else if (!isCryptoAvailable()) {
+            // Said before a password is typed: it cannot encrypt here (GitHub #13).
+            resetPasswordError(error);
         }
         const btn = document.getElementById('export-submit-btn');
         if (btn) {
@@ -1112,28 +1323,30 @@ export const encryptionUiMethods = uiModule({
         document.getElementById('export-content-edit')?.setAttribute('aria-expanded', 'true');
     },
 
-    /** The dialog's one button: encrypted when ticked, else a plain file. */
+    /**
+     * The dialog's one button: encrypted when ticked, else a plain file. The
+     * dialog stays while the file is made (2g): the button "Saving…", a line
+     * above the footer with what goes into it, leaving the page asks; it goes
+     * once the file is handed to the browser (its download / "Save as" shows
+     * it, a toast names the file). A failure stays in the dialog with "Try again".
+     */
     async confirmExport(): Promise<void> {
         // "All from the research": the rest loads first (the footer shows it); stopped, the dialog stays.
         if (!(await this.loadImagesBeforeExport())) return;
         const encrypt = (document.getElementById('export-encrypt-toggle') as HTMLInputElement | null)?.checked;
-        if (encrypt) this.confirmExportPassword();
-        else this.exportWithoutPassword();
+        if (encrypt) await this.confirmExportPassword();
+        else await this.exportWithoutPassword();
     },
 
-    exportWithoutPassword(): void {
+    async exportWithoutPassword(): Promise<void> {
         if (!this.exportPasswordCallback) return;
-
-        document.getElementById('export-password-modal')?.classList.remove('active');
-        this.clearDialogStack();
-        this.exportPasswordCallback(null);
-        this.exportPasswordCallback = null;
+        await this.runExportSave(null);
     },
 
     /**
      * Confirm export password and proceed with encrypted export
      */
-    confirmExportPassword(): void {
+    async confirmExportPassword(): Promise<void> {
         const input = document.getElementById('export-password-input') as HTMLInputElement;
         const confirm = document.getElementById('export-password-confirm') as HTMLInputElement;
         const error = document.getElementById('export-password-error');
@@ -1142,6 +1355,9 @@ export const encryptionUiMethods = uiModule({
 
         const password = input.value;
         const confirmPassword = confirm.value;
+
+        // No Web Crypto at this address: an encrypted file cannot be made (GitHub #13).
+        if (!requireCrypto(error)) return;
 
         // Password is required for encrypted export
         if (password.length < 6) {
@@ -1160,11 +1376,120 @@ export const encryptionUiMethods = uiModule({
             return;
         }
 
-        // Close dialog and call callback with password
-        document.getElementById('export-password-modal')?.classList.remove('active');
-        this.clearDialogStack();
-        this.exportPasswordCallback(password);
-        this.exportPasswordCallback = null;
+        await this.runExportSave(password);
+    },
+
+    /** What the file being made carries, for the line above the footer (2g): "Saving the backup… 2,400 people, 18 photos". */
+    exportSaveStep(): string {
+        const b = strings.busy;
+        const backup = exportFormat === 'json' || exportFormat === 'all' || exportQuick;
+        const lead = backup ? b.savingBackup : b.savingFile;
+        const fmt = (n: number): string => {
+            try { return new Intl.NumberFormat(getCurrentLanguage()).format(n); } catch { return String(n); }
+        };
+        const parts: string[] = [];
+        if (exportAllTrees) {
+            const people = TreeManager.getTrees().reduce((n, t) => n + (t.personCount || 0), 0);
+            if (people > 0) parts.push(b.filePeople(people, fmt(people)));
+        } else {
+            const data = this.exportMeasuredData();
+            const people = data ? Object.keys(data.persons ?? {}).length : 0;
+            if (people > 0) parts.push(b.filePeople(people, fmt(people)));
+            const photos = data && exportFormat !== 'csv' && this.readExportContentOptions().photos !== false
+                ? Object.values(data.persons ?? {}).filter(p => p.photo).length : 0;
+            if (photos > 0) parts.push(b.filePhotos(photos, fmt(photos)));
+        }
+        return parts.length ? `${lead} ${parts.join(', ')}` : lead;
+    },
+
+    /**
+     * The file with the images near the memory limit (spec 135): Continue, Cancel, or
+     * Continue without the images (the Content choices then leave them out). Whether to go on.
+     * `sealed`: the file goes under a password (sealed whole, its images whole in memory).
+     */
+    async exportMemoryCheck(sealed = false): Promise<boolean> {
+        const contentShown = document.getElementById('export-content-section')?.style.display === 'block';
+        const go = await confirmMemoryForOutput({
+            allTrees: exportAllTrees,
+            data: exportAllTrees ? null : this.exportMeasuredData(),
+            treeId: exportTreeIdFor ?? DataManager.getCurrentTreeId(),
+            content: this.readExportContentOptions(),
+            canLeaveOut: contentShown && this.exportGedcomPurpose() !== 'back',
+            whole: sealed,
+        });
+        if (go === 'cancel') return false;
+        if (go === 'without') {
+            for (const id of ['export-content-photos', 'export-content-attachments']) {
+                const el = document.getElementById(id) as HTMLInputElement | null;
+                if (el) el.checked = false;
+            }
+            const fieldset = document.getElementById('export-source-images');
+            if (fieldset && fieldset.dataset.choice) {
+                fieldset.dataset.choice = 'none';
+                this.renderExportSourceImages();
+            }
+            this.onExportContentChange();
+        }
+        return true;
+    },
+
+    /** The export's file made while the dialog stays (see confirmExport). */
+    async runExportSave(password: string | null): Promise<void> {
+        const callback = this.exportPasswordCallback;
+        if (!callback) return;
+        const btn = document.getElementById('export-submit-btn') as HTMLElement | null;
+        const backup = exportFormat === 'json' || exportFormat === 'all' || exportQuick;
+        const close = (): void => {
+            document.getElementById('export-password-modal')?.classList.remove('active');
+            this.clearDialogStack();
+            if (this.exportPasswordCallback === callback) this.exportPasswordCallback = null;
+        };
+        const work = async (): Promise<string | null> => {
+            const release = holdLeave('export');
+            try {
+                const file = await callback(password);
+                return typeof file === 'string' ? file : null;
+            } finally {
+                release();
+            }
+        };
+        const saved = (file: string | null): void => {
+            close();
+            if (file) this.showToast(backup ? strings.busy.backupSaved(file) : strings.busy.fileSaved(file), 4000);
+        };
+        if (btn && isBusy(btn)) return;
+        // The tree's photos still on their way: the file waits for them (spec 116 §8); a CSV has none.
+        if (exportFormat !== 'csv') {
+            const treeId = exportAllTrees ? undefined : exportTreeIdFor ?? DataManager.getCurrentTreeId();
+            const waits = imagesToAwait(treeId);
+            const title = exportFormat === 'gedcom' ? strings.photos.out.gedcom : strings.photos.out.backup;
+            if (await imagesBeforeOutput(title, { el: btn, treeId }) === 'cancelled') return;
+            if (this.exportPasswordCallback !== callback) return;
+            // The tree as stored (its photos stored once they all came) is what goes into the file.
+            if (waits) await TreeManager.flush();
+            // The file with its images may need more memory than the page has (spec 135): asked first.
+            if (!(await this.exportMemoryCheck(!!password)) || this.exportPasswordCallback !== callback) return;
+        }
+        if (!btn || isBusy(btn)) {
+            saved(await work());
+            return;
+        }
+        const line = busyStep(btn, this.exportSaveStep());
+        await runBusy(btn, async ctl => {
+            try {
+                saved(await work());
+            } catch (err) {
+                console.error('Export failed:', err);
+                const full = err instanceof DOMException && err.name === 'QuotaExceededError';
+                ctl.end({
+                    ok: false, kind: 'error',
+                    text: full ? strings.busy.noSpace : backup ? strings.busy.backupFailed : strings.busy.fileSaveFailed,
+                    retry: () => { void this.runExportSave(password); },
+                });
+            } finally {
+                line.clear();
+            }
+        }, { label: strings.busy.saving, kind: 'local' });
     },
 
     /**

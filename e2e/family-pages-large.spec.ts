@@ -63,7 +63,7 @@ test.describe('a large set of pages: the dialog (1102 §7)', () => {
     test('the footer: the time of the save on this computer; no option for people with a name and years below 1000 pages', async ({ page }) => {
         await setup(page);
         const dialog = await openDialog(page);
-        await expect(dialog.locator('.fp-est-time')).toHaveText(/^Saving takes about \d+ (s|min) on this computer$/);
+        await expect(dialog.locator('.fp-est-time')).toHaveText(/^Saving takes about (\d+ s|\d+–\d+ min) on this computer$/);
         await expect(dialog.locator('.fp-min')).toBeHidden();
     });
 
@@ -163,7 +163,9 @@ test.describe('a large set of pages: the dialog (1102 §7)', () => {
 
     test('the set of files of a large tree: the index of people by letters, each letter a page, a letter to the next', async ({ page, browser }) => {
         test.setTimeout(180_000);
-        await setup(page, synthetic(1200), 'Smyslenov');
+        // 640 people: over 500 rows in the index of people (split by letters) and over 15 MB (the set of
+        // files offered), about a third of the build of 1200 people (the build grows faster than the tree).
+        await setup(page, synthetic(640), 'Smyslenov');
         const dialog = await openDialog(page);
         const offer = dialog.locator('.fp-big [data-offer="zip"]');
         if (await offer.isVisible()) await offer.click();
@@ -261,7 +263,7 @@ test.describe('a large set of pages on a phone (1102 §7.2)', () => {
     test('the time on this phone; Background; the short chip in the toolbar', async ({ page }) => {
         await setup(page);
         const dialog = await openDialog(page);
-        await expect(dialog.locator('.fp-est-time')).toHaveText(/^Saving takes about \d+ (s|min) on this phone/);
+        await expect(dialog.locator('.fp-est-time')).toHaveText(/^Saving takes about (\d+ s|\d+–\d+ min) on this phone/);
         await slowPages(page, 200);
         await dialog.locator('#book-open').click();
         const prog = dialog.locator('.fp-prog');

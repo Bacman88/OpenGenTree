@@ -3,11 +3,11 @@ import { readFileSync } from 'fs';
 import { openApp, card } from './helpers.js';
 
 /**
- * Marriage order (T13): a man with three wives — data order 1908, undated,
- * 1866 — in the expanded view. Each wife's card carries a pill on its top
+ * Marriage order (T13): a man with three wives — data order 1908, undated
+ * (no date of the child either), 1866 — in the expanded view. Each wife's card carries a pill on its top
  * edge at the corner pointing to him ("1st ∞ 1866", "2nd ∞ 1908", "3rd ∞"),
- * he has none, a couple of one marriage has none; the wives on one side
- * stand in the order of the marriages. Below 60 % zoom the pill hides; the
+ * he has none, a couple of one marriage has none; the wives stand from
+ * left to right in the order of the marriages (T13 part 2). Below 60 % zoom the pill hides; the
  * image export draws it whole, measured as the screen draws it; a mouse shows
  * its bubble, which names whose marriage it is. A union has one pill (a widow
  * who married a widower), and the pill never covers a hidden-relatives tab,
@@ -15,10 +15,10 @@ import { openApp, card } from './helpers.js';
  * (N18). Invented data.
  */
 
-async function setup(page: Page, width = 1440, height = 900): Promise<void> {
+async function setup(page: Page, width = 1440, height = 900, rudolfBorn?: string): Promise<void> {
     await page.setViewportSize({ width, height });
     await openApp(page);
-    await page.evaluate(async () => {
+    await page.evaluate(async (rudolfBorn) => {
         const p = (id: string, extra: Record<string, unknown>) => ({
             id, gender: 'female', isPlaceholder: false, partnerships: [], parentIds: [], childIds: [], ...extra,
         });
@@ -33,7 +33,8 @@ async function setup(page: Page, width = 1440, height = 900): Promise<void> {
                     partnerships: ['u4'], parentIds: ['j', 'a'] }),
                 l: p('l', { firstName: 'Ludmila', lastName: 'Fíšková', birthDate: '1870', partnerships: ['u4'] }),
                 h: p('h', { firstName: 'Hana', lastName: 'Fíšková', birthDate: '1909', parentIds: ['j', 'm'] }),
-                r: p('r', { firstName: 'Rudolf', lastName: 'Fíšek', gender: 'male', birthDate: '1885', parentIds: ['j', 'e'] }),
+                r: p('r', { firstName: 'Rudolf', lastName: 'Fíšek', gender: 'male', parentIds: ['j', 'e'],
+                    ...(rudolfBorn ? { birthDate: rudolfBorn } : {}) }),
             },
             partnerships: {
                 u1: { id: 'u1', person1Id: 'j', person2Id: 'a', status: 'married', childIds: ['k'], startDate: '1866-02-14', startPlace: 'Dolní Lhota' },
@@ -43,7 +44,7 @@ async function setup(page: Page, width = 1440, height = 900): Promise<void> {
             },
         } as never, 'Fíškovi');
         window.Strom.TreeRenderer.setFocus('j' as never);
-    });
+    }, rudolfBorn);
     await expect(card(page, 'Marie')).toBeVisible();
     await expect(card(page, 'Eva')).toBeVisible();
 }
@@ -59,6 +60,46 @@ async function pillText(page: Page, name: string): Promise<string> {
         return [...el.querySelectorAll('.uo-num, .uo-glyph, .uo-year')]
             .filter(s => getComputedStyle(s).display !== 'none').map(shown).join(' ');
     });
+}
+
+/**
+ * The middle of the ink (page px, from the top) of what is drawn inside
+ * `box`: a screenshot of it, every pixel unlike the most common one (the
+ * ground) counts as ink.
+ */
+async function inkMiddle(page: Page, box: { x: number; y: number; width: number; height: number }): Promise<number> {
+    const png = await page.screenshot({ clip: box });
+    const [top, bottom] = await page.evaluate(async (b64) => {
+        const img = new Image();
+        img.src = `data:image/png;base64,${b64}`;
+        await img.decode();
+        const c = document.createElement('canvas');
+        c.width = img.width;
+        c.height = img.height;
+        const ctx = c.getContext('2d')!;
+        ctx.drawImage(img, 0, 0);
+        const d = ctx.getImageData(0, 0, c.width, c.height).data;
+        const counts = new Map<number, number>();
+        for (let i = 0; i < d.length; i += 4) {
+            const k = (d[i] << 16) | (d[i + 1] << 8) | d[i + 2];
+            counts.set(k, (counts.get(k) ?? 0) + 1);
+        }
+        const ground = [...counts.entries()].sort((a, b) => b[1] - a[1])[0][0];
+        const [gr, gg, gb] = [ground >> 16, (ground >> 8) & 255, ground & 255];
+        let t = -1, btm = -1;
+        for (let y = 0; y < c.height; y++) {
+            for (let x = 0; x < c.width; x++) {
+                const i = (y * c.width + x) * 4;
+                if (Math.abs(d[i] - gr) + Math.abs(d[i + 1] - gg) + Math.abs(d[i + 2] - gb) > 90) {
+                    if (t < 0) t = y;
+                    btm = y;
+                }
+            }
+        }
+        return [t, btm];
+    }, png.toString('base64'));
+    expect(top, 'no ink found').toBeGreaterThanOrEqual(0);
+    return box.y + (top + bottom + 1) / 2;
 }
 
 async function zoomTo(page: Page, scale: number, around = 'j'): Promise<void> {
@@ -79,16 +120,16 @@ test.describe('marriage-order pill (T13)', () => {
         await expect(card(page, 'Ludmila').locator('.union-order-pill')).toHaveCount(0);
         await expect(page.locator('.union-order-pill')).toHaveCount(3);
 
-        // The wives on his left in the order of the marriages, the earliest
-        // next to him; the newest (primary) marriage on his right.
+        // The wives from left to right in the order of the marriages (T13
+        // part 2): the older half (1st, 2nd) on his left, the 3rd on his right.
         const x = async (name: string) => (await card(page, name).boundingBox())!.x;
-        const [ex, ax, jx, mx] = [await x('Eva'), await x('Anna'), await x('Josef'), await x('Marie')];
-        expect(ex).toBeLessThan(ax);
-        expect(ax).toBeLessThan(jx);
-        expect(jx).toBeLessThan(mx);
+        const [ax, mx, jx, ex] = [await x('Anna'), await x('Marie'), await x('Josef'), await x('Eva')];
+        expect(ax).toBeLessThan(mx);
+        expect(mx).toBeLessThan(jx);
+        expect(jx).toBeLessThan(ex);
 
         // On the top edge, half over the border, 12px from the corner toward Josef.
-        for (const [name, side] of [['Anna', 'right'], ['Eva', 'right'], ['Marie', 'left']] as const) {
+        for (const [name, side] of [['Anna', 'right'], ['Marie', 'right'], ['Eva', 'left']] as const) {
             const c = (await card(page, name).boundingBox())!;
             const b = (await pill(page, name).boundingBox())!;
             expect(Math.abs(b.y + b.height / 2 - c.y)).toBeLessThanOrEqual(1.5);
@@ -96,6 +137,14 @@ test.describe('marriage-order pill (T13)', () => {
             if (side === 'right') expect(Math.abs(c.x + c.width - (b.x + b.width) - 12)).toBeLessThanOrEqual(1.5);
             else expect(Math.abs(b.x - c.x - 12)).toBeLessThanOrEqual(1.5);
         }
+    });
+
+    test('a marriage without a date stands by the birth of its first child (T13, T50)', async ({ page }) => {
+        await setup(page, 1440, 900, '1885');
+        await zoomTo(page, 1);
+        expect(await pillText(page, 'Anna')).toBe('1st ∞ 1866');
+        expect(await pillText(page, 'Eva')).toBe('2nd ∞');
+        expect(await pillText(page, 'Marie')).toBe('3rd ∞ 1908');
     });
 
     test('a mouse shows the bubble naming whose marriage it is, with the year and place; the card\'s hover card stays away', async ({ page }) => {
@@ -109,6 +158,59 @@ test.describe('marriage-order pill (T13)', () => {
         await expect(card(page, 'Anna').locator('.card-tooltip')).not.toBeVisible();
         await expect(pill(page, 'Marie')).toHaveAttribute('aria-label', "Josef Fíšek's 2nd marriage, 1908, Praha");
         await expect(pill(page, 'Anna')).toHaveCSS('cursor', 'default');
+    });
+
+    test('the ∞ sits level with the digits beside it, on the screen and in the image export (T47)', async ({ page }) => {
+        const Z = 4;
+        await setup(page);
+        await zoomTo(page, Z, 'a');
+        const p = pill(page, 'Anna');
+        await expect(p).toBeVisible();
+        // The pill alone: no hairline, no shadow (its ground stays).
+        await p.evaluate(el => { el.style.borderColor = 'transparent'; el.style.boxShadow = 'none'; });
+        const pb = (await p.boundingBox())!;
+        const inner = (el: { x: number; width: number }) => ({ x: el.x, y: pb.y + Z, width: el.width, height: pb.height - 2 * Z });
+        const glyph = (await p.locator('.uo-glyph').boundingBox())!;
+        const year = (await p.locator('.uo-year').boundingBox())!;
+        const screenOff = (await inkMiddle(page, inner(glyph)) - await inkMiddle(page, inner(year))) / Z;
+        expect(Math.abs(screenOff), `screen: the ∞'s middle ${screenOff.toFixed(2)}px below the year's`).toBeLessThanOrEqual(0.5);
+
+        // The SVG export's pill drawn in the page at the same scale.
+        await page.evaluate(() => window.Strom.UI.showExportDialog());
+        await page.locator('#export-modal .menu-option', { hasText: 'Poster' }).click();
+        const poster = page.locator('#poster-modal');
+        const [download] = await Promise.all([
+            page.waitForEvent('download'),
+            poster.locator('.menu-option', { hasText: 'SVG' }).click(),
+        ]);
+        const svg = readFileSync(await download.path(), 'utf-8');
+        const group = /<g class="union-order-pill" data-union-order="1" data-person="a"[^>]*>.*?<\/g>/.exec(svg)![0];
+        await page.keyboard.press('Escape');
+        await page.evaluate(([g, z]) => {
+            const host = document.createElement('div');
+            host.id = 'ink-host';
+            host.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:#fff;';
+            host.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" style="position:absolute;left:20px;top:20px;overflow:visible">${g}</svg>`;
+            document.body.appendChild(host);
+            const svgEl = host.querySelector('svg')!;
+            const r = (svgEl.querySelector('rect') as SVGRectElement).getBBox();
+            svgEl.setAttribute('viewBox', `${r.x} ${r.y} ${r.width} ${r.height}`);
+            svgEl.setAttribute('width', String(r.width * z));
+            svgEl.setAttribute('height', String(r.height * z));
+        }, [group, Z] as const);
+        const rect = (await page.locator('#ink-host rect').boundingBox())!;
+        const box = { x: rect.x + 2 * Z, y: rect.y + Z, width: rect.width - 4 * Z, height: rect.height - 2 * Z };
+        // One text of the pill shown at a time (the hairline hidden), its ink across the pill.
+        const only = (text: string) => page.evaluate((t) => {
+            document.querySelector('#ink-host rect')!.setAttribute('stroke', 'none');
+            for (const el of document.querySelectorAll<SVGTextElement>('#ink-host text')) el.style.visibility = el.textContent === t ? '' : 'hidden';
+        }, text);
+        await only('∞');
+        const svgGlyphMid = await inkMiddle(page, box);
+        await only('1866');
+        const svgYearMid = await inkMiddle(page, box);
+        const svgOff = (svgGlyphMid - svgYearMid) / Z;
+        expect(Math.abs(svgOff), `export: the ∞'s middle ${svgOff.toFixed(2)}px below the year's`).toBeLessThanOrEqual(0.5);
     });
 
     test('whole from 60 % zoom, hidden below', async ({ page }) => {

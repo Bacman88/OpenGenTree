@@ -99,6 +99,35 @@ Original Strom notices and the upstream project's description, including third-p
 
 **OpenGenTree is an independent derivative project, not an official release of Strom.** The name and links of the original project remain credited; OpenGenTree has its own identity.
 
+### Third-party components bundled in the app (from upstream Strom)
+
+- **Strom Serif** font: a modified (subsetted) version of **Source Serif 4**
+  (upright, and the italic embedded in the family book), renamed as its
+  Reserved Font Name requires. Source Serif 4 was designed by Frank
+  Grießhammer for Adobe. Source Serif 4: Copyright 2014 - 2021 Adobe Systems
+  Incorporated, with Reserved Font Name "Source"; SIL Open Font License 1.1.
+- **Instrument Sans** font: Copyright 2022 The Instrument Sans Project
+  Authors; SIL Open Font License 1.1.
+- Some interface icons come from or are based on **Lucide** (ISC License,
+  Copyright (c) Lucide Icons and Contributors) and **Feather** (MIT License,
+  Copyright (c) 2013-2023 Cole Bemis).
+- Cryptography (ChaCha20-Poly1305, HKDF, HMAC, SHA-256) is **@noble/ciphers** and **@noble/hashes** 2.4.0 (MIT License,
+  Copyright (c) 2022 Paul Miller; @noble/ciphers also Copyright (c) 2016
+  Thomas Pornin), bundled into the app.
+- The person page's map draws country outlines from **Natural Earth**
+  (https://www.naturalearthdata.com, public domain), as packaged in
+  **world-atlas** 2.0.2 (ISC License, Copyright 2013-2019 Michael Bostock);
+  an extract is bundled in `src/map-outlines-data.ts`.
+- For a small neighbourhood the map adds towns, rivers and first-level
+  regions from **Natural Earth** (populated places, rivers and lake
+  centrelines, admin-1 states and provinces; public domain), with country
+  polygons from **world-atlas** as above; an extract is bundled in
+  `src/map-context-data.ts`.
+- Map tiles are loaded at run time from OpenStreetMap (© OpenStreetMap
+  contributors, https://www.openstreetmap.org/copyright); the map shows this
+  attribution.
+
+
 ---
 
 *OpenGenTree — open genealogy, with respect for both family history and living people's privacy.*

@@ -28,7 +28,7 @@ import { shownName } from '../person-name.js';
 import {
     parseLiveBridge, researchSchemeUrl, researchLinkMark, researchUrlMark, cleanText, type LiveStatus, type ResearchActionMark,
     HISTORY_EVENTS_FEATURE, HISTORY_HIDE_FEATURE, HISTORY_FIRST_FEATURE, HISTORY_PLACE_FEATURE, EXPERIMENTS_OFF_FEATURE, EXPERIMENTS_LINK_FEATURE,
-    EXPERIMENTS_SPLIT_FEATURE,
+    EXPERIMENTS_SPLIT_FEATURE, researchDeviceAllows,
 } from '../research-link.js';
 import { storedResearchBridge, announcedResearchScheme } from '../research-device.js';
 import {
@@ -39,11 +39,22 @@ import {
 } from '../history.js';
 import { manageSummaries } from '../history-manage.js';
 import {
-    fetchBridgeHistory, hideRequestBody, postBridgeHide, postBridgeExperimentsOff, experimentOfSwitch, type ExperimentSwitch,
+    fetchBridgeHistory, hideRequestBody, postBridgeHide, postBridgeExperimentsOff, experimentOfSwitch, HISTORY_READ_TIMEOUT_MS,
+    postBridgeFirst, postBridgeSkip, postBridgePlace, HISTORY_WRITE_TIMEOUT_MS,
+    type ExperimentSwitch, type ExperimentsOffResult, type HistoryWriteResult,
 } from '../history-bridge.js';
+import {
+    HISTORY_HIDE_ACTION, HISTORY_NO_ANSWER, HISTORY_STEP_ACTION, readHistoryWriteResult, satMainForward, type HistoryWriteStep,
+} from '../windows/window-sat-research.js';
+import { busySpinHtml, runBusy, activatedElement } from './busy.js';
 import { loadHistoryCache, saveHistoryCache, loadHideQueue, saveHideQueue } from '../history-store.js';
 import { onBridgeStatus } from './research-sync-ui.js';
 import { uiModule } from './module.js';
+import { applyPend, endPend, isPend, pendStatusEl, startPend } from './switch-pend.js';
+import { guardEdit } from './browse-mode-ui.js';
+
+/** The layer's switch in Settings while switching it on reads the history (6.1, B170). */
+const HISTORY_LAYER_PEND = 'history-layer';
 
 /** The manager "History of places" (history-manage-ui.ts). */
 export const HISTORY_MANAGE_DIALOG_ID = 'history-modal';
@@ -82,6 +93,10 @@ const readHere = new Set<string>();
 /** A read running; the rev asked meanwhile waits for it. */
 const reading = new Set<string>();
 const readAgain = new Map<string, string | undefined>();
+/** The last read of a research failed (no answer within its limit, or the bridge not reached); a read that works clears it. */
+const readFailed = new Map<string, 'timeout' | 'network'>();
+/** Try again in Settings' status row: its read runs ("Loading…" in the row until it ends). */
+const readRetrying = new Set<string>();
 /** Sending the queue now. */
 const flushing = new Set<string>();
 /** The search was switched off from here (until the status agrees or says otherwise): when. */
@@ -93,6 +108,9 @@ const lastFeatures = new Map<string, readonly string[]>();
 /** The bridge's sentence after a failed switch-off, and its link (until Settings close). */
 let offError: { researchId: string; text: string; link?: string } | null = null;
 let listening = false;
+
+/** A satellite waits this long for a history write through the main window's bridge (the bridge's own limit and a little). */
+const VIA_MAIN_WAIT_MS = HISTORY_WRITE_TIMEOUT_MS + 3000;
 
 /** A status saying the search is on this soon after a switch-off may have been asked before it. */
 const OFF_SETTLE_MS = 5000;
@@ -171,7 +189,7 @@ export const historyMethods = uiModule({
         }
         await this.ensureHistoryCache(rid);
         const status = this.researchBridgeUp(rid) ? this.researchStatusOf(rid) : null;
-        if (status) this.noteHistoryStatus(rid, status);
+        if (status) await this.noteHistoryStatus(rid, status);
         else this.historyChanged();
     },
 
@@ -224,7 +242,7 @@ export const historyMethods = uiModule({
      * the tree is open, `history.events` is said and its `history.rev` is not
      * the one read; send the waiting hidings; redraw the Settings row.
      */
-    noteHistoryStatus(researchId: string, status: LiveStatus): void {
+    noteHistoryStatus(researchId: string, status: LiveStatus): Promise<void> {
         const rid = researchId.toLowerCase();
         lastFeatures.set(rid, status.features ?? []);
         this.noteHistoryKindsStatus(rid, status);
@@ -241,21 +259,23 @@ export const historyMethods = uiModule({
         }
         if (!SettingsManager.isHistoryLayer() || rid !== activeResearchId()) {
             this.renderHistorySettingsIfOpen();
-            return;
+            return Promise.resolve();
         }
-        void this.ensureHistoryCache(rid).then(() => {
+        // Resolves once the research's history (when it was stale) is read.
+        let read: Promise<void> = Promise.resolve();
+        return this.ensureHistoryCache(rid).then(() => {
             const features = status.features ?? [];
             if (features.includes(HISTORY_EVENTS_FEATURE)) {
                 const rev = status.historyRev;
                 const stale = !cache.get(rid) || (rev ? loadedRev.get(rid) !== rev : !readHere.has(rid));
-                if (stale) void this.readBridgeHistory(rid, rev);
+                if (stale) read = this.readBridgeHistory(rid, rev).catch(() => { /* the read's own end */ });
             }
             if (features.includes(HISTORY_HIDE_FEATURE)) void this.flushHistoryQueue(rid);
             this.syncHistoryStrip();
             this.renderHistorySettingsIfOpen();
             // The manager's header and actions follow the status (search on/off, pace, features).
             if (document.getElementById(HISTORY_MANAGE_DIALOG_ID)?.classList.contains('active')) this.renderHistoryManage();
-        });
+        }).then(() => read);
     },
 
     /** The stream's `history {rev}` event: a change without a new commit (spec 020 A3). */
@@ -267,6 +287,18 @@ export const historyMethods = uiModule({
         const features = this.researchStatusOf(rid)?.features ?? [];
         if (!features.includes(HISTORY_EVENTS_FEATURE)) return;
         void this.readBridgeHistory(rid, rev);
+    },
+
+    /** Whether the last read of the research failed: `timeout` (no answer in 15 s) or `network` (not reached). */
+    historyReadFailure(researchId: string): 'timeout' | 'network' | undefined {
+        // Kept while the status's own reads try again (each lasts up to the limit), until one comes back.
+        return readFailed.get(researchId.toLowerCase());
+    },
+
+    /** Try again after a failed read: "Loading…" again until this read ends. */
+    historyReadRetry(researchId: string): Promise<void> {
+        readFailed.delete(researchId.toLowerCase());
+        return this.readBridgeHistory(researchId);
     },
 
     /** `GET /history`: the new payload in use and on the device; a refused or too big one leaves the old. */
@@ -281,6 +313,12 @@ export const historyMethods = uiModule({
         reading.add(rid);
         try {
             const r = await fetchBridgeHistory(base, rev ? { rev } : {});
+            if (!r.ok && (r.code === 'timeout' || r.code === 'network')) {
+                readFailed.set(rid, r.code);
+                // §10.3: the manager waiting for its first read says so instead of "Loading…" for ever.
+                if (document.getElementById(HISTORY_MANAGE_DIALOG_ID)?.classList.contains('active')) this.renderHistoryManage();
+                this.renderHistorySettingsIfOpen();
+            } else readFailed.delete(rid);
             if (r.ok) {
                 await this.ensureHistoryCache(rid);
                 cache.set(rid, r.payload);
@@ -446,6 +484,33 @@ export const historyMethods = uiModule({
     },
 
     /**
+     * What the Timeline's history row reads (spec 121 §0): the payload in use,
+     * the hidings waiting and the origins switched on, when the card would
+     * show the layer and its "History" chip is on (the tree's default);
+     * undefined otherwise (the layer off, no research, nothing read, the
+     * search off without events, encryption locked).
+     */
+    historyTimelineSource(): { researchId: string; payload: HistoryPayload; queue: readonly HistoryHideOp[]; kinds: HistoryKinds } | undefined {
+        if (!SettingsManager.isHistoryLayer()) return undefined;
+        const rid = activeResearchId();
+        if (!rid) return undefined;
+        if (!cache.has(rid)) {
+            void this.ensureHistoryCache(rid).then(() => this.historyChanged());
+            return undefined;
+        }
+        const payload = cache.get(rid) ?? null;
+        if (!payload) return undefined;
+        const status = this.researchBridgeUp(rid) ? this.researchStatusOf(rid) : null;
+        const searchOn = this.historySearchOnNow(rid);
+        if (!historyCardShows(payload, {
+            ...(searchOn !== undefined ? { searchOn } : {}),
+            ...(status?.treeState ? { treeState: status.treeState } : {}),
+        })) return undefined;
+        if (!lifelineChips(DataManager.getCurrentTreeId()).history) return undefined;
+        return { researchId: rid, payload, queue: displayQueue(rid), kinds: this.historyKindsNow().kinds };
+    },
+
+    /**
      * The history the person page (spec 025) reads: the payload and the
      * environment the card uses, when the card would show a history layer at
      * all (the page has its own switch, on by default; the card's chip does
@@ -521,6 +586,8 @@ export const historyMethods = uiModule({
      * a toast with "Undo". Allowed in a locked tree (not an edit of the tree).
      */
     hideHistoryItem(personId: string, item: LifelineHistoryItem, scope: HistoryHideScope): void {
+        // View mode (spec 153 §6): history is not hidden (H4).
+        if (!guardEdit('edit')) return;
         const h = strings.history;
         const op: HistoryHideOp = scope === 'tree' ? { event: item.ev.id, tree: true, at: nowIso() }
             : { event: item.ev.id, personId, ...(this.historyPersonRefn(personId) ? { personRefn: this.historyPersonRefn(personId) } : {}), at: nowIso() };
@@ -554,6 +621,11 @@ export const historyMethods = uiModule({
         researchId: string; payload: HistoryPayload | null | undefined; queue: HistoryHideOp[];
         status: LiveStatus | null; lastStatus: LiveStatus | null; features: readonly string[];
         base: string | null; offDone: boolean; canLinkOn: boolean;
+        /**
+         * A satellite (no bridge address of its own) whose main window is open: the bridge's state is the main
+         * window's mirrored one, and the writes go through the main window's bridge (`historyWriteViaMain`).
+         */
+        viaMain: boolean;
         /** `experiments.split`: each search alone (a switch-off from here applied); null without it. */
         split: { regions: boolean; places: boolean } | null;
         /** `POST /experiments` switches off (`experiments.off`, the bridge running). */
@@ -570,10 +642,12 @@ export const historyMethods = uiModule({
             lastStatus: status ?? this.researchStatusOf(rid),
             features: status?.features ?? this.researchStatusOf(rid)?.features ?? lastFeatures.get(rid) ?? [],
             base: status ? bridgeBase(rid) : null,
+            viaMain: !!status && !!satMainForward(),
             offDone: offDone.has(rid),
             canLinkOn: this.historyCanLinkOn(rid),
             split: this.historySplitNow(rid),
-            canOff: !!status && (status.features ?? []).includes(EXPERIMENTS_OFF_FEATURE),
+            // A search switched off is a research's setting: the computer's (spec 157 K2.2: `experiment`).
+            canOff: !!status && (status.features ?? []).includes(EXPERIMENTS_OFF_FEATURE) && researchDeviceAllows('experiment'),
         };
     },
 
@@ -623,20 +697,84 @@ export const historyMethods = uiModule({
     async applyHistoryHide(op: HistoryHideOp): Promise<void> {
         const rid = activeResearchId();
         if (!rid) return;
+        // A satellite with the main window open: the main window queues it with its own, keeps the device's queue and
+        // sends it (a queue kept here would never be sent, and the main window's next save would drop it). Here it is
+        // shown at once, as the main window shows it.
+        const main = satMainForward();
+        if (main) main.run(HISTORY_HIDE_ACTION, { op }, false);
         await this.ensureHistoryCache(rid);
         queues.set(rid, queueHideOp(queues.get(rid) ?? [], op, cache.get(rid) ?? null));
+        if (main) {
+            this.historyChanged();
+            return;
+        }
         await saveHideQueue(rid, displayQueue(rid));
         this.historyChanged();
         void this.flushHistoryQueue(rid);
+    },
+
+    /**
+     * A history write of a satellite through the main window's bridge: the bridge's answer as the main window got
+     * it (what holds writing already in words), or no answer (`network`) when the main window does not answer in time.
+     */
+    async historyWriteViaMain(step: HistoryWriteStep): Promise<HistoryWriteResult> {
+        const main = satMainForward();
+        if (!main) return HISTORY_NO_ANSWER;
+        return readHistoryWriteResult(await main.ask(HISTORY_STEP_ACTION, step, VIA_MAIN_WAIT_MS));
+    },
+
+    /**
+     * The main window's side of a satellite's history write: through this window's bridge as its own button writes
+     * (the research's new head taken, the history read again), the answer as the satellite reads it.
+     */
+    async historyWriteHere(step: HistoryWriteStep): Promise<unknown> {
+        const ctx = this.historyManageContext();
+        if (!ctx?.base || !ctx.status) return HISTORY_NO_ANSWER;
+        const rid = ctx.researchId;
+        const base = ctx.base;
+        const before = this.researchHeadNow(rid);
+        let r: HistoryWriteResult | ExperimentsOffResult;
+        if (step.step === 'off') {
+            r = await postBridgeExperimentsOff(base, ctx.features, rid, announcedResearchScheme(), { which: step.which });
+            if (r.ok) {
+                this.historyOffTaken(rid, step.which, before, r);
+                this.renderHistorySettingsIfOpen();
+            }
+        } else {
+            r = step.step === 'place' ? await postBridgePlace(base, step.place, ctx.features, this.historyOffCheck(rid, 'places'))
+                : step.step === 'first' ? await postBridgeFirst(base, step.region, ctx.features, this.historyOffCheck(rid, 'regions'))
+                    : await postBridgeSkip(base, { region: step.region, do: 'undo' }, ctx.features);
+            if (r.ok) this.historyManageWritten(rid, before, r);
+        }
+        this.historyChanged();
+        if (r.ok) return { ok: true, head: r.head, parent: r.parent };
+        const { held, ...refusal } = r;
+        return { ...refusal, reason: r.reason || (held ? this.researchWriteHeldText(held, false).toast : '') };
     },
 
     // ─── Settings (§1) ─────────────────────────────────────────────────────
 
     /** The layer switched on or off in Settings. Switching it on reads; it never writes to the research. */
     toggleHistoryLayer(on: boolean): void {
+        // Still reading after it was switched on (6.1, B170): a click meanwhile is ignored, visibly.
+        if (isPend(HISTORY_LAYER_PEND)) {
+            const toggle = document.getElementById('history-setting-toggle') as HTMLInputElement | null;
+            if (toggle) toggle.checked = true;
+            return;
+        }
         SettingsManager.setHistoryLayer(on);
-        if (on) void this.refreshHistoryForActiveTree();
-        else this.historyChanged();
+        if (!on) {
+            this.historyChanged();
+            return;
+        }
+        // On: the device's copy and the research's history are read; the switch stays dashed with "Loading…"
+        // (after 120 ms) until they are in.
+        startPend(HISTORY_LAYER_PEND, { label: strings.busy.generic, redraw: () => this.renderHistorySettingsIfOpen() });
+        this.renderHistorySettingsIfOpen();
+        void this.refreshHistoryForActiveTree().finally(async () => {
+            await endPend(HISTORY_LAYER_PEND);
+            this.renderHistorySettingsIfOpen();
+        });
     },
 
     /** The `experiment` link may be offered for the research (§1.3 canLinkOn / canLinkOff). */
@@ -661,7 +799,15 @@ export const historyMethods = uiModule({
         const row = document.getElementById('history-setting-status');
         const link = document.getElementById('history-manage-link');
         const layerOn = SettingsManager.isHistoryLayer();
-        if (toggle) toggle.checked = layerOn;
+        if (toggle) {
+            toggle.checked = layerOn;
+            applyPend(toggle, HISTORY_LAYER_PEND);
+            if (!isPend(HISTORY_LAYER_PEND)) toggle.removeAttribute('aria-disabled');
+            const name = document.getElementById('history-setting-name');
+            name?.parentElement?.querySelector(':scope > .pend-st')?.remove();
+            const st = pendStatusEl(HISTORY_LAYER_PEND);
+            if (st && name) name.after(st);
+        }
         if (!row || !link) return;
         const rid = activeResearchId();
         if (rid && layerOn && !cache.has(rid)) {
@@ -688,9 +834,28 @@ export const historyMethods = uiModule({
             formatDate,
             formatTime,
         }, lang());
-        if (!said) {
+        // §10.3: the research's read did not come back (no answer in 15 s, or not reached): the row says so with
+        // Try again; with nothing read yet the status alone would guess ("done"), so the sentence stands alone.
+        const failure = rid && layerOn && status ? this.historyReadFailure(rid) : undefined;
+        const retrying = !!rid && layerOn && readRetrying.has(rid);
+        const end = retrying
+            ? `<span class="busy-st history-read-busy">${busySpinHtml(12)}${esc(strings.busy.generic)}</span>`
+            : failure
+                ? `<div class="busy-msg is-err history-read-failed" role="alert"><span class="busy-msg__text">${esc(failure === 'timeout'
+                    ? strings.busy.errTimeout(Math.round(HISTORY_READ_TIMEOUT_MS / 1000)) : strings.busy.errOffline)}</span>`
+                    + `<button type="button" class="link busy-msg__retry" data-history-action="readAgain" onclick="window.Strom.UI.historySettingsReadAgain()">${esc(strings.busy.retry)}</button></div>`
+                : '';
+        if (end && !payload) {
+            // Drawn again only when it changed: a status poll does not say the alert again.
+            if (row.dataset.drawn !== end) {
+                row.innerHTML = end;
+                row.dataset.drawn = end;
+            }
+            row.hidden = false;
+        } else if (!said) {
             row.hidden = true;
             row.innerHTML = '';
+            delete row.dataset.drawn;
         } else {
             const h = strings.history;
             // Switching the search on asks in the research's terminal (its mark); off goes through the bridge, or
@@ -705,7 +870,11 @@ export const historyMethods = uiModule({
             if (said.action === 'linkOn') html += `${button('linkOn', h.enableSearch)} ${esc(h.enableSearchAlso)}`;
             else if (said.action) html += button(said.action, h.disableSearch);
             else if (err?.link) html += button('errLink', h.disableSearch);
-            row.innerHTML = html;
+            html += end;
+            if (row.dataset.drawn !== html) {
+                row.innerHTML = html;
+                row.dataset.drawn = html;
+            }
             row.hidden = false;
         }
         this.renderHistoryKinds();
@@ -769,9 +938,33 @@ export const historyMethods = uiModule({
     },
 
     /** A link or button of the status row. */
+    /** Try again under Settings' status row after a failed read: "Loading…" there until the read ends. */
+    historySettingsReadAgain(): void {
+        const rid = activeResearchId();
+        if (!rid || readRetrying.has(rid)) return;
+        readRetrying.add(rid);
+        const row = document.getElementById('history-setting-status');
+        const hadFocus = !!row && !!document.activeElement && row.contains(document.activeElement);
+        this.renderHistorySettingsIfOpen();
+        // The focus stays in the row (its button goes with the sentence).
+        if (row && hadFocus) {
+            row.tabIndex = -1;
+            row.focus({ preventScroll: true });
+        }
+        void this.historyReadRetry(rid).finally(() => {
+            readRetrying.delete(rid);
+            this.renderHistorySettingsIfOpen();
+        });
+    },
+
     historySettingsAction(action: HistorySettingsAction | 'errLink'): void {
         if (action === 'linkOn') this.historyEnableSearch();
-        else if (action === 'off') void this.historyDisableSearch();
+        else if (action === 'off') {
+            // Through the bridge: the link working from the click until the research answers (B172), one write.
+            const el = activatedElement() ?? document.querySelector<HTMLElement>('[data-history-action="off"]');
+            if (el) void runBusy(el, () => this.historyDisableSearch(), { label: strings.busy.turningOff, kind: 'write' });
+            else void this.historyDisableSearch();
+        }
         else if (action === 'linkOff') this.historyLaunchExperiment('off');
         else if (action === 'errLink' && offError?.link) this.launchResearchLink(offError.link, 'terminal');
     },
@@ -823,30 +1016,31 @@ export const historyMethods = uiModule({
      * `experiments.split` the history of regions or of places alone): through
      * the bridge at once when it says `experiments.off`, else its link. A
      * refusal of one switch (the manager) is a toast; of both, Settings' row.
-     * `quiet`: no toast when it went (Settings' Search column says it in its own sentence).
+     * `quiet`: no toast when it went (Settings' Search column says it in its own sentence); `onRefused`: a
+     * refusal of one switch said at that switch instead of a toast (6.1), with the terminal's way where it has one.
      */
-    async historyDisableSearch(which: ExperimentSwitch = 'history', opts: { quiet?: boolean } = {}): Promise<boolean> {
+    async historyDisableSearch(which: ExperimentSwitch = 'history', opts: {
+        quiet?: boolean;
+        onRefused?: (text: string, alt?: { label: string; run: () => void; mark: ResearchActionMark }) => void;
+    } = {}): Promise<boolean> {
         const rid = activeResearchId();
         if (!rid) return false;
         const status = this.researchBridgeUp(rid) ? this.researchStatusOf(rid) : null;
         const base = bridgeBase(rid);
-        if (!status || !base || !(status.features ?? []).includes(EXPERIMENTS_OFF_FEATURE)) {
+        // A satellite writes it through the main window's bridge.
+        const main = base ? null : satMainForward();
+        if (!status || !base && !main || !(status.features ?? []).includes(EXPERIMENTS_OFF_FEATURE) || !researchDeviceAllows('experiment')) {
             if (this.historyCanLinkOn(rid)) this.historyLaunchExperiment('off', which);
             return false;
         }
         const h = strings.history;
         const before = this.researchHeadNow(rid);
-        const r = await postBridgeExperimentsOff(base, status.features, rid, announcedResearchScheme(), { which });
+        const r: ExperimentsOffResult = base
+            ? await postBridgeExperimentsOff(base, status.features, rid, announcedResearchScheme(), { which })
+            : await this.historyWriteViaMain({ step: 'off', which }) as ExperimentsOffResult;
         if (r.ok) {
-            if (which === 'history') {
-                offDone.set(rid, Date.now());
-                offError = null;
-            } else {
-                const m = offDoneSwitch.get(rid) ?? new Map<'regions' | 'places', number>();
-                m.set(which, Date.now());
-                offDoneSwitch.set(rid, m);
-            }
-            if (r.head) this.researchTakeOwnWriteHead(rid, before, r.head, r.parent);
+            // Through the main window: its new head was taken there.
+            this.historyOffTaken(rid, which, base ? before : null, r);
             if (!opts.quiet) {
                 this.showToast(which === 'history' ? h.toastSearchOff
                     : h.toastSwitchOff(which === 'regions' ? h.switchRegions : h.switchPlaces), 4000);
@@ -854,7 +1048,11 @@ export const historyMethods = uiModule({
         } else {
             const text = r.reason || (r.held ? this.researchWriteHeldText(r.held, false).toast : strings.live.waitingWrite.writeFailed);
             if (which === 'history') offError = { researchId: rid, text, ...(r.link ? { link: r.link } : {}) };
-            else {
+            else if (opts.onRefused) {
+                const link = r.link;
+                opts.onRefused(r.reason ? strings.busy.notChanged(r.reason) : text, link
+                    ? { label: h.switchOff, run: () => this.launchResearchLink(link, 'terminal'), mark: researchUrlMark(link) ?? 'terminal' } : undefined);
+            } else {
                 const link = r.link;
                 this.showToast(text, 6000, link ? { action: { label: h.switchOff, run: () => this.launchResearchLink(link, 'terminal'), ...researchLinkFlags(link) } } : {});
             }
@@ -862,6 +1060,22 @@ export const historyMethods = uiModule({
         this.renderHistorySettingsIfOpen();
         this.historyChanged();
         return r.ok;
+    },
+
+    /**
+     * A switch-off that went: shown off here at once (until the bridge's status agrees); `before` the research's
+     * head before the write, whose new head this window takes as its own (null: taken by the main window).
+     */
+    historyOffTaken(rid: string, which: ExperimentSwitch, before: string | null | undefined, r: { head: string; parent: string }): void {
+        if (which === 'history') {
+            offDone.set(rid, Date.now());
+            offError = null;
+        } else {
+            const m = offDoneSwitch.get(rid) ?? new Map<'regions' | 'places', number>();
+            m.set(which, Date.now());
+            offDoneSwitch.set(rid, m);
+        }
+        if (before !== null && r.head) this.researchTakeOwnWriteHead(rid, before ?? '', r.head, r.parent);
     },
 
     /** Test hook: forget the page's history state (a new page). */

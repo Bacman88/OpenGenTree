@@ -1,6 +1,6 @@
 import { test, expect, Page, TestInfo } from '@playwright/test';
 import { pathToFileURL } from 'url';
-import { openApp, createFirstPerson, card, addRelation } from './helpers.js';
+import { openApp, createFirstPerson, card, addRelation, mergeCompare, mergeGroup, choosePrivacyIn } from './helpers.js';
 
 /**
  * Collaboration round-trip ("send to a relative"):
@@ -20,7 +20,7 @@ test('share round-trip: welcome, collaboration bar, reply merge offer', { tag: '
     await expect(share).toBeVisible();
     await share.locator('#share-sender-name').fill('Milan');
     await share.locator('#share-message').fill('Doplň prosím, co víš!');
-    await share.locator('#share-privacy-mode').selectOption('full');
+    await choosePrivacyIn(share, '#share-privacy-section', 'full');
     const [download] = await Promise.all([
         page.waitForEvent('download'),
         share.getByRole('button', { name: 'Create file to send' }).click(),
@@ -52,7 +52,7 @@ test('share round-trip: welcome, collaboration bar, reply merge offer', { tag: '
     const uncleShare = uncle.locator('#share-modal');
     await expect(uncleShare).toBeVisible();
     await uncleShare.locator('#share-sender-name').fill('Strejda');
-    await uncleShare.locator('#share-privacy-mode').selectOption('full');
+    await choosePrivacyIn(uncleShare, '#share-privacy-section', 'full');
     const [reply] = await Promise.all([
         uncle.waitForEvent('download'),
         uncleShare.getByRole('button', { name: 'Create file to send' }).click(),
@@ -71,7 +71,10 @@ test('share round-trip: welcome, collaboration bar, reply merge offer', { tag: '
     // The merge wizard opens over MY tree with the uncle's addition proposed.
     const merge = page.locator('#merge-modal');
     await expect(merge).toBeVisible();
-    await expect(merge).toContainText('Strycek');
+    // The guide's comparison: step 2 lists the uncle's addition.
+    await mergeCompare(merge);
+    await mergeGroup(merge, 'new');
+    await expect(merge.locator('#merge-match-list')).toContainText('Strycek');
 });
 
 test('a plain (non-shared) export shows no welcome screen', async ({ page, browser }, testInfo) => {

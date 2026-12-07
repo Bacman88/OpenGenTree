@@ -143,7 +143,7 @@ test('the undo toast, the duplicate hint and the timeline name a person with the
 
     // The timeline view's row.
     await page.locator('#view-mode-timeline').click();
-    await expect(page.locator('#timeline-container .tl-name')).toHaveText(['Ing. Jan Novák ml. 1901–?']);
+    await expect(page.locator('#timeline-container .timeline-bar:not(.is-pinned) .tl-name')).toHaveText(['Ing. Jan Novák ml. 1901–?']);
 });
 
 test('a research conflict about a title is named in words and marks the title\'s field', async ({ page }) => {
@@ -315,9 +315,9 @@ test('B-1: a research that knows no titles (1.12.1): three sends and loads never
     const older = page.locator('#research-older-block');
     await expect(older.locator('.research-sync-title')).toHaveText('The research has an older version');
     await expect(older.locator('.research-sync-sub')).toHaveText("it doesn't keep titles: they stay in the app only");
-    await expect(older.locator('.research-sync-status')).toHaveAttribute('title', "The research has an older version (1.12.1) that doesn't keep titles. Titles stay in the app only until the research is updated.");
+    await expect(older.locator('.research-sync-status')).toHaveAttribute('title', "The research has an older version (1.12.1) that doesn't keep titles. Until the research is updated, they stay in the app only.");
     await older.getByRole('menuitem', { name: 'Update…' }).click();
-    await expect(page.locator('#research-update-modal .research-update-intro')).toContainText("doesn't keep the titles before and after names");
+    await expect(page.locator('#research-update-modal .research-update-intro')).toContainText("doesn't keep titles. They stay in the app only");
 });
 
 

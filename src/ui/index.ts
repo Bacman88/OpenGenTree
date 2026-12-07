@@ -19,14 +19,14 @@ import {
     RelationContext,
     StromData,
     TreeId,
-    LAST_FOCUSED,
     LastFocusedMarker,
     PlaceGeo,
     EventParticipant,
     Source
 } from '../types.js';
+import { LAST_FOCUSED } from '../model-values.js';
 import { strings } from '../strings.js';
-import { parseGedcom, convertToStrom, GedcomConversionResult } from '../ged-parser.js';
+import { parseGedcom, convertToStrom, GedcomConversionResult, GedcomDecoding } from '../ged-parser.js';
 import {
     validateJsonImport,
     ValidationResult,
@@ -51,7 +51,18 @@ import { contextMenuMethods } from './context-menu.js';
 import { bottomSheetMethods } from './bottom-sheet.js';
 
 import { personModalMethods } from './person-modal.js';
+import { portraitActionsMethods, PendingPortrait } from './portrait-actions-ui.js';
+import { portraitPickerMethods } from './portrait-picker-ui.js';
+import { openPhotoModel, type PhotoModel } from './person-photo-model.js';
+import { unionPhotoMethods } from './union-photo-ui.js';
 import { personEventsMethods } from './person-events.js';
+import { sharedEventMethods } from './shared-event-ui.js';
+import { sharedLineMethods } from './shared-line-ui.js';
+import { derivedRowsMethods } from './derived-rows-ui.js';
+import { nameLinkMethods } from './name-link-ui.js';
+import { sameEventJoinMethods } from './same-event-join-ui.js';
+import { sharedUnifyMethods, type SharedUnifyState } from './shared-unify-ui.js';
+import type { SharedDraft } from '../shared-event-editor.js';
 import { coupleEventsMethods } from './couple-events-ui.js';
 import { sourcesMethods, CitationContext, ExcerptDraft } from './sources.js';
 import { attachmentsMethods } from './attachments-ui.js';
@@ -59,77 +70,156 @@ import { duplicateSuggestMethods } from './duplicate-suggest.js';
 import { relationModalMethods } from './relation-modal.js';
 import { dialogsMethods } from './dialogs.js';
 import { relationshipsPanelMethods } from './relationships-panel.js';
+import { marriageOrderDialogMethods } from './marriage-order-ui.js';
 import { searchMethods } from './search.js';
-import { importExportMethods } from './import-export.js';
+import { fulltextRevealMethods } from './fulltext-reveal.js';
+import { fulltextResultsMethods } from './fulltext-results-ui.js';
+import { fulltextResearchMethods } from './fulltext-research-ui.js';
+import { importExportMethods, type AfterImportOptions } from './import-export.js';
 import { mergeUiMethods } from './merge-ui.js';
+import { mergeHistoryMethods } from './merge-history-ui.js';
 import { encryptionUiMethods } from './encryption-ui.js';
-import { treeStatsMethods } from './tree-stats.js';
+import { healthErrorsMethods } from './tree-health-errors-ui.js';
+import { treeHealthMethods } from './tree-health-ui.js';
+import { treeHealthDialogMethods } from './tree-health-dialog-ui.js';
+import { treeHealthFindingsMethods } from './tree-health-findings-ui.js';
 import { treeManagementMethods } from './tree-management.js';
 import { treeActionsMethods } from './tree-actions.js';
 import { miscMethods } from './misc.js';
 import { appModeMethods } from './app-mode.js';
+import { browseModeMethods } from './browse-mode-ui.js';
 import { kinshipUiMethods } from './kinship-ui.js';
 import { archivesUiMethods } from './archives-ui.js';
 import { personSourcesMethods } from './person-sources-ui.js';
+import { personReadMethods } from './person-read-ui.js';
 import { personPageMethods } from './person-page-ui.js';
 import { researchActionsMethods } from './research-actions-ui.js';
 import { storyCompareMethods } from './story-compare-ui.js';
 import { cardFieldsUiMethods } from './card-fields-ui.js';
 import { personResearchMethods } from './person-research-ui.js';
 import { conflictDecideMethods } from './conflict-decide-ui.js';
+import { hypothesisWaitMethods } from './hypothesis-wait-ui.js';
+import { hypothesisWaitingMethods } from './hypothesis-waiting-ui.js';
 import { conflictPanelMethods } from './conflict-panel-ui.js';
 import { researchAdoptMethods } from './research-adopt-ui.js';
 import { researchInstallMethods } from './research-install-ui.js';
+import { researchDetachedMethods } from './research-detached-ui.js';
 import { materialMethods } from './material-ui.js';
 import { materialsMethods } from './materials-ui.js';
 import { materialsWindowMethods } from './materials-window.js';
 import { materialViewerMethods } from './material-viewer-ui.js';
 import { materialActionsMethods } from './material-actions-ui.js';
+import { materialSortMethods } from './material-sort-ui.js';
+import { materialDetailsMethods } from './material-details-ui.js';
+import { materialUsesMethods } from './material-uses-ui.js';
+import { materialAttachMethods } from './material-attach-ui.js';
+import { materialDeleteMethods } from './material-delete-ui.js';
+import { sourceRetractMethods } from './source-retract-ui.js';
+import { materialBulkMethods } from './material-bulk-ui.js';
+import { sourceDocsMethods } from './source-docs-ui.js';
 import { researchUpdateMethods } from './research-update-ui.js';
 import { researchChangesMethods } from './research-changes-ui.js';
 import { batchMethods } from './batch-ui.js';
 import { phoneMethods } from './phone-ui.js';
+import { deviceStartMethods } from './device-start-ui.js';
+import { deviceConnMethods } from './device-conn-ui.js';
+import { devicePhotosMethods } from './device-photos-ui.js';
+import { deviceModeMethods } from './device-mode-ui.js';
+import { phoneResearchMethods } from './phone-research-ui.js';
+import { deviceAgentMethods } from './device-agent-ui.js';
+import { deviceOfflineMethods } from './device-offline-ui.js';
+import { deviceProgressMethods } from './device-progress-ui.js';
+import { deviceDecideMethods } from './device-decide-ui.js';
 import { readDocumentMethods } from './read-document-ui.js';
 import { readProposeMethods } from './read-propose-ui.js';
 import { researchImagesMethods } from './research-images-ui.js';
+import { sourceConfirmMethods } from './source-confirm-ui.js';
+import { readSourceMethods } from './read-source-ui.js';
 import { readHistoryMethods } from './read-history-ui.js';
 import { evidenceUiMethods } from './evidence-ui.js';
 import { rodViewMethods } from './rod-view.js';
+import { selectionPickerMethods } from './selection-picker-ui.js';
+import { familyAxesDialogMethods } from './family-axes-dialog.js';
+import { mapScopeMethods } from './map-scope-ui.js';
+import { scopeSegMethods } from './scope-seg-ui.js';
+import { timelineScopeMethods } from './timeline-scope-ui.js';
 import { treeOverviewMethods } from './tree-overview.js';
+import { statsWindowMethods } from './tree-stats-ui.js';
+import { personListsMethods } from './person-lists-ui.js';
+import { personListNewMethods } from './person-list-new-ui.js';
+import { personListRuleMethods } from './person-list-rule-ui.js';
+import { personListAddMethods } from './person-list-add.js';
 import { cardSignalsUiMethods } from './card-signals-ui.js';
 import { researchOverviewMethods } from './research-overview-ui.js';
+import { liveSectionEditMethods } from './live-section-edit-ui.js';
 import { researchWaitingWriteMethods } from './research-waiting-write-ui.js';
+import { waitingTaskMethods } from './waiting-task-ui.js';
+import { researchBrowserMethods } from './research-browser-ui.js';
 import { researchRemovedMethods } from './research-removed-ui.js';
 import { researchDirectionsMethods } from './research-directions-ui.js';
+import { researchDiaryMethods } from './research-diary-ui.js';
+import { overviewWindowMethods } from './overview-window-ui.js';
+import { agentWindowMethods } from './agent-window-ui.js';
+import { directionFormMethods } from './direction-form-ui.js';
+import { researchOffLineMethods } from './research-offline-ui.js';
+import { queueWorkMethods } from './queue-work-dialog.js';
 import { liveFollowMethods } from './live-follow-ui.js';
+import { fanFollowMethods } from './fan-follow-ui.js';
+import { mapFollowMethods } from './map-follow-ui.js';
+import { followLegendMethods } from './follow-legend-ui.js';
 import { researchEdgeUiMethods } from './research-edge-ui.js';
 import { viewLinksUiMethods } from './view-links-ui.js';
 import { viewLinksListMethods } from './view-links-list-ui.js';
 import { exportImageMethods } from './export-image-ui.js';
+import { viewPrintMethods } from './view-print-ui.js';
 import { bookUiMethods } from './book-ui.js';
 import { familyPagesMethods } from './family-pages-ui.js';
 import { bookRodsUiMethods } from './book-rods-ui.js';
 import { lineageEditUiMethods } from './lineage-edit-ui.js';
 import { snapshotsUiMethods } from './snapshots-ui.js';
 import { minimapMethods, MinimapTransform, WorldBox } from './minimap.js';
+import { treeLegendMethods } from './tree-legend.js';
 import { genLabelsMethods } from './gen-labels.js';
 import { anniversariesUiMethods } from './anniversaries-ui.js';
 import { slideshowMethods } from './slideshow.js';
 import { mapMethods, MapScope } from './map-ui.js';
+import type { ViewScope } from '../view-scope.js';
+import { mapPathMethods } from './map-path-ui.js';
+import { mapLinesLegendMethods } from './map-lines-legend-ui.js';
+import type { LineMode } from '../map-lines.js';
+import { tableMethods } from './table-view/table-ui.js';
+import { tableResearchMethods } from './table-view/table-research-ui.js';
 import { placesManagerMethods } from './places-manager-ui.js';
+import { housesMethods } from './houses-ui.js';
+import { houseStateMethods } from './house-state-ui.js';
+import { houseMaterialMethods } from './house-material-ui.js';
+import { houseRequestMethods } from './house-request-ui.js';
+import { housePageMethods } from './house-page-ui.js';
+import { mapHousesMethods } from './map-houses-ui.js';
 import { placesResearchMethods } from './places-research-ui.js';
 import { placesIdentifyMethods } from './places-identify-ui.js';
 import { placeMenuMethods } from './place-menu-ui.js';
 import { placesFindMethods } from './places-find-ui.js';
 import { waitingPlacesMethods } from './waiting-places-ui.js';
+import { waitingAsideMethods } from './waiting-aside-ui.js';
+import { waitingImportMethods } from './waiting-import-ui.js';
 import type { PlaceStateFilter } from '../place-identity.js';
 import type { PlacesSort } from '../places.js';
+import type { PrivacyMark } from '../privacy.js';
 import { splitMethods } from './split-ui.js';
+import { structureMethods } from './structure-ui.js';
+import { giftTreeMethods } from './gift-tree-ui.js';
+import { structureSelectMethods } from './structure-select-ui.js';
 import { splitFamiliesMethods } from './split-families-ui.js';
 import { surnamesMethods } from './surnames-ui.js';
 import { surnameSuggestMethods } from './surname-suggest-ui.js';
 import { shareUiMethods } from './share-ui.js';
 import { researchPromoMethods } from './research-promo-ui.js';
+import { importNextMethods } from './import-next-ui.js';
+import { personReliabilityMethods } from './person-reliability-ui.js';
+import { verifyUiMethods } from './verify-ui.js';
+import { factOriginMethods } from './fact-origin-ui.js';
+import { exportGedcomMethods } from './export-gedcom-ui.js';
 import { familyWizardMethods } from './family-wizard.js';
 import { pwaUiMethods } from './pwa-ui.js';
 import { fileAccessMethods } from './file-access-ui.js';
@@ -139,8 +229,10 @@ import { researchSyncMethods } from './research-sync-ui.js';
 import { historyMethods } from './history-ui.js';
 import { historyKindsMethods } from './history-kinds-ui.js';
 import { historyAlignMethods } from './history-align-ui.js';
+import { sourceSplitMethods } from './source-split-ui.js';
 import { qualityMethods } from './quality-ui.js';
 import { researchFixesMethods } from './research-fixes-ui.js';
+import { verifyPersonMethods } from './verify-person-ui.js';
 import { duplicateVerdictsMethods } from './duplicate-verdicts-ui.js';
 import { historyManageMethods } from './history-manage-ui.js';
 import { historyDetailMethods } from './history-detail-ui.js';
@@ -148,13 +240,22 @@ import { historyMapMethods } from './history-map-ui.js';
 import { historyPlaceMethods } from './history-place-ui.js';
 import { historyCardMethods } from './history-card-ui.js';
 import { timelineHistoryMethods } from './timeline-history-ui.js';
+import { timelineDetailMethods } from './timeline-detail-ui.js';
+import { timelineZoomMethods } from './timeline-zoom-ui.js';
 import { researchOthersMethods } from './research-others-ui.js';
+import { researchLiveMethods } from './research-live-ui.js';
 import { researchFollowMethods } from './research-follow-ui.js';
 import { originalsMethods } from './originals-ui.js';
 import { researchTreeSettingsMethods } from './research-tree-settings-ui.js';
 import { researchLoadMethods } from './research-load-ui.js';
 import { tourMethods, TourStepDef } from './tour.js';
 import { releaseNotesMethods } from './release-notes-ui.js';
+import { helpMethods } from './help-ui.js';
+import { showcaseOpenMethods } from './showcase-open-ui.js';
+// View mode on the screens (spec 153 §4–§6): redrawn on strom:browse-changed.
+import { browseScreensMethods } from './browse-screens-ui.js';
+import { setUIGetter } from '../ui-ref.js';
+import { setHouseResearchSource } from '../validation.js';
 
 export class UIClass {
     currentId: PersonId | null = null;
@@ -174,6 +275,22 @@ export class UIClass {
     gedcomResult: GedcomConversionResult | null = null;
     /** This GEDCOM import brings images (null until the result dialog decides). */
     gedcomImportImages: boolean | null = null;
+    /** Raw bytes of the GEDCOM file in the result dialog (another encoding re-reads them). */
+    gedcomRawBuffer: ArrayBuffer | null = null;
+    /** How the GEDCOM file in the result dialog was decoded. */
+    gedcomDecoding: GedcomDecoding | null = null;
+    /** The encoding being read again (C53), while its select is locked. */
+    gedcomEncodingReading: string | null = null;
+    /** The GEDCOM file of the result dialog as picked: its name, sha256 and the day it was loaded (spec 066). */
+    gedcomFileInfo: { name: string; sha: string; at: string } | null = null;
+    /** A new tree from a GEDCOM file waits for the import dialog's OK: the file's import record. */
+    pendingGedcomImport: { importId?: string } | null = null;
+    /** The name of the JSON file read last (readJsonImportText): a new tree of it names it (spec 139 §7.2). */
+    jsonImportFileName: string | null = null;
+    /** A new tree from a JSON file waits for the import dialog's OK: the file's name. */
+    importTreeFileName: string | null = null;
+    /** What the last import brought (the import summary reads it). */
+    lastImport: ({ treeId: TreeId } & AfterImportOptions) | null = null;
     /** State of the optional checkbox of the last showChoice() dialog. */
     choiceCheckboxChecked = false;
     /** The source catalog's filter ("Transcription not verified" from Research for this tree). */
@@ -184,17 +301,11 @@ export class UIClass {
 
     // Tree management state
     renameTreeId: TreeId | null = null;
-    duplicateTreeId: TreeId | null = null;
-    mergeSourceTreeId: TreeId | null = null;
-    mergeTargetTreeId: TreeId | null = null;
-    // In-memory source for "Merge this view into…" (Primitive 3): the extracted
-    // subtree of the current view. When set, the merge-trees picker targets it
-    // instead of a source tree. Cleared when the picker closes.
-    mergeViewSourceData: StromData | null = null;
-    mergeViewSourceLabel: string | undefined = undefined;
     importTreeData: StromData | null = null;
     /** The `research` tie named by the JSON file being imported (restored on the new tree). */
     pendingImportResearch: { id: string; head?: string } | null = null;
+    /** The mark of the JSON file being imported when it is a protected one (spec 151 §13). */
+    pendingImportPrivacy: PrivacyMark | null = null;
     exportTargetTreeId: TreeId | null = null;
     defaultPersonTreeId: TreeId | null = null;
     snapshotsTreeId: TreeId | null = null;
@@ -207,7 +318,7 @@ export class UIClass {
     onLocalDataUnlocked: (() => Promise<void>) | null = null;  // Set by main.ts: reload + first render after unlock
     lockedDataReopen: (() => void) | null = null;          // The prompt the Unlock action reopens (null = default)
     newerNoticeTreeId: TreeId | null = null;               // The newer app's tree the read-only bar was raised for
-    exportPasswordCallback: ((password: string | null) => void) | null = null;
+    exportPasswordCallback: ((password: string | null) => unknown) | null = null;
     // Per-category byte sizes of the tree in the open export dialog, measured
     // once when the dialog opens so toggling a content checkbox never
     // re-stringifies the whole tree (see readExportContentSizes).
@@ -244,6 +355,8 @@ export class UIClass {
         nameVariants: string;
         refn: string;
         question: string;
+        /** The contact's e-mails as typed (comma-separated). */
+        emails: string;
         /** Quick-entry event fields (occupation note / residence place). */
         occupation: string;
         residence: string;
@@ -268,6 +381,23 @@ export class UIClass {
      */
     primaryNameDraft: PrimaryName | undefined = undefined;
     primaryNameInitial: PrimaryName | undefined = undefined;
+    /**
+     * Person modal: the portrait from the editor in the preview, with the
+     * whole photo or the attachment it was cut from and its crop — the
+     * portrait's source on Save (spec 107 §1, §2, §4); dropped on the next open.
+     */
+    pendingPortrait: PendingPortrait | null = null;
+    /**
+     * Person modal: its portrait as a value of its own (spec 116 I2) — never
+     * read from the preview; Save writes it only when changed in the dialog.
+     */
+    photoModel: PhotoModel = openPhotoModel(null, undefined);
+    /** Person modal: listening to images that come after the tree (once). */
+    personModalImagesWired: boolean = false;
+    /** Relationships panel: couple's photos changed in its session — no longer waited for once it is saved. */
+    relPhotoDrops: Set<import('../image-loads.js').FieldKey> = new Set();
+    /** Relationships panel: listening to images that come after the tree (once). */
+    relImagesWired: boolean = false;
 
     // Debounce timer for the live search filter/highlight.
     searchFilterTimer: ReturnType<typeof setTimeout> | null = null;
@@ -315,12 +445,20 @@ export class UIClass {
     citationFactChoice = false;
     /** Excerpts staged in the source editor (saved with the form, one undo step). */
     excerptDrafts: ExcerptDraft[] = [];
+    /** The crops of the edited source on their way when the editor opened (spec 116 §5): Save keeps those that came. */
+    excerptsWaitingAtOpen: Set<string> = new Set();
     /** Reliability picked in the source editor (QUAY 1–3, 0 kept from import). */
     sourceQualityDraft: number | undefined = undefined;
     /** The source as it was when the editor opened (Transcription verified, the research's reading). */
     sourceEditorOriginal: Partial<Source> | null = null;
     /** The research read this source and the user changed its transcript or page: the note stays until close. */
     sourceUserReadingShown = false;
+    /** "Use" on the editor's proposal: the folio, image and location before it, and the location it came from (for Undo). */
+    sourceLocationTaken: { folio: string; image: string; reference: string } | null = null;
+    /** The pending re-check of the editor's location line after typing in Other location. */
+    sourceLocationTimer: ReturnType<typeof setTimeout> | null = null;
+    /** The image field's help: pinned by a tap, shown on hover or on keyboard focus. */
+    sourceImageHelp = { pinned: false, hover: false, focus: false };
     /** Where the open source editor was reached from (for page crops and citing). */
     sourceEditorContext: CitationContext | null = null;
     /** The source shown in the viewer, and the citation chip it was opened from. */
@@ -328,6 +466,8 @@ export class UIClass {
     sourceViewerContext: CitationContext | null = null;
     /** The viewer opened from the research's history: only to read (no Edit, no entry from the same book). */
     sourceViewerReadOnly = false;
+    /** The viewer's citation was just removed from its citation bar (spec 095 R9: "Unlinked from …"). */
+    sourceViewerUncited = false;
     /** "Edit" in the viewer: reopen the viewer once the editor closes. */
     reopenViewerAfterEditor: string | null = null;
     /** The catalog was opened from the picker: go back to it on close. */
@@ -335,6 +475,8 @@ export class UIClass {
     /** The person whose "Sources" dialog is open, and the person-level rows it last drew. */
     personSourcesId: PersonId | null = null;
     personSourcesShown: Set<string> | null = null;
+    /** The sources the open person-sources dialog marks (a status tip's way to all of a fact's sources). */
+    personSourcesFocus: Set<string> | null = null;
     /** Ends the open "Hand the tree to the research?" dialog as "Don't hand over". */
     researchAdoptResolve: (() => void) | null = null;
     /** Cancel of the open "Load the research version?" (research-load-ui.ts). */
@@ -353,9 +495,14 @@ export class UIClass {
      * cards to fly to; null means the show ran in the view it started in.
      */
     slideshowReturnView: ViewMode | null = null;
+    /** Full screen was on before the show started: its end leaves it on. */
+    slideshowKeepsFullscreen = false;
 
     // Map view. mapCenter null = not framed yet (the next draw fits the places).
     mapScope: MapScope = 'view';
+    /** The Timeline's and the Table's scope (spec 098 §11.0, src/ui/scope-seg-ui.ts). */
+    timelineScope: ViewScope = 'view';
+    tableScope: ViewScope = 'tree';
     mapCenter: PlaceGeo | null = null;
     mapZoom = 5;
     /**
@@ -386,6 +533,22 @@ export class UIClass {
     mapTimePlaying = false;
     /** setInterval handle for playback, null when idle. Cleared on leave/toggle. */
     mapTimeTimer: number | null = null;
+    /**
+     * The ancestors' path to one person (spec 054): the person chosen, or
+     * null. While set (and the time mode on) the scope does not apply, but
+     * `mapScope` stays as it was and clearing the path brings it back.
+     */
+    mapPathTarget: PersonId | null = null;
+    /** The colours of the path by grandparent (quarter) or great-grandparent (eighth) line. */
+    mapLineMode: LineMode = 'quarter';
+    /** Off: every path line and point in --primary, the trunk still wider. */
+    mapLineColors = true;
+    /** The legend of the lines folded into its chip (a phone always starts folded). */
+    mapLegendCollapsed = false;
+    /** The pinned line of the legend (quarter or eighth index in the mode), null = none. */
+    mapLineFocus: number | null = null;
+    /** The line a legend row highlights while the pointer is over it (wins over the pinned one). */
+    mapLineHover: number | null = null;
 
     // Surname-spellings dialog: what is picked, and what to return to.
     surnamePicks: string[] = [];
@@ -433,6 +596,39 @@ export class UIClass {
     returnToEditPersonId: PersonId | null = null;  // Track if we should return to edit dialog
     /** Form values of the event / source editor at open (unsaved-changes check). */
     eventEditorSnapshot: string | null = null;
+    /** The event editor's "Shared with" draft (src/ui/shared-event-ui.ts); null for a couple's event. */
+    sharedDraft: SharedDraft | null = null;
+    /** A new own record of a part at another's event, prefilled until Save (src/ui/derived-rows-ui.ts, spec 085 §6c). */
+    recordOwnDraft: import('../derived-participations.js').OwnRecordPrefill | null = null;
+    /** A large household shows all its rows (not only the first five). */
+    sharedShowAll = false;
+    /** The shared event's person picker while open. */
+    sharedPicker: { chosen: PersonId[]; query: string; creating: boolean } | null = null;
+    /** The Unify dialog of a shared event's differing copies while open (src/ui/shared-unify-ui.ts). */
+    sharedUnify: SharedUnifyState | null = null;
+    /** A shared save joined records whose common fields differ: Unify is offered once the editor has closed (spec 085 K1.6 a). */
+    sharedUnifyAfterSave: { shareId: string; viewerId: PersonId } | null = null;
+    /** The button whose shared-event menu is open. */
+    sharedMenuOwner: HTMLElement | null = null;
+    /** Where the open shared-event menu's button stood (top, px) when it opened. */
+    sharedMenuAnchorTop = 0;
+    /**
+     * Closes the shared-event menu on a scroll or resize (bound once, so it
+     * can be removed); a scroll that leaves its button where it was (the
+     * dialog settling as the menu opens) keeps it.
+     */
+    sharedMenuCloser = (): void => {
+        const top = this.sharedMenuOwner?.getBoundingClientRect().top;
+        if (top !== undefined && Math.abs(top - this.sharedMenuAnchorTop) < 2) return;
+        this.closeSharedMenus();
+    };
+    /** Closes the shared-event menu on a press outside it and its button. */
+    sharedMenuOutside = (e: Event): void => {
+        const menu = document.getElementById('shared-event-menu');
+        const t = e.target as Node | null;
+        if (!menu || !t || menu.contains(t) || this.sharedMenuOwner?.contains(t)) return;
+        this.closeSharedMenus();
+    };
     sourceEditorSnapshot: string | null = null;
     /** The panel owns an open DataManager edit session (review S9). */
     relSessionOwned = false;
@@ -440,6 +636,12 @@ export class UIClass {
     relSessionListener = false;
     // Pending changes for relationships (not saved until user clicks Save)
     pendingPartnershipChanges: Map<PartnershipId, PartnershipUpdates> = new Map();
+    /** The order of the partners' unions moved in the panel (spec 152 §1), null = as stored. */
+    pendingMarriageOrder: PartnershipId[] | null = null;
+    /** The panel's state of that order: true = set by hand, false = back to by dates, null = as stored. */
+    pendingMarriageManual: boolean | null = null;
+    /** The person's unions when the panel opened: one added since is told "Added at the end" (spec 152 §6). */
+    relSessionUnions: Set<PartnershipId> | null = null;
 
     // Custom dialog promise resolver
     dialogResolve: ((value: boolean) => void) | null = null;
@@ -450,9 +652,13 @@ export class UIClass {
     personMergeOtherId: PersonId | null = null;
     personMergeFieldResolutions: Map<string, 'keep' | 'other'> = new Map();
     personMergePartnershipResolutions: Map<PartnershipId, 'merge' | 'keep_both'> = new Map();
+    /** Shares whose matching own event the person merge keeps apart (unticked). */
+    personMergeShareDetach: Set<string> = new Set();
 
     // Import-as-new-tree flag
     importToCurrentTree: boolean = false;
+    /** A Strom file chosen to add to this (open) tree through the merge guide (Change structure… › Add from a file, spec 139 §6.2). */
+    importIntoTreeId: TreeId | null = null;
 
     // Relationship calculator picker
     kinshipPicker: PersonPicker | null = null;
@@ -499,9 +705,39 @@ type PersonModalMethods = typeof personModalMethods;
 export interface UIClass extends PersonModalMethods {}
 Object.assign(UIClass.prototype, personModalMethods);
 
+type PortraitActionsMethods = typeof portraitActionsMethods;
+export interface UIClass extends PortraitActionsMethods {}
+Object.assign(UIClass.prototype, portraitActionsMethods);
+
+type PortraitPickerMethods = typeof portraitPickerMethods;
+export interface UIClass extends PortraitPickerMethods {}
+Object.assign(UIClass.prototype, portraitPickerMethods);
+
+type UnionPhotoMethods = typeof unionPhotoMethods;
+export interface UIClass extends UnionPhotoMethods {}
+Object.assign(UIClass.prototype, unionPhotoMethods);
+
 type PersonEventsMethods = typeof personEventsMethods;
+type SharedEventMethods = typeof sharedEventMethods;
 export interface UIClass extends PersonEventsMethods {}
+export interface UIClass extends SharedEventMethods {}
 Object.assign(UIClass.prototype, personEventsMethods);
+Object.assign(UIClass.prototype, sharedEventMethods);
+type SharedLineMethods = typeof sharedLineMethods;
+export interface UIClass extends SharedLineMethods {}
+Object.assign(UIClass.prototype, sharedLineMethods);
+type DerivedRowsMethods = typeof derivedRowsMethods;
+export interface UIClass extends DerivedRowsMethods {}
+Object.assign(UIClass.prototype, derivedRowsMethods);
+type NameLinkMethods = typeof nameLinkMethods;
+export interface UIClass extends NameLinkMethods {}
+Object.assign(UIClass.prototype, nameLinkMethods);
+type SameEventJoinMethods = typeof sameEventJoinMethods;
+export interface UIClass extends SameEventJoinMethods {}
+Object.assign(UIClass.prototype, sameEventJoinMethods);
+type SharedUnifyMethods = typeof sharedUnifyMethods;
+export interface UIClass extends SharedUnifyMethods {}
+Object.assign(UIClass.prototype, sharedUnifyMethods);
 
 type CoupleEventsMethods = typeof coupleEventsMethods;
 export interface UIClass extends CoupleEventsMethods {}
@@ -531,9 +767,25 @@ type RelationshipsPanelMethods = typeof relationshipsPanelMethods;
 export interface UIClass extends RelationshipsPanelMethods {}
 Object.assign(UIClass.prototype, relationshipsPanelMethods);
 
+type MarriageOrderDialogMethods = typeof marriageOrderDialogMethods;
+export interface UIClass extends MarriageOrderDialogMethods {}
+Object.assign(UIClass.prototype, marriageOrderDialogMethods);
+
 type SearchMethods = typeof searchMethods;
 export interface UIClass extends SearchMethods {}
 Object.assign(UIClass.prototype, searchMethods);
+
+type FulltextRevealMethods = typeof fulltextRevealMethods;
+export interface UIClass extends FulltextRevealMethods {}
+Object.assign(UIClass.prototype, fulltextRevealMethods);
+
+type FulltextResultsMethods = typeof fulltextResultsMethods;
+export interface UIClass extends FulltextResultsMethods {}
+Object.assign(UIClass.prototype, fulltextResultsMethods);
+
+type FulltextResearchMethods = typeof fulltextResearchMethods;
+export interface UIClass extends FulltextResearchMethods {}
+Object.assign(UIClass.prototype, fulltextResearchMethods);
 
 type ImportExportMethods = typeof importExportMethods;
 export interface UIClass extends ImportExportMethods {}
@@ -543,13 +795,29 @@ type MergeUiMethods = typeof mergeUiMethods;
 export interface UIClass extends MergeUiMethods {}
 Object.assign(UIClass.prototype, mergeUiMethods);
 
+type MergeHistoryMethods = typeof mergeHistoryMethods;
+export interface UIClass extends MergeHistoryMethods {}
+Object.assign(UIClass.prototype, mergeHistoryMethods);
+
 type EncryptionUiMethods = typeof encryptionUiMethods;
 export interface UIClass extends EncryptionUiMethods {}
 Object.assign(UIClass.prototype, encryptionUiMethods);
 
-type TreeStatsMethods = typeof treeStatsMethods;
-export interface UIClass extends TreeStatsMethods {}
-Object.assign(UIClass.prototype, treeStatsMethods);
+type HealthErrorsMethods = typeof healthErrorsMethods;
+export interface UIClass extends HealthErrorsMethods {}
+Object.assign(UIClass.prototype, healthErrorsMethods);
+
+type TreeHealthMethods = typeof treeHealthMethods;
+export interface UIClass extends TreeHealthMethods {}
+Object.assign(UIClass.prototype, treeHealthMethods);
+
+type TreeHealthDialogMethods = typeof treeHealthDialogMethods;
+export interface UIClass extends TreeHealthDialogMethods {}
+Object.assign(UIClass.prototype, treeHealthDialogMethods);
+
+type TreeHealthFindingsMethods = typeof treeHealthFindingsMethods;
+export interface UIClass extends TreeHealthFindingsMethods {}
+Object.assign(UIClass.prototype, treeHealthFindingsMethods);
 
 type TreeManagementMethods = typeof treeManagementMethods;
 export interface UIClass extends TreeManagementMethods {}
@@ -567,6 +835,10 @@ type AppModeMethods = typeof appModeMethods;
 export interface UIClass extends AppModeMethods {}
 Object.assign(UIClass.prototype, appModeMethods);
 
+type BrowseModeMethods = typeof browseModeMethods;
+export interface UIClass extends BrowseModeMethods {}
+Object.assign(UIClass.prototype, browseModeMethods);
+
 type KinshipUiMethods = typeof kinshipUiMethods;
 export interface UIClass extends KinshipUiMethods {}
 Object.assign(UIClass.prototype, kinshipUiMethods);
@@ -578,6 +850,10 @@ Object.assign(UIClass.prototype, archivesUiMethods);
 type PersonSourcesMethods = typeof personSourcesMethods;
 export interface UIClass extends PersonSourcesMethods {}
 Object.assign(UIClass.prototype, personSourcesMethods);
+
+type PersonReadMethods = typeof personReadMethods;
+export interface UIClass extends PersonReadMethods {}
+Object.assign(UIClass.prototype, personReadMethods);
 
 type PersonPageMethods = typeof personPageMethods;
 export interface UIClass extends PersonPageMethods {}
@@ -603,6 +879,13 @@ type ConflictDecideMethods = typeof conflictDecideMethods;
 export interface UIClass extends ConflictDecideMethods {}
 Object.assign(UIClass.prototype, conflictDecideMethods);
 
+type HypothesisWaitMethods = typeof hypothesisWaitMethods;
+export interface UIClass extends HypothesisWaitMethods {}
+Object.assign(UIClass.prototype, hypothesisWaitMethods);
+type HypothesisWaitingMethods = typeof hypothesisWaitingMethods;
+export interface UIClass extends HypothesisWaitingMethods {}
+Object.assign(UIClass.prototype, hypothesisWaitingMethods);
+
 type ConflictPanelMethods = typeof conflictPanelMethods;
 export interface UIClass extends ConflictPanelMethods {}
 Object.assign(UIClass.prototype, conflictPanelMethods);
@@ -614,6 +897,10 @@ Object.assign(UIClass.prototype, researchAdoptMethods);
 type ResearchInstallMethods = typeof researchInstallMethods;
 export interface UIClass extends ResearchInstallMethods {}
 Object.assign(UIClass.prototype, researchInstallMethods);
+
+type ResearchDetachedMethods = typeof researchDetachedMethods;
+export interface UIClass extends ResearchDetachedMethods {}
+Object.assign(UIClass.prototype, researchDetachedMethods);
 
 type MaterialMethods = typeof materialMethods;
 export interface UIClass extends MaterialMethods {}
@@ -635,6 +922,38 @@ type MaterialActionsMethods = typeof materialActionsMethods;
 export interface UIClass extends MaterialActionsMethods {}
 Object.assign(UIClass.prototype, materialActionsMethods);
 
+type MaterialSortMethods = typeof materialSortMethods;
+export interface UIClass extends MaterialSortMethods {}
+Object.assign(UIClass.prototype, materialSortMethods);
+
+type MaterialDetailsMethods = typeof materialDetailsMethods;
+export interface UIClass extends MaterialDetailsMethods {}
+Object.assign(UIClass.prototype, materialDetailsMethods);
+
+type MaterialUsesMethods = typeof materialUsesMethods;
+export interface UIClass extends MaterialUsesMethods {}
+Object.assign(UIClass.prototype, materialUsesMethods);
+
+type MaterialAttachMethods = typeof materialAttachMethods;
+export interface UIClass extends MaterialAttachMethods {}
+Object.assign(UIClass.prototype, materialAttachMethods);
+
+type MaterialDeleteMethods = typeof materialDeleteMethods;
+export interface UIClass extends MaterialDeleteMethods {}
+Object.assign(UIClass.prototype, materialDeleteMethods);
+
+type SourceRetractMethods = typeof sourceRetractMethods;
+export interface UIClass extends SourceRetractMethods {}
+Object.assign(UIClass.prototype, sourceRetractMethods);
+
+type MaterialBulkMethods = typeof materialBulkMethods;
+export interface UIClass extends MaterialBulkMethods {}
+Object.assign(UIClass.prototype, materialBulkMethods);
+
+type SourceDocsMethods = typeof sourceDocsMethods;
+export interface UIClass extends SourceDocsMethods {}
+Object.assign(UIClass.prototype, sourceDocsMethods);
+
 type ResearchUpdateMethods = typeof researchUpdateMethods;
 export interface UIClass extends ResearchUpdateMethods {}
 Object.assign(UIClass.prototype, researchUpdateMethods);
@@ -651,6 +970,35 @@ type PhoneMethods = typeof phoneMethods;
 export interface UIClass extends PhoneMethods {}
 Object.assign(UIClass.prototype, phoneMethods);
 
+type DeviceStartMethods = typeof deviceStartMethods;
+export interface UIClass extends DeviceStartMethods {}
+Object.assign(UIClass.prototype, deviceStartMethods);
+
+type DeviceConnMethods = typeof deviceConnMethods;
+export interface UIClass extends DeviceConnMethods {}
+Object.assign(UIClass.prototype, deviceConnMethods);
+type DevicePhotosMethods = typeof devicePhotosMethods;
+export interface UIClass extends DevicePhotosMethods {}
+Object.assign(UIClass.prototype, devicePhotosMethods);
+type DeviceModeMethods = typeof deviceModeMethods;
+export interface UIClass extends DeviceModeMethods {}
+Object.assign(UIClass.prototype, deviceModeMethods);
+type PhoneResearchMethods = typeof phoneResearchMethods;
+export interface UIClass extends PhoneResearchMethods {}
+Object.assign(UIClass.prototype, phoneResearchMethods);
+type DeviceAgentMethods = typeof deviceAgentMethods;
+export interface UIClass extends DeviceAgentMethods {}
+Object.assign(UIClass.prototype, deviceAgentMethods);
+type DeviceOfflineMethods = typeof deviceOfflineMethods;
+export interface UIClass extends DeviceOfflineMethods {}
+Object.assign(UIClass.prototype, deviceOfflineMethods);
+type DeviceProgressMethods = typeof deviceProgressMethods;
+export interface UIClass extends DeviceProgressMethods {}
+Object.assign(UIClass.prototype, deviceProgressMethods);
+type DeviceDecideMethods = typeof deviceDecideMethods;
+export interface UIClass extends DeviceDecideMethods {}
+Object.assign(UIClass.prototype, deviceDecideMethods);
+
 type ReadDocumentMethods = typeof readDocumentMethods;
 export interface UIClass extends ReadDocumentMethods {}
 Object.assign(UIClass.prototype, readDocumentMethods);
@@ -658,6 +1006,14 @@ Object.assign(UIClass.prototype, readDocumentMethods);
 type ResearchImagesMethods = typeof researchImagesMethods;
 export interface UIClass extends ResearchImagesMethods {}
 Object.assign(UIClass.prototype, researchImagesMethods);
+
+type SourceConfirmMethods = typeof sourceConfirmMethods;
+export interface UIClass extends SourceConfirmMethods {}
+Object.assign(UIClass.prototype, sourceConfirmMethods);
+
+type ReadSourceMethods = typeof readSourceMethods;
+export interface UIClass extends ReadSourceMethods {}
+Object.assign(UIClass.prototype, readSourceMethods);
 
 type ReadProposeMethods = typeof readProposeMethods;
 export interface UIClass extends ReadProposeMethods {}
@@ -672,12 +1028,18 @@ Object.assign(UIClass.prototype, historyKindsMethods);
 type HistoryAlignMethods = typeof historyAlignMethods;
 export interface UIClass extends HistoryAlignMethods {}
 Object.assign(UIClass.prototype, historyAlignMethods);
+type SourceSplitMethods = typeof sourceSplitMethods;
+export interface UIClass extends SourceSplitMethods {}
+Object.assign(UIClass.prototype, sourceSplitMethods);
 type QualityMethods = typeof qualityMethods;
 export interface UIClass extends QualityMethods {}
 Object.assign(UIClass.prototype, qualityMethods);
 type ResearchFixesMethods = typeof researchFixesMethods;
 export interface UIClass extends ResearchFixesMethods {}
 Object.assign(UIClass.prototype, researchFixesMethods);
+type VerifyPersonMethods = typeof verifyPersonMethods;
+export interface UIClass extends VerifyPersonMethods {}
+Object.assign(UIClass.prototype, verifyPersonMethods);
 type DuplicateVerdictsMethods = typeof duplicateVerdictsMethods;
 export interface UIClass extends DuplicateVerdictsMethods {}
 Object.assign(UIClass.prototype, duplicateVerdictsMethods);
@@ -705,6 +1067,13 @@ Object.assign(UIClass.prototype, historyCardMethods);
 type TimelineHistoryMethods = typeof timelineHistoryMethods;
 export interface UIClass extends TimelineHistoryMethods {}
 Object.assign(UIClass.prototype, timelineHistoryMethods);
+type TimelineDetailMethods = typeof timelineDetailMethods;
+export interface UIClass extends TimelineDetailMethods {}
+Object.assign(UIClass.prototype, timelineDetailMethods);
+
+type TimelineZoomMethods = typeof timelineZoomMethods;
+export interface UIClass extends TimelineZoomMethods {}
+Object.assign(UIClass.prototype, timelineZoomMethods);
 
 type ReadHistoryMethods = typeof readHistoryMethods;
 export interface UIClass extends ReadHistoryMethods {}
@@ -716,9 +1085,39 @@ Object.assign(UIClass.prototype, evidenceUiMethods);
 type RodViewMethods = typeof rodViewMethods;
 export interface UIClass extends RodViewMethods {}
 Object.assign(UIClass.prototype, rodViewMethods);
+type SelectionPickerMethods = typeof selectionPickerMethods;
+export interface UIClass extends SelectionPickerMethods {}
+Object.assign(UIClass.prototype, selectionPickerMethods);
+type FamilyAxesDialogMethods = typeof familyAxesDialogMethods;
+export interface UIClass extends FamilyAxesDialogMethods {}
+Object.assign(UIClass.prototype, familyAxesDialogMethods);
+type MapScopeMethods = typeof mapScopeMethods;
+export interface UIClass extends MapScopeMethods {}
+Object.assign(UIClass.prototype, mapScopeMethods);
+type ScopeSegMethods = typeof scopeSegMethods;
+export interface UIClass extends ScopeSegMethods {}
+Object.assign(UIClass.prototype, scopeSegMethods);
+type TimelineScopeMethods = typeof timelineScopeMethods;
+export interface UIClass extends TimelineScopeMethods {}
+Object.assign(UIClass.prototype, timelineScopeMethods);
 type TreeOverviewMethods = typeof treeOverviewMethods;
 export interface UIClass extends TreeOverviewMethods {}
 Object.assign(UIClass.prototype, treeOverviewMethods);
+type StatsWindowMethods = typeof statsWindowMethods;
+export interface UIClass extends StatsWindowMethods {}
+Object.assign(UIClass.prototype, statsWindowMethods);
+type PersonListsMethods = typeof personListsMethods;
+export interface UIClass extends PersonListsMethods {}
+Object.assign(UIClass.prototype, personListsMethods);
+type PersonListNewMethods = typeof personListNewMethods;
+export interface UIClass extends PersonListNewMethods {}
+Object.assign(UIClass.prototype, personListNewMethods);
+type PersonListRuleMethods = typeof personListRuleMethods;
+export interface UIClass extends PersonListRuleMethods {}
+Object.assign(UIClass.prototype, personListRuleMethods);
+type PersonListAddMethods = typeof personListAddMethods;
+export interface UIClass extends PersonListAddMethods {}
+Object.assign(UIClass.prototype, personListAddMethods);
 
 type CardSignalsUiMethods = typeof cardSignalsUiMethods;
 export interface UIClass extends CardSignalsUiMethods {}
@@ -728,9 +1127,21 @@ type ResearchOverviewMethods = typeof researchOverviewMethods;
 export interface UIClass extends ResearchOverviewMethods {}
 Object.assign(UIClass.prototype, researchOverviewMethods);
 
+type LiveSectionEditMethods = typeof liveSectionEditMethods;
+export interface UIClass extends LiveSectionEditMethods {}
+Object.assign(UIClass.prototype, liveSectionEditMethods);
+
 type ResearchWaitingWriteMethods = typeof researchWaitingWriteMethods;
 export interface UIClass extends ResearchWaitingWriteMethods {}
 Object.assign(UIClass.prototype, researchWaitingWriteMethods);
+
+type WaitingTaskMethods = typeof waitingTaskMethods;
+export interface UIClass extends WaitingTaskMethods {}
+Object.assign(UIClass.prototype, waitingTaskMethods);
+
+type ResearchBrowserMethods = typeof researchBrowserMethods;
+export interface UIClass extends ResearchBrowserMethods {}
+Object.assign(UIClass.prototype, researchBrowserMethods);
 
 type ResearchRemovedMethods = typeof researchRemovedMethods;
 export interface UIClass extends ResearchRemovedMethods {}
@@ -740,9 +1151,45 @@ type ResearchDirectionsMethods = typeof researchDirectionsMethods;
 export interface UIClass extends ResearchDirectionsMethods {}
 Object.assign(UIClass.prototype, researchDirectionsMethods);
 
+type ResearchDiaryMethods = typeof researchDiaryMethods;
+export interface UIClass extends ResearchDiaryMethods {}
+Object.assign(UIClass.prototype, researchDiaryMethods);
+
+type OverviewWindowMethods = typeof overviewWindowMethods;
+export interface UIClass extends OverviewWindowMethods {}
+Object.assign(UIClass.prototype, overviewWindowMethods);
+
+type AgentWindowMethods = typeof agentWindowMethods;
+export interface UIClass extends AgentWindowMethods {}
+Object.assign(UIClass.prototype, agentWindowMethods);
+
+type DirectionFormMethods = typeof directionFormMethods;
+export interface UIClass extends DirectionFormMethods {}
+Object.assign(UIClass.prototype, directionFormMethods);
+
+type ResearchOffLineMethods = typeof researchOffLineMethods;
+export interface UIClass extends ResearchOffLineMethods {}
+Object.assign(UIClass.prototype, researchOffLineMethods);
+
+type QueueWorkMethods = typeof queueWorkMethods;
+export interface UIClass extends QueueWorkMethods {}
+Object.assign(UIClass.prototype, queueWorkMethods);
+
 type LiveFollowMethods = typeof liveFollowMethods;
 export interface UIClass extends LiveFollowMethods {}
 Object.assign(UIClass.prototype, liveFollowMethods);
+
+type FanFollowMethods = typeof fanFollowMethods;
+export interface UIClass extends FanFollowMethods {}
+Object.assign(UIClass.prototype, fanFollowMethods);
+
+type MapFollowMethods = typeof mapFollowMethods;
+export interface UIClass extends MapFollowMethods {}
+Object.assign(UIClass.prototype, mapFollowMethods);
+
+type FollowLegendMethods = typeof followLegendMethods;
+export interface UIClass extends FollowLegendMethods {}
+Object.assign(UIClass.prototype, followLegendMethods);
 
 type ResearchEdgeUiMethods = typeof researchEdgeUiMethods;
 export interface UIClass extends ResearchEdgeUiMethods {}
@@ -759,6 +1206,10 @@ Object.assign(UIClass.prototype, viewLinksListMethods);
 type ExportImageMethods = typeof exportImageMethods;
 export interface UIClass extends ExportImageMethods {}
 Object.assign(UIClass.prototype, exportImageMethods);
+
+type ViewPrintMethods = typeof viewPrintMethods;
+export interface UIClass extends ViewPrintMethods {}
+Object.assign(UIClass.prototype, viewPrintMethods);
 
 type BookUiMethods = typeof bookUiMethods;
 export interface UIClass extends BookUiMethods {}
@@ -784,6 +1235,10 @@ type MinimapMethods = typeof minimapMethods;
 export interface UIClass extends MinimapMethods {}
 Object.assign(UIClass.prototype, minimapMethods);
 
+type TreeLegendMethods = typeof treeLegendMethods;
+export interface UIClass extends TreeLegendMethods {}
+Object.assign(UIClass.prototype, treeLegendMethods);
+
 type GenLabelsMethods = typeof genLabelsMethods;
 export interface UIClass extends GenLabelsMethods {}
 Object.assign(UIClass.prototype, genLabelsMethods);
@@ -800,9 +1255,43 @@ type MapMethods = typeof mapMethods;
 export interface UIClass extends MapMethods {}
 Object.assign(UIClass.prototype, mapMethods);
 
+type MapPathMethods = typeof mapPathMethods;
+export interface UIClass extends MapPathMethods {}
+Object.assign(UIClass.prototype, mapPathMethods);
+
+type MapLinesLegendMethods = typeof mapLinesLegendMethods;
+export interface UIClass extends MapLinesLegendMethods {}
+Object.assign(UIClass.prototype, mapLinesLegendMethods);
+
+type TableMethods = typeof tableMethods;
+export interface UIClass extends TableMethods {}
+Object.assign(UIClass.prototype, tableMethods);
+
+type TableResearchMethods = typeof tableResearchMethods;
+export interface UIClass extends TableResearchMethods {}
+Object.assign(UIClass.prototype, tableResearchMethods);
+
 type PlacesManagerMethods = typeof placesManagerMethods;
 export interface UIClass extends PlacesManagerMethods {}
 Object.assign(UIClass.prototype, placesManagerMethods);
+type HousesMethods = typeof housesMethods;
+export interface UIClass extends HousesMethods {}
+Object.assign(UIClass.prototype, housesMethods);
+type HouseStateMethods = typeof houseStateMethods;
+export interface UIClass extends HouseStateMethods {}
+Object.assign(UIClass.prototype, houseStateMethods);
+type HouseMaterialMethods = typeof houseMaterialMethods;
+export interface UIClass extends HouseMaterialMethods {}
+Object.assign(UIClass.prototype, houseMaterialMethods);
+type HouseRequestMethods = typeof houseRequestMethods;
+export interface UIClass extends HouseRequestMethods {}
+Object.assign(UIClass.prototype, houseRequestMethods);
+type HousePageMethods = typeof housePageMethods;
+export interface UIClass extends HousePageMethods {}
+Object.assign(UIClass.prototype, housePageMethods);
+type MapHousesMethods = typeof mapHousesMethods;
+export interface UIClass extends MapHousesMethods {}
+Object.assign(UIClass.prototype, mapHousesMethods);
 
 type PlacesResearchMethods = typeof placesResearchMethods;
 export interface UIClass extends PlacesResearchMethods {}
@@ -824,9 +1313,29 @@ type WaitingPlacesMethods = typeof waitingPlacesMethods;
 export interface UIClass extends WaitingPlacesMethods {}
 Object.assign(UIClass.prototype, waitingPlacesMethods);
 
+type WaitingAsideMethods = typeof waitingAsideMethods;
+export interface UIClass extends WaitingAsideMethods {}
+Object.assign(UIClass.prototype, waitingAsideMethods);
+
+type WaitingImportMethods = typeof waitingImportMethods;
+export interface UIClass extends WaitingImportMethods {}
+Object.assign(UIClass.prototype, waitingImportMethods);
+
 type SplitMethods = typeof splitMethods;
 export interface UIClass extends SplitMethods {}
 Object.assign(UIClass.prototype, splitMethods);
+
+type StructureMethods = typeof structureMethods;
+export interface UIClass extends StructureMethods {}
+Object.assign(UIClass.prototype, structureMethods);
+
+type GiftTreeMethods = typeof giftTreeMethods;
+export interface UIClass extends GiftTreeMethods {}
+Object.assign(UIClass.prototype, giftTreeMethods);
+
+type StructureSelectMethods = typeof structureSelectMethods;
+export interface UIClass extends StructureSelectMethods {}
+Object.assign(UIClass.prototype, structureSelectMethods);
 
 type SplitFamiliesMethods = typeof splitFamiliesMethods;
 export interface UIClass extends SplitFamiliesMethods {}
@@ -870,6 +1379,10 @@ Object.assign(UIClass.prototype, researchSyncMethods);
 type ResearchOthersMethods = typeof researchOthersMethods;
 export interface UIClass extends ResearchOthersMethods {}
 Object.assign(UIClass.prototype, researchOthersMethods);
+
+type ResearchLiveMethods = typeof researchLiveMethods;
+export interface UIClass extends ResearchLiveMethods {}
+Object.assign(UIClass.prototype, researchLiveMethods);
 type ResearchFollowMethods = typeof researchFollowMethods;
 export interface UIClass extends ResearchFollowMethods {}
 Object.assign(UIClass.prototype, researchFollowMethods);
@@ -890,6 +1403,26 @@ type ResearchPromoMethods = typeof researchPromoMethods;
 export interface UIClass extends ResearchPromoMethods {}
 Object.assign(UIClass.prototype, researchPromoMethods);
 
+type ImportNextMethods = typeof importNextMethods;
+export interface UIClass extends ImportNextMethods {}
+Object.assign(UIClass.prototype, importNextMethods);
+
+type PersonReliabilityMethods = typeof personReliabilityMethods;
+export interface UIClass extends PersonReliabilityMethods {}
+Object.assign(UIClass.prototype, personReliabilityMethods);
+
+type VerifyUiMethods = typeof verifyUiMethods;
+export interface UIClass extends VerifyUiMethods {}
+Object.assign(UIClass.prototype, verifyUiMethods);
+
+type FactOriginMethods = typeof factOriginMethods;
+export interface UIClass extends FactOriginMethods {}
+Object.assign(UIClass.prototype, factOriginMethods);
+
+type ExportGedcomMethods = typeof exportGedcomMethods;
+export interface UIClass extends ExportGedcomMethods {}
+Object.assign(UIClass.prototype, exportGedcomMethods);
+
 type TourMethods = typeof tourMethods;
 export interface UIClass extends TourMethods {}
 Object.assign(UIClass.prototype, tourMethods);
@@ -898,4 +1431,21 @@ type ReleaseNotesMethods = typeof releaseNotesMethods;
 export interface UIClass extends ReleaseNotesMethods {}
 Object.assign(UIClass.prototype, releaseNotesMethods);
 
+type HelpMethods = typeof helpMethods;
+export interface UIClass extends HelpMethods {}
+Object.assign(UIClass.prototype, helpMethods);
+
+type ShowcaseOpenMethods = typeof showcaseOpenMethods;
+export interface UIClass extends ShowcaseOpenMethods {}
+Object.assign(UIClass.prototype, showcaseOpenMethods);
+
+type BrowseScreensMethods = typeof browseScreensMethods;
+export interface UIClass extends BrowseScreensMethods {}
+Object.assign(UIClass.prototype, browseScreensMethods);
+
 export const UI = new UIClass();
+
+// The modules that UI itself depends on reach it through getUI() (src/ui-ref.ts).
+setUIGetter(() => UI);
+// The checks of houses read the research's list of houses the UI keeps (spec 145 T9).
+setHouseResearchSource(data => UI.houseValidationResearch(data));

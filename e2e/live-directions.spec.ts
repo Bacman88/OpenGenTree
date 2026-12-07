@@ -49,6 +49,11 @@ interface Bridge {
     statusAsks: number;
     /** What the research takes (`/status.accepts`); absent: an older research that does not say. */
     accepts?: Record<string, unknown>;
+    /** The next `/status` is answered as it was when asked, but only once this settles. */
+    hold?: Promise<void>;
+    /** Asks held so far, and those answered after their hold. */
+    held?: number;
+    heldSent?: number;
 }
 
 const AGENT = { who: 'agent-matriky', since: ago(16), task: 'T0101 Matriky Chlumy', person: 'P0012', research: 'G0001', session: 'N0132' };
@@ -80,6 +85,16 @@ async function follow(page: Page, researches: Record<string, unknown>[] = DIRECT
     await page.route(`${BRIDGE}/**`, async (route) => {
         const path = new URL(route.request().url()).pathname;
         if (path.endsWith('/status')) bridge.statusAsks++;
+        if (path.endsWith('/status') && bridge.hold) {
+            const hold = bridge.hold;
+            delete bridge.hold;
+            bridge.held = (bridge.held ?? 0) + 1;
+            const body = JSON.stringify(status());
+            await hold;
+            await route.fulfill({ status: 200, headers: { ...cors, 'content-type': 'application/json' }, body });
+            bridge.heldSent = (bridge.heldSent ?? 0) + 1;
+            return;
+        }
         if (path.endsWith('/status')) return route.fulfill({ status: 200, headers: { ...cors, 'content-type': 'application/json' }, body: JSON.stringify(status()) });
         if (path.endsWith('/tree.ged')) return route.fulfill({ status: 200, headers: { ...cors, 'content-type': 'text/plain; charset=utf-8' }, body: GED });
         if (path.endsWith('/events')) {
@@ -197,6 +212,44 @@ test.describe('research directions', () => {
         const now = ov(page).locator('.research-overview__now-row', { hasText: 'agent-scitani' });
         await now.locator('.link-button', { hasText: 'Show in tree' }).click();
         await expect(card(page, 'Marie')).toBeVisible();
+    });
+
+    test('Show in tree with a long layout: the canvas overlay is on before the layout, seen and held (8a)', async ({ page }) => {
+        await follow(page, DIRECTIONS, undefined, [AGENT, { ...OUTSIDE, research: 'G0099' }]);
+        await openOverview(page);
+        await expect(card(page, 'Marie')).toHaveCount(0);
+        // The layout made long (300 ms in one go), and what the tree's area says around it.
+        await page.evaluate(() => {
+            const w = window as unknown as { __cb: { atLayout: string[]; added: number; removed: number; shown: boolean; layoutEnd: number } };
+            w.__cb = { atLayout: [], added: 0, removed: 0, shown: false, layoutEnd: 0 };
+            const R = window.Strom.TreeRenderer as { setFocus: (...a: unknown[]) => unknown };
+            const orig = R.setFocus.bind(R);
+            R.setFocus = (...a: unknown[]) => {
+                w.__cb.atLayout.push(document.querySelector('#tree-container > .canvas-busy')?.textContent ?? '');
+                const end = performance.now() + 300;
+                while (performance.now() < end) { /* the layout of a large tree */ }
+                const r = orig(...a);
+                w.__cb.layoutEnd = performance.now();
+                return r;
+            };
+            new MutationObserver(recs => {
+                for (const r of recs) {
+                    for (const n of r.addedNodes) if ((n as Element).classList?.contains('canvas-busy')) w.__cb.added = performance.now();
+                    for (const n of r.removedNodes) if ((n as Element).classList?.contains('canvas-busy')) w.__cb.removed = performance.now();
+                    if (r.type === 'attributes' && (r.target as Element).classList?.contains('canvas-busy')) w.__cb.shown = true;
+                }
+            }).observe(document.getElementById('tree-container')!, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-shown'] });
+        });
+        const now = ov(page).locator('.research-overview__now-row', { hasText: 'agent-scitani' });
+        await now.locator('.link-button', { hasText: 'Show in tree' }).click();
+        await expect(card(page, 'Marie')).toBeVisible();
+        await expect(page.locator('#tree-container > .canvas-busy')).toHaveCount(0);
+        const cb = await page.evaluate(() => (window as unknown as { __cb: { atLayout: string[]; added: number; removed: number; shown: boolean; layoutEnd: number } }).__cb);
+        expect(cb.atLayout).toEqual(['Calculating the layout…']);
+        expect(cb.shown).toBe(true);
+        // Seen past 120 ms of a 300 ms layout, so it stays until 420 ms after it was painted.
+        expect(cb.removed - cb.added).toBeGreaterThanOrEqual(400);
+        expect(cb.removed).toBeGreaterThan(cb.layoutEnd);
     });
 
     test('one direction and work outside it: the section with both rows', async ({ page }) => {
@@ -390,6 +443,32 @@ test.describe('research directions', () => {
         expect(bridge.statusAsks - before).toBe(1);
     });
 
+    test('a status asked before the agent stopped answers late: the arc outside the directions and in Now stays off (1106)', async ({ page }) => {
+        await openStream(page);
+        const bridge = await follow(page, DIRECTIONS.map(d => ({ ...d, working: false })), undefined, [OUTSIDE]);
+        await openOverview(page);
+        const arc = ov(page).locator('.research-direction--outside .agent-mark--spin');
+        await expect(arc).toHaveCount(1);
+        // Someone works outside the directions: the status asked soon after is held, as a slow bridge answers it,
+        // with what it said when asked (the run still at work).
+        let release!: () => void;
+        bridge.hold = new Promise<void>((r) => { release = r; });
+        await emit(page, 'working', [OUTSIDE]);
+        await expect.poll(() => bridge.held ?? 0).toBe(1);
+        // The run ends: the event says nobody works.
+        bridge.working = [];
+        await emit(page, 'working', []);
+        await expect(ov(page)).toContainText('Nobody is working');
+        await expect(arc).toHaveCount(0);
+        // The old answer comes now: it does not bring the run back.
+        release();
+        await expect.poll(() => bridge.heldSent ?? 0).toBe(1);
+        await page.waitForTimeout(300);
+        expect(await arc.count()).toBe(0);
+        await expect(ov(page)).toContainText('Nobody is working');
+        await expect(ov(page).locator('.research-overview__now-row', { hasText: 'agent-scitani' })).toHaveCount(0);
+    });
+
     // K5.2 (A2): switched to an archive while followed, or the agent gone from this computer: nobody to follow.
     // The bridge keeps its stream open (hello once): the switch comes as a change (`strom mode archive`
     // commits), or as nothing at all on the stream (the agent gone) and only the regular ask says it.
@@ -421,9 +500,11 @@ test.describe('research directions', () => {
             const menu = page.locator('#research-menu');
             await expect(menu).toBeVisible();
             await expect(menu.locator('#research-menu-following')).toHaveCount(0);
-            for (const id of ['research-item-chat', 'research-item-live', 'research-item-overview', 'research-item-waiting']) {
+            for (const id of ['research-item-chat', 'research-item-live', 'research-item-stop', 'research-item-waiting']) {
                 await expect(menu.locator(`#${id}`)).toHaveCount(0);
             }
+            // The overview stays offered, followed or not (spec 057 §7.1).
+            await expect(menu.locator('#research-item-overview')).toHaveCount(1);
             await expect(page.locator('body')).not.toContainText('Back to the agent');
             expect(await page.evaluate(() => window.Strom.UI.researchWaiting()?.items.length ?? 0)).toBe(0);
             // The tree can be edited.

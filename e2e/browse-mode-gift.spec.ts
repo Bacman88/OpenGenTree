@@ -1,0 +1,360 @@
+import { test, expect, Page, Browser, ConsoleMessage } from '@playwright/test';
+import { writeFileSync, readFileSync } from 'fs';
+import { pathToFileURL } from 'url';
+import { openApp, seedTree, card, seedResearchPromoSeen, seedWhatsNewSeen, seedSetting } from './helpers.js';
+
+/**
+ * View mode (spec 153 §7, §9, §11) in a gift's app and an HTML export: the
+ * file opens for reading, Edit saves it in this browser in one click, the
+ * export's switch is off at every opening, keys and dropped files change
+ * nothing, and a phone has the state sheet and the More sheet's set.
+ */
+
+const PEOPLE = {
+    jan: { firstName: 'Jan', lastName: 'Novak', gender: 'male' as const, partners: ['eva'], birthDate: '1950-03-01' },
+    eva: { firstName: 'Eva', lastName: 'Novakova', gender: 'female' as const, partners: ['jan'] },
+    petr: { firstName: 'Petr', lastName: 'Novak', gender: 'male' as const, parents: ['jan', 'eva'] },
+};
+
+/** Every refused edit in the console: a background writer that ran in View mode (none may). */
+function watchRefusals(page: Page): string[] {
+    const refused: string[] = [];
+    page.on('console', (m: ConsoleMessage) => { if (m.text().includes('[browse-mode] edit refused')) refused.push(m.text()); });
+    return refused;
+}
+
+/** A gift's app (AppExporter.buildFocusAppBlob, as the gift package writes it) of the seeded tree, saved as a file. */
+async function giftApp(page: Page, path: string, sender: boolean): Promise<void> {
+    const html = await page.evaluate(async (withSender) => {
+        const blob = await window.Strom.AppExporter.buildFocusAppBlob(window.Strom.DataManager.getData(), {
+            treeName: 'Novak family',
+            ...(withSender ? { senderName: 'Jana Example', senderMessage: 'For the family album.' } : {}),
+        });
+        return blob.text();
+    }, sender);
+    expect(html).toContain('"viewMode":true');
+    writeFileSync(path, html);
+}
+
+/** The file opened in a browser of its own (nothing stored there yet). */
+async function openFile(browser: Browser, path: string, size: { width: number; height: number }): Promise<Page> {
+    const ctx = await browser.newContext({ viewport: size, acceptDownloads: true });
+    const page = await ctx.newPage();
+    await seedResearchPromoSeen(page);
+    await seedWhatsNewSeen(page);
+    await seedSetting(page, 'fileCopyReminders', false);
+    await seedSetting(page, 'onThisDay', false);
+    await page.goto(pathToFileURL(path).href);
+    await expect(page.locator('.person-card').first()).toBeVisible();
+    return page;
+}
+
+/** Trees with people stored in this browser (a fresh browser has its empty starting tree). */
+async function storedTrees(page: Page): Promise<number> {
+    return page.evaluate(() => window.Strom.TreeManager.getTrees().filter(t => (t.personCount ?? 0) > 0).length);
+}
+
+/** Files dropped on the window, as a drag from the desktop delivers them. */
+async function dropFile(page: Page, name: string, content: string): Promise<void> {
+    await page.evaluate(([fileName, text]) => {
+        const dt = new DataTransfer();
+        dt.items.add(new File([text], fileName, { type: 'application/json' }));
+        const at = { clientX: 200, clientY: 300, bubbles: true, cancelable: true, dataTransfer: dt };
+        const target = document.getElementById('tree-container') ?? document.body;
+        target.dispatchEvent(new DragEvent('dragenter', at));
+        target.dispatchEvent(new DragEvent('dragover', at));
+        (window as unknown as { __overlayShown: boolean }).__overlayShown = !!document.querySelector('#drop-overlay.active');
+        target.dispatchEvent(new DragEvent('drop', at));
+    }, [name, content]);
+    expect(await page.evaluate(() => (window as unknown as { __overlayShown: boolean }).__overlayShown)).toBe(false);
+}
+
+test('a gift opens in View mode: the welcome offers Browse, drops and keys change nothing, Edit saves it here in one click', async ({ page, browser }, testInfo) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await openApp(page);
+    await seedTree(page, PEOPLE, 'Novak family');
+    const path = testInfo.outputPath('gift-app.html');
+    await giftApp(page, path, true);
+
+    const gift = await openFile(browser, path, { width: 1280, height: 800 });
+    const refused = watchRefusals(gift);
+    await expect(gift.locator('body')).toHaveClass(/\bbrowse-mode\b/);
+    await expect(gift.locator('body')).toHaveClass(/\bbrowse-file\b/);
+    await expect(gift.locator('#view-mode-banner')).toBeHidden();
+    expect(await storedTrees(gift)).toBe(0);
+
+    // The welcome: "Add what I know" first and quiet, "Browse" the main button, the sentence under them.
+    const welcome = gift.locator('#share-welcome-modal');
+    await expect(welcome).toHaveClass(/\bactive\b/);
+    const buttons = welcome.locator('.share-welcome-buttons > button');
+    await expect(buttons.nth(0)).toHaveAttribute('id', 'share-welcome-edit');
+    await expect(buttons.nth(0)).toHaveClass(/\bsecondary\b/);
+    await expect(buttons.nth(1)).toHaveText('Browse');
+    await expect(buttons.nth(1)).toHaveClass(/\bprimary\b/);
+    await expect(welcome.locator('#share-welcome-local')).toHaveText('Changes stay in this browser only.');
+    await buttons.nth(1).click();
+    await expect(welcome).not.toHaveClass(/\bactive\b/);
+    await expect(gift.locator('body')).toHaveClass(/\bbrowse-mode\b/);
+    expect(await storedTrees(gift)).toBe(0);
+
+    // A dropped tree file: no overlay, no guide, nothing stored; the notice offers Edit.
+    await dropFile(gift, 'other-tree.json', JSON.stringify({ persons: {}, partnerships: {} }));
+    const notice = gift.locator('.toast').filter({ hasText: 'The tree does not change in view mode.' });
+    await expect(notice).toBeVisible();
+    await expect(notice.locator('.toast-action')).toHaveText('Edit');
+    await expect(gift.locator('.modal-overlay.active')).toHaveCount(0);
+    expect(await storedTrees(gift)).toBe(0);
+
+    // Undo, redo and Delete on a card: nothing changes, nothing is asked.
+    await card(gift, 'Petr').focus();
+    for (const key of ['Control+z', 'Control+Shift+z', 'Control+y', 'Delete']) await gift.keyboard.press(key);
+    await expect(gift.locator('.modal-overlay.active')).toHaveCount(0);
+    expect(await storedTrees(gift)).toBe(0);
+    await expect(card(gift, 'Petr')).toBeVisible();
+
+    // Edit: one click, no dialog; saved in this browser without View mode, the toast says where the changes stay.
+    await gift.locator('#vw-edit-btn').click();
+    await expect(gift.locator('body')).not.toHaveClass(/\bbrowse-mode\b/);
+    await expect(gift.locator('.modal-overlay.active')).toHaveCount(0);
+    await expect(gift.locator('.toast').filter({ hasText: 'browser' }).first()).toBeVisible();
+    expect(await storedTrees(gift)).toBe(1);
+    expect(await gift.evaluate(() => window.Strom.DataManager.isReadOnly())).toBe(false);
+    expect(refused).toEqual([]);
+    await gift.context().close();
+});
+
+test('Export → HTML: the View mode switch is off at every opening; a file written with it opens in View mode', async ({ page, browser }, testInfo) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await openApp(page);
+    await seedTree(page, PEOPLE, 'Novak family');
+    const dialog = page.locator('#export-password-modal');
+    const row = page.locator('#export-view-mode');
+    const sw = row.locator('.osw');
+
+    const exportHtml = async (on: boolean, name: string): Promise<string> => {
+        await page.evaluate(() => { void window.Strom.UI.exportTargetTreeApp(); });
+        await expect(dialog).toHaveClass(/\bactive\b/);
+        await expect(row).toBeVisible();
+        await expect(row).toContainText('Open in view mode');
+        await expect(sw).toHaveAttribute('aria-checked', 'false');
+        if (on) {
+            await sw.click();
+            await expect(sw).toHaveAttribute('aria-checked', 'true');
+        }
+        const [download] = await Promise.all([page.waitForEvent('download'), page.locator('#export-submit-btn').click()]);
+        const out = testInfo.outputPath(name);
+        await download.saveAs(out);
+        return out;
+    };
+
+    // Switched on, then cancelled: the next opening has it off again.
+    await page.evaluate(() => { void window.Strom.UI.exportTargetTreeApp(); });
+    await expect(dialog).toHaveClass(/\bactive\b/);
+    await sw.click();
+    await expect(sw).toHaveAttribute('aria-checked', 'true');
+    await page.keyboard.press('Escape');
+    await expect(dialog).not.toHaveClass(/\bactive\b/);
+
+    const plain = await exportHtml(false, 'plain.html');
+    expect(readFileSync(plain, 'utf8')).not.toContain('"viewMode":true');
+    const viewing = await exportHtml(true, 'view-mode.html');
+    expect(readFileSync(viewing, 'utf8')).toContain('"viewMode":true');
+    // Not remembered: off again at the next opening.
+    await page.evaluate(() => { void window.Strom.UI.exportTargetTreeApp(); });
+    await expect(sw).toHaveAttribute('aria-checked', 'false');
+    await page.keyboard.press('Escape');
+
+    const file = await openFile(browser, viewing, { width: 1280, height: 800 });
+    await expect(file.locator('body')).toHaveClass(/\bbrowse-mode\b/);
+    await expect(file.locator('#vw-mode-group')).toBeVisible();
+    await file.context().close();
+});
+
+test('phone 390: the eye opens the state sheet, More has View mode first and only what reads the tree', async ({ page, browser }, testInfo) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await openApp(page);
+    await seedTree(page, PEOPLE, 'Novak family');
+    const path = testInfo.outputPath('gift-phone.html');
+    await giftApp(page, path, false);
+
+    // The gift on a phone: the eye alone, a 44 px target.
+    const gift = await openFile(browser, path, { width: 390, height: 844 });
+    const refused = watchRefusals(gift);
+    const eye = gift.locator('#vw-state-btn');
+    await expect(eye).toBeVisible();
+    await expect(gift.locator('#vw-edit-btn')).toBeHidden();
+    const box = await eye.boundingBox();
+    expect(Math.round(box!.width)).toBeGreaterThanOrEqual(44);
+    expect(Math.round(box!.height)).toBeGreaterThanOrEqual(44);
+    await eye.click();
+    const sheet = gift.locator('.bottom-sheet-menu');
+    await expect(sheet.locator('.bottom-sheet-menu-title')).toHaveText('View mode');
+    await expect(sheet.locator('.bottom-sheet-menu-title .vw-title-eye')).toHaveCount(1);
+    await expect(sheet.locator('.bottom-sheet-quiet')).toHaveText([
+        'The tree read-only: no editing, checks or research actions.', 'Changes stay in this browser only.']);
+    const edit = sheet.locator('#sheet-browse-edit');
+    await expect(edit).toHaveText('Edit');
+    expect(Math.round((await edit.boundingBox())!.height)).toBe(44);
+    await expect(sheet.locator('#sheet-browse-save')).toBeVisible();
+    await expect(sheet.locator('#sheet-browse-online')).toContainText('↗');
+    await gift.keyboard.press('Escape');
+    await expect(sheet).toHaveCount(0);
+
+    // More in the gift: View mode first, no undo, Tree › or family guide.
+    await gift.locator('#bb-view-more').click();
+    const more = gift.locator('.bottom-sheet-more');
+    await expect(more.locator('.bottom-sheet-items > :first-child')).toHaveAttribute('id', 'sheet-browse');
+    await expect(more.locator('#sheet-browse')).toHaveAttribute('aria-checked', 'true');
+    await expect(more.locator('#sheet-undo')).toHaveCount(0);
+    await expect(more.locator('.bottom-sheet-tree-btn, .bottom-sheet-tree-row')).toHaveCount(0);
+    await expect(more.locator('#sheet-overview')).toBeVisible();
+    // Statistics to read, a row of its own under the view tiles (§9), as in the own app's View mode.
+    const stats = more.locator('#sheet-stats');
+    await expect(stats).toBeVisible();
+    await expect(more.locator('.bottom-sheet-pair[aria-label="View"] #sheet-stats')).toHaveCount(0);
+    await stats.click();
+    await expect(gift.locator('#tree-stats-modal')).toBeVisible();
+    await gift.evaluate(() => window.Strom.UI.closeTreeStats());
+
+    // Edit in the state sheet: saved here, View mode off.
+    await eye.click();
+    await gift.locator('#sheet-browse-edit').click();
+    await expect(gift.locator('body')).not.toHaveClass(/\bbrowse-mode\b/);
+    expect(await storedTrees(gift)).toBe(1);
+    expect(refused).toEqual([]);
+    await gift.context().close();
+
+    // The own app on a phone: the row under Undo / Redo turns it on; More then has the reading set.
+    await page.setViewportSize({ width: 390, height: 844 });
+    const own = watchRefusals(page);
+    await page.locator('#bb-view-more').click();
+    const ownMore = page.locator('.bottom-sheet-more');
+    await expect(ownMore.locator('#sheet-undo')).toBeVisible();
+    await expect(ownMore.locator('#sheet-browse')).toHaveAttribute('aria-checked', 'false');
+    await ownMore.locator('#sheet-browse').click();
+    await expect(page.locator('body')).toHaveClass(/\bbrowse-mode\b/);
+    await page.locator('#bb-view-more').click();
+    await expect(ownMore.locator('.bottom-sheet-items > :first-child')).toHaveAttribute('id', 'sheet-browse');
+    await expect(ownMore.locator('#sheet-browse')).toHaveAttribute('aria-checked', 'true');
+    for (const id of ['#sheet-ann', '#sheet-lists', '#sheet-family', '#sheet-export', '#sheet-overview', '#sheet-stats']) {
+        await expect(ownMore.locator(id)).toHaveCount(1);
+    }
+    await expect(ownMore.locator('#sheet-undo')).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    // The own app's state sheet: Edit, no saving here or hosted app.
+    await page.locator('#vw-state-btn').click();
+    const ownSheet = page.locator('.bottom-sheet-menu');
+    await expect(ownSheet.locator('.bottom-sheet-quiet')).toHaveCount(1);
+    await expect(ownSheet.locator('#sheet-browse-save')).toHaveCount(0);
+    await ownSheet.locator('#sheet-browse-edit').click();
+    await expect(page.locator('body')).not.toHaveClass(/\bbrowse-mode\b/);
+    expect(own).toEqual([]);
+});
+
+test('a gift with a source: ⋯ offers Sources to read (§6), in its place after Lists of people', async ({ page, browser }, testInfo) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await openApp(page);
+    await seedTree(page, PEOPLE, 'Novak family');
+    await page.evaluate(() => { window.Strom.DataManager.addSource({ title: 'Parish register Example' } as never); });
+    const path = testInfo.outputPath('gift-sources.html');
+    await giftApp(page, path, false);
+
+    const gift = await openFile(browser, path, { width: 1440, height: 900 });
+    const refused = watchRefusals(gift);
+    const welcome = gift.locator('#share-welcome-modal');
+    if (await welcome.evaluate(el => el.classList.contains('active'))) await welcome.locator('.share-welcome-buttons > button').nth(1).click();
+    await gift.locator('.actions-menu-btn').click();
+    const dropdown = gift.locator('#actions-menu-dropdown');
+    await expect(dropdown).toHaveClass(/active/);
+    const row = gift.locator('#actions-sources-row');
+    await expect(row).toBeVisible();
+    const order = await dropdown.evaluate(el => [...el.querySelectorAll<HTMLElement>('#actions-ann-row, #actions-lists-row, #actions-sources-row')]
+        .map(r => r.id));
+    expect(order).toEqual(['actions-ann-row', 'actions-lists-row', 'actions-sources-row']);
+    await row.click();
+    const catalog = gift.locator('#sources-modal');
+    await expect(catalog).toHaveClass(/\bactive\b/);
+    await expect(catalog).toContainText('Parish register Example');
+    // To read: no adding, editing or deleting; the entry opens without Edit.
+    await expect(catalog.locator('.sources-footer .primary')).toBeHidden();
+    await expect(catalog.locator('.source-edit-btn, .source-delete-btn, .source-more-btn')).toHaveCount(0);
+    await catalog.locator('.source-row-open').first().click();
+    await expect(gift.locator('#source-viewer-modal')).toHaveClass(/\bactive\b/);
+    await expect(gift.locator('#source-viewer-edit')).toBeHidden();
+    await expect(gift.locator('#source-viewer-same-book')).toBeHidden();
+    expect(refused).toEqual([]);
+    await gift.context().close();
+});
+
+test('an HTML file without View mode keeps ⋯ without Sources', async ({ page, browser }, testInfo) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await openApp(page);
+    await seedTree(page, PEOPLE, 'Novak family');
+    await page.evaluate(() => { window.Strom.DataManager.addSource({ title: 'Parish register Example' } as never); });
+    const html = (await page.evaluate(async () => {
+        const blob = await window.Strom.AppExporter.buildFocusAppBlob(window.Strom.DataManager.getData(), { treeName: 'Novak family' });
+        return blob.text();
+    })).replace('"viewMode":true', '"viewMode":false');
+    const path = testInfo.outputPath('plain-file.html');
+    writeFileSync(path, html);
+    const file = await openFile(browser, path, { width: 1440, height: 900 });
+    await expect(file.locator('body')).not.toHaveClass(/\bbrowse-file\b/);
+    await file.locator('.actions-menu-btn').click();
+    await expect(file.locator('#actions-menu-dropdown')).toHaveClass(/active/);
+    await expect(file.locator('#actions-lists-row')).toBeVisible();
+    await expect(file.locator('#actions-sources-row')).toBeHidden();
+    await file.context().close();
+});
+
+/** Six generations of couples, one child each: a tree taller than wide. */
+const TALL: Record<string, { firstName: string; lastName: string; gender: 'male' | 'female'; partners?: string[]; parents?: string[] }> = (() => {
+    const out: Record<string, { firstName: string; lastName: string; gender: 'male' | 'female'; partners?: string[]; parents?: string[] }> = {
+        jan: { firstName: 'Jan', lastName: 'Novak', gender: 'male', partners: ['eva'] },
+        eva: { firstName: 'Eva', lastName: 'Novakova', gender: 'female', partners: ['jan'] },
+    };
+    let parents = ['jan', 'eva'];
+    for (let g = 1; g <= 5; g++) {
+        out[`c${g}`] = { firstName: `Child${g}`, lastName: 'Novak', gender: 'male', parents, partners: [`w${g}`] };
+        out[`w${g}`] = { firstName: `Wife${g}`, lastName: 'Example', gender: 'female', partners: [`c${g}`] };
+        parents = [`c${g}`, `w${g}`];
+    }
+    return out;
+})();
+
+/** No card under the bars fixed over the tree (the file's banner, the focus bar), after Fit to screen. */
+async function cardsUnderBars(page: Page): Promise<string[]> {
+    return page.evaluate(() => {
+        const bars = ['#embedded-mode-banner', '#focus-controls'].map(sel => document.querySelector<HTMLElement>(sel))
+            .filter((el): el is HTMLElement => !!el && el.getBoundingClientRect().height > 0).map(el => el.getBoundingClientRect());
+        return [...document.querySelectorAll<HTMLElement>('#tree-canvas .person-card')].filter(card => {
+            const r = card.getBoundingClientRect();
+            return bars.some(b => r.left < b.right && r.right > b.left && r.top < b.bottom && r.bottom > b.top);
+        }).map(card => (card.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 30));
+    });
+}
+
+test('a gift: Fit to screen keeps the top cards out from under the file\'s banner and the focus bar', async ({ page, browser }, testInfo) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await openApp(page);
+    await seedTree(page, TALL, 'Novak family');
+    const path = testInfo.outputPath('gift-tall.html');
+    await giftApp(page, path, false);
+    const gift = await openFile(browser, path, { width: 1440, height: 900 });
+    const welcome = gift.locator('#share-welcome-modal');
+    if (await welcome.evaluate(el => el.classList.contains('active'))) await welcome.locator('.share-welcome-buttons > button').first().click();
+    await expect(gift.locator('#embedded-mode-banner')).toBeVisible();
+    // All six generations: the fit set by the height, the top row at the band's top edge.
+    await gift.evaluate(async () => {
+        await window.Strom.TreeRenderer.setFocus('jan' as never);
+        window.Strom.TreeRenderer.setFocusDepth(0, 6);
+    });
+    await expect.poll(() => gift.locator('#tree-canvas .person-card').count()).toBe(12);
+    await gift.evaluate(() => window.Strom.ZoomPan.fitToScreen());
+    expect(await cardsUnderBars(gift)).toEqual([]);
+    // The banner closed: the focus bar alone.
+    await gift.locator('.embedded-mode-close').click();
+    await expect(gift.locator('#embedded-mode-banner')).toBeHidden();
+    await gift.evaluate(() => window.Strom.ZoomPan.fitToScreen());
+    expect(await cardsUnderBars(gift)).toEqual([]);
+    await gift.context().close();
+});

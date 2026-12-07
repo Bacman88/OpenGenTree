@@ -65,6 +65,7 @@ import { computeDebugValidation } from './debug-validation.js';
 import { computeDebugGeometry } from './debug-geometry.js';
 import { foldPlaceholderFamilies, hidePlaceholders } from './placeholders.js';
 import { buildViewLayer, flagViewLayer } from './view-layer.js';
+import { FilterGroup, FilterOrder, keptPersons, mergeGroups, nextRepresentative, restrictSelection } from './person-filter.js';
 
 /**
  * Find persons with multiple partnerships for auto-expansion.
@@ -414,6 +415,23 @@ function withChildrenShown(
 }
 
 /**
+ * Chains that only things shown in place made (the children tab, the
+ * "▸ ∞" pill) keep the compact partner order (DisplayPolicy
+ * compactChainPersonIds): their partners join on the side away from the
+ * partner drawn before, so the cards drawn before stay where they were.
+ */
+function withInPlaceChainsCompact(before: DisplayPolicy, after: DisplayPolicy): DisplayPolicy {
+    if (after === before) return after;
+    const chainedBefore = new Set([...before.expandedPersonIds ?? [], ...before.appendagePersonIds ?? []]);
+    const compact = new Set<PersonId>();
+    for (const id of [...after.expandedPersonIds ?? [], ...after.appendagePersonIds ?? []]) {
+        if (!chainedBefore.has(id)) compact.add(id);
+    }
+    for (const id of after.chainPartnershipsOf?.keys() ?? []) compact.add(id);
+    return compact.size > 0 ? { ...after, compactChainPersonIds: compact } : after;
+}
+
+/**
  * The chains limited to the marriages a "▸ ∞" picked (PipelineInput
  * showPartnerUnions, DisplayPolicy.chainPartnershipsOf): each of `owners`
  * not chained before (or chained before only so) takes only its listed
@@ -526,19 +544,129 @@ function drawnWithoutPartnerUnions(input: PipelineInput): () => ReadonlySet<Pers
 
 /**
  * Run the complete layout pipeline.
+ *
+ * The chronological partner order (DisplayPolicy.partnerOrder, T13) is kept
+ * only where it costs no line: when step 7 left a line out of a layout whose
+ * partner chains stand in that order, the tree is laid out once more in the
+ * compact order, and the layout with fewer lines left out wins (the
+ * chronological one on a tie). A chain whose half-siblings marry into the
+ * other half of the pedigree can knot that way (edge-children-elsewhere,
+ * etalon-half-sisters).
  */
 export function runLayoutPipeline(input: PipelineInput): LayoutResult {
+    if (input.personFilter) return layoutWithPersonFilter(input);
+    return runWithPartnerOrder(input);
+}
+
+/** One layout, again with the compact partner order when that leaves fewer lines out. `keep`: see selectStage. */
+function runWithPartnerOrder(input: PipelineInput, keep?: ReadonlySet<PersonId>): LayoutResult {
+    const result = runLayoutPipelineOnce(input, keep);
+    const omitted = result.omittedEdges?.length ?? 0;
+    if (omitted === 0 || ![...result.partnerChains?.values() ?? []].some(c => c.chronologicalOrderUsed)) return result;
+    const policy = input.displayPolicy ?? DEFAULT_DISPLAY_POLICY;
+    const compact = runLayoutPipelineOnce({ ...input, displayPolicy: { ...policy, partnerOrder: 'compact' } }, keep);
+    return (compact.omittedEdges?.length ?? 0) < omitted ? compact : result;
+}
+
+/** The input without its person filter (the whole view). */
+function withoutPersonFilter(input: PipelineInput): PipelineInput {
+    const { personFilter: _filter, ...rest } = input;
+    return rest;
+}
+
+/**
+ * The persons the whole view draws with their generation and their X after
+ * step 5 (the order of a row: later steps shift blocks, never reorder them).
+ */
+function drawnOrder(input: PipelineInput): Map<PersonId, FilterOrder> {
+    const out = new Map<PersonId, FilterOrder>();
+    const stage = selectStage(input);
+    if (!stage) return out;
+    const { data, selection, effectivePolicy, hiddenPersonIds } = stage;
+    const model = buildLayoutModel({ data, selection, focusPersonId: input.focusPersonId, displayPolicy: effectivePolicy });
+    if (hiddenPersonIds.size > 0) model.hiddenPersonIds = hiddenPersonIds;
+    const genModel = assignGenerations({ model, focusPersonId: input.focusPersonId });
+    const measured = measureSubtrees({ genModel, config: input.config, focusPersonId: input.focusPersonId, expandChildrenOf: input.expandChildrenOf });
+    const { personX } = placeX({ measured, config: input.config });
+    for (const id of model.persons.keys()) {
+        const x = personX.get(id), gen = genModel.personGen.get(id);
+        if (hiddenPersonIds.has(id) || x === undefined || gen === undefined) continue;
+        out.set(id, { gen, x });
+    }
+    return out;
+}
+
+/**
+ * The layout of PipelineInput.personFilter (src/layout/pipeline/person-filter.ts):
+ * the whole view's persons of the filter (the focus always) laid out anew,
+ * the focus's group first, then a group around each kept person no group
+ * reached yet, side by side in the rows of their generations.
+ */
+function layoutWithPersonFilter(input: PipelineInput): LayoutResult {
+    const base = withoutPersonFilter(input);
+    const order = drawnOrder(base);
+    if (order.size === 0) return emptyResult();
+    const keep = keptPersons(order, input.personFilter!, input.focusPersonId);
+    if (keep.size === order.size) return runWithPartnerOrder(base);
+    const main = runWithPartnerOrder(base, keep);
+    const groups: FilterGroup[] = [{ result: main, rep: input.focusPersonId }];
+    let rest = [...keep].filter(id => !main.positions.has(id));
+    while (rest.length > 0) {
+        const rep = nextRepresentative(rest, order);
+        const gens = rest.map(id => order.get(id)?.gen ?? 0);
+        const span = Math.max(...gens) - Math.min(...gens);
+        const result = runWithPartnerOrder({
+            data: base.data,
+            focusPersonId: rep,
+            config: base.config,
+            ancestorDepth: span,
+            descendantDepth: span,
+            includeSpouseAncestors: false,
+            includeParentSiblings: true,
+            includeParentSiblingDescendants: true,
+            ...(base.maxIterations !== undefined ? { maxIterations: base.maxIterations } : {}),
+            ...(base.tolerance !== undefined ? { tolerance: base.tolerance } : {}),
+            ...(base.displayPolicy ? { displayPolicy: base.displayPolicy } : {}),
+            ...(base.viewLinks ? { viewLinks: base.viewLinks } : {}),
+            ...(base.includeView !== undefined ? { includeView: base.includeView } : {}),
+        }, new Set(rest));
+        if (result.positions.size > 0) groups.push({ result, rep });
+        // The person laid out around is never tried again (nothing left behind for ever)
+        rest = rest.filter(id => id !== rep && !result.positions.has(id));
+    }
+    if (groups.length === 1) return main;
+    const merged = mergeGroups(groups, order, base.config);
+    const validation = validateLayout(merged, base.config);
+    merged.diagnostics.validationPassed = validation.passed;
+    merged.diagnostics.errors = validation.errors;
+    return merged;
+}
+
+/** What step 1 and the in-place expansions leave for the layout (selectStage). */
+interface SelectedStage {
+    data: StromData;
+    viewLayer: ReturnType<typeof buildViewLayer> | null;
+    selection: GraphSelection;
+    effectivePolicy: DisplayPolicy;
+    hiddenPersonIds: Set<PersonId>;
+    extraDepthDrawn: PersonId[];
+}
+
+/**
+ * Step 1 with everything that changes who is drawn before the layout model:
+ * the view links, the parents beyond the depth, the auto-expanded partners,
+ * the children and partners shown in place, the folded ancestors and the
+ * empty "?" stand-ins. Null when nobody is selected.
+ */
+function selectStage(input: PipelineInput, keep?: ReadonlySet<PersonId>): SelectedStage | null {
     const {
         data: inputData,
         focusPersonId,
-        config,
         ancestorDepth,
         descendantDepth,
         includeSpouseAncestors,
         includeParentSiblings,
         includeParentSiblingDescendants,
-        maxIterations = 20,
-        tolerance = 0.5,
         displayPolicy = DEFAULT_DISPLAY_POLICY
     } = input;
 
@@ -546,7 +674,7 @@ export function runLayoutPipeline(input: PipelineInput): LayoutResult {
     const viewLayer = input.includeView === false ? null : buildViewLayer(inputData, input.viewLinks);
 
     // Several "?" families of one parent are drawn as one (T11)
-    const data = foldPlaceholderFamilies(viewLayer?.data ?? inputData, focusPersonId);
+    const data = foldPlaceholderFamilies(viewLayer?.data ?? inputData, focusPersonId, input.browse === true);
 
     // Step 1: Select subgraph
     const selection = selectSubgraph({
@@ -562,11 +690,7 @@ export function runLayoutPipeline(input: PipelineInput): LayoutResult {
     const extraDepthDrawn = input.extraDepthFor?.length
         ? extendAncestorDepth(data, selection, input.extraDepthFor, () => drawnWithoutExtraDepth(input)) : [];
 
-    // Early return if no persons selected
-    if (selection.persons.size === 0) {
-        return emptyResult();
-    }
-
+    if (selection.persons.size === 0) return null;
     // Auto-expand: find persons at gen >= -1 with multiple partnerships,
     // plus deep direct-line ancestors whose extra spouses render as appendages
     let effectivePolicy = displayPolicy;
@@ -593,7 +717,8 @@ export function runLayoutPipeline(input: PipelineInput): LayoutResult {
                 mode: 'expanded',
                 expandedPersonIds: merged,
                 appendagePersonIds: appendageIds,
-                autoExpand: true
+                autoExpand: true,
+                ...(displayPolicy.partnerOrder ? { partnerOrder: displayPolicy.partnerOrder } : {})
             };
         }
     }
@@ -602,16 +727,69 @@ export function runLayoutPipeline(input: PipelineInput): LayoutResult {
     expandSelectionForDisplay(data, selection, effectivePolicy);
     // Children shown in place (the card's "children" tab)
     const drawnBeforeUnions = drawnWithoutPartnerUnions(input);
+    const effectivePolicyBefore = effectivePolicy;
     effectivePolicy = withChildrenShown(data, selection, effectivePolicy, input.expandChildrenOf, input.showPartnerUnions, drawnBeforeUnions);
     // Other partners shown in place (the "▸ ∞" pill)
     effectivePolicy = withPartnersShown(data, selection, effectivePolicy, input.showPartnersOf, input.showPartnerUnions, drawnBeforeUnions);
+    effectivePolicy = withInPlaceChainsCompact(effectivePolicyBefore, effectivePolicy);
     // Ancestors folded for now to make room for the children shown
     if (input.expandChildrenOf?.length && input.foldAncestorsOf?.length) {
         foldAncestorsInSelection(data, selection, input.foldAncestorsOf, focusPersonId);
     }
 
     // Empty "?" stand-ins are not drawn (T11)
-    const hiddenPersonIds = hidePlaceholders(data, selection, focusPersonId);
+    const hiddenPersonIds = hidePlaceholders(data, selection, focusPersonId, input.browse === true);
+
+    // "Hide others" (PipelineInput.personFilter): only the kept persons are laid out
+    if (keep) {
+        restrictSelection(selection, keep, data);
+        for (const id of [...hiddenPersonIds]) if (!selection.persons.has(id)) hiddenPersonIds.delete(id);
+        const drawnExtra = extraDepthDrawn.filter(id => selection.persons.has(id));
+        if (selection.persons.size === 0) return null;
+        return { data, viewLayer, selection, effectivePolicy, hiddenPersonIds, extraDepthDrawn: drawnExtra };
+    }
+
+    return { data, viewLayer, selection, effectivePolicy, hiddenPersonIds, extraDepthDrawn };
+}
+
+/**
+ * The persons a layout of `input` draws (the keys of its positions) without
+ * the costly part of it: steps 1 to 5, the persons placed in a block (a
+ * selected person no block of the focus reaches is not drawn), the empty
+ * "?" stand-ins left out. The view's folds are the input's
+ * (foldAncestorsOf), not planned. Children and siblings at once counts the
+ * people a step adds with it (bulk-family.ts).
+ */
+export function drawnPersonIds(input: PipelineInput): Set<PersonId> {
+    // "Hide others": the whole view's persons of the filter, the focus always (every one of them is drawn)
+    if (input.personFilter) {
+        const all = drawnPersonIds(withoutPersonFilter(input));
+        const filter = input.personFilter;
+        return new Set([...all].filter(id => id === input.focusPersonId || filter.has(id)));
+    }
+    const stage = selectStage(input);
+    if (!stage) return new Set();
+    const { data, selection, effectivePolicy, hiddenPersonIds } = stage;
+    const model = buildLayoutModel({ data, selection, focusPersonId: input.focusPersonId, displayPolicy: effectivePolicy });
+    if (hiddenPersonIds.size > 0) model.hiddenPersonIds = hiddenPersonIds;
+    const genModel = assignGenerations({ model, focusPersonId: input.focusPersonId });
+    const measured = measureSubtrees({ genModel, config: input.config, focusPersonId: input.focusPersonId, expandChildrenOf: input.expandChildrenOf });
+    const { personX } = placeX({ measured, config: input.config });
+    return new Set([...model.persons.keys()].filter(id => !hiddenPersonIds.has(id) && personX.has(id) && genModel.personGen.has(id)));
+}
+
+function runLayoutPipelineOnce(input: PipelineInput, keep?: ReadonlySet<PersonId>): LayoutResult {
+    const {
+        focusPersonId,
+        config,
+        maxIterations = 20,
+        tolerance = 0.5,
+    } = input;
+
+    const stage = selectStage(input, keep);
+    // Early return if no persons selected
+    if (!stage) return emptyResult();
+    const { data, viewLayer, selection, effectivePolicy, hiddenPersonIds, extraDepthDrawn } = stage;
 
     // Step 2: Build layout model
     const model = buildLayoutModel({
@@ -736,7 +914,7 @@ export function runLayoutPipelineWithDebug(
     const viewLayer = input.includeView === false ? null : buildViewLayer(inputData, input.viewLinks);
 
     // Several "?" families of one parent are drawn as one (T11)
-    const data = foldPlaceholderFamilies(viewLayer?.data ?? inputData, focusPersonId);
+    const data = foldPlaceholderFamilies(viewLayer?.data ?? inputData, focusPersonId, input.browse === true);
 
     // Helper to create a snapshot
     const createSnapshot = (step: DebugStep, state: Partial<DebugSnapshot>): DebugSnapshot => {
@@ -793,7 +971,8 @@ export function runLayoutPipelineWithDebug(
                 mode: 'expanded',
                 expandedPersonIds: merged,
                 appendagePersonIds: appendageIdsDebug,
-                autoExpand: true
+                autoExpand: true,
+                ...(displayPolicy.partnerOrder ? { partnerOrder: displayPolicy.partnerOrder } : {})
             };
         }
     }
@@ -801,12 +980,14 @@ export function runLayoutPipelineWithDebug(
     // Expand selection for expanded persons (add missing partners/children)
     expandSelectionForDisplay(data, selection, effectivePolicyDebug);
     const drawnBeforeUnionsDebug = drawnWithoutPartnerUnions(input);
+    const effectivePolicyDebugBefore = effectivePolicyDebug;
     effectivePolicyDebug = withChildrenShown(data, selection, effectivePolicyDebug, input.expandChildrenOf, input.showPartnerUnions, drawnBeforeUnionsDebug);
     effectivePolicyDebug = withPartnersShown(data, selection, effectivePolicyDebug, input.showPartnersOf, input.showPartnerUnions, drawnBeforeUnionsDebug);
+    effectivePolicyDebug = withInPlaceChainsCompact(effectivePolicyDebugBefore, effectivePolicyDebug);
     if (input.expandChildrenOf?.length && input.foldAncestorsOf?.length) {
         foldAncestorsInSelection(data, selection, input.foldAncestorsOf, focusPersonId);
     }
-    const hiddenPersonIdsDebug = hidePlaceholders(data, selection, focusPersonId);
+    const hiddenPersonIdsDebug = hidePlaceholders(data, selection, focusPersonId, input.browse === true);
 
     snapshots.push(createSnapshot(1, { selection }));
     if (targetStep === 1 || selection.persons.size === 0) {
@@ -969,7 +1150,9 @@ export function pipelineInputFromRequest(request: LayoutRequest): PipelineInput 
         foldAncestorsOf: request.foldAncestorsOf,
         extraDepthFor: request.extraDepthFor,
         showPartnersOf: request.showPartnersOf,
-        showPartnerUnions: request.showPartnerUnions
+        showPartnerUnions: request.showPartnerUnions,
+        ...(request.personFilter ? { personFilter: request.personFilter } : {}),
+        ...(request.browse ? { browse: true } : {})
     };
 }
 

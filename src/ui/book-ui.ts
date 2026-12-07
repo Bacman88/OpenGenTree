@@ -21,16 +21,17 @@ import { DataManager } from '../data.js';
 import { TreeManager } from '../tree-manager.js';
 import { TreeRenderer } from '../renderer.js';
 import { strings, getCurrentLanguage, getStringsForLang } from '../strings.js';
-import { PrivacyMode } from '../privacy.js';
-import { PersonId, StromData } from '../types.js';
-import { buildFamilyBook } from '../book.js';
-import { bookFileName } from '../book-window.js';
+import { PrivacyMode, countLivingPersons, privacyModeLabel } from '../privacy.js';
+import { bindPrivacyBlock, privacyBlockHtml, privacyDescText, setPrivacyCount } from './privacy-block.js';
+import { HouseId, PersonId, StromData, TreeId } from '../types.js';
+import { bookTitlePage, buildFamilyBook, buildFamilyBookAsync, type BookBuildEnv } from '../book.js';
+import { bookFileName, bookPreparingHtml } from '../book-window.js';
 import {
-    BOOK_PART_KEYS, BookDetail, BookLang, BookOptions, BookPartKey, BookSelectionSpec,
-    autoBookTitle, bookPartAvailability, bookPeriod, bookRodCounts, estimateBook,
+    BOOK_HOUSE_PARTS, BOOK_PART_KEYS, BookDetail, BookEnv, BookEstimate, BookLang, BookOptions, BookPartKey, BookSelectionSpec,
+    autoBookTitle, bookChapterHousesFor, bookHouseDefaults, bookHouseMaps, bookHouseMapsState, housesWithLocation, bookHouseStoriesLiving, housesStoryWithLiving, bookHouseRecent, bookPartAvailability, bookSelectionHouses, bookRodCounts, estimateBook,
 } from '../book-options.js';
 import {
-    BOOK_GENERATIONS_DEFAULT, BOOK_GENERATIONS_MAX, BOOK_GENERATIONS_MIN, BookEntry, BookOutput, PAGES_GROUP_KEYS, PagesChoices, PagesGroups,
+    BOOK_GENERATIONS_DEFAULT, BOOK_GENERATIONS_MAX, BOOK_GENERATIONS_MIN, BookEntry, BookOutput, PAGES_GROUP_KEYS, PagesChoices, PagesGroups, PagesHouses,
     bookEntrySelection, bookOptionsFromMemory, bookRodChoices, clampBookGenerations, loadBookMemory, pagesChoicesFromMemory, saveBookMemory,
 } from '../book-memory.js';
 import { BookPresetState, choosePreset, initialPresetState, presetValuesChanged } from '../book-preset.js';
@@ -38,39 +39,78 @@ import { ImageChoice } from '../image-registry.js';
 import {
     PAGE_SET_MINIMAL_FROM_PAGES, PAGE_SET_SPLIT_BYTES, PageSet, PageSetOptions, PageSetSize, buildPageSet, estimatePageSetSize, pageSetFileName,
     pageSetImages, pageSetPrivacyWarning, sizeVerdict,
+    pageSetLivingCount,
 } from '../family-pages.js';
 import {
-    PagesCancelled, PagesFile, PagesJob, PagesZipFailed, buildPagesFile, canSharePagesFile, pagesLineIds, savePagesFile, sharePagesFile, snapshotData,
+    PagesCancelled, PagesFile, PagesJob, PagesZipFailed, buildPagesFile, canSharePagesFile, pagesImageChars, pagesLineIds, savePagesFile, sharePagesFile,
+    snapshotData,
 } from './family-pages-ui.js';
+import { confirmMemoryForOutput, outputNearLimit, type OutputCheck } from './memory-limit-ui.js';
 import { pageSetZipName } from '../family-pages-html.js';
-import { LineageIndex, Rod, RodId, ancestorCount, buildLineages, personRodRow, rodLabels, rods as allRods } from '../lineage.js';
+import { LineageIndex, Rod, RodId, ancestorCount, buildLineages, familySet, personRodRow, rodLabels, rods as allRods, selection, stepRing, type FamilyAxes, type FamilyRing } from '../lineage.js';
+import { familySpecOf, selectionPersonIds } from '../view-selection.js';
+import { listDisplayName, personListsOf } from '../person-lists.js';
+import { ringStepperHtml } from './ring-stepper.js';
 import { MultiPersonPicker } from '../person-picker.js';
 import { bookItalicFontCss } from '../book-font.js';
 import { appFontFaceCss, POSTER_SERIF_FACES } from '../poster-fonts.js';
 import { shownName } from '../person-name.js';
-import { displayYear } from '../dates.js';
-import { openPersonPopover } from './person-popover.js';
+import { displayYear, yearSpanText } from '../dates.js';
+import { openPersonPopover, openSearchPopover, type SearchPopoverRow } from './person-popover.js';
+import { collectHouses, findHouse, hasNumberedHouse, houseLabel, houseTitle, type TreeHouse } from '../houses.js';
+import { loadBookHouseResearch, type BookHouseResearch } from '../book-house-research.js';
+import { protectedHouseIndex } from '../person-page.js';
+import { housePicturesOf } from '../house-page.js';
+import { houseStatus, type HouseResearch } from '../house-bridge.js';
+import type { HouseMapShots } from '../house-map-shot.js';
+import { houseShotRequests, prepareHouseShots } from './house-map-shots.js';
+import { houseMatches, houseSearchText } from '../houses-view.js';
 import { readRecent } from './tree-overview.js';
 import { uiModule } from './module.js';
+import { activatedElement, BUSY_MIN_MS, BUSY_SHOW_MS, busySpinHtml, nextPaint } from './busy.js';
+import { imagesBeforeOutput } from './output-images.js';
+import { textBlobWithImages, textWithImageUrls, treeWithPoolStandIns } from '../image-standin.js';
+import { embedWebPictures } from '../web-pictures.js';
+import { spoolFor } from '../spool.js';
+import { treeImageChars } from '../memory-limit.js';
+import { showProgressToast, type ProgressToastHandle } from './toast.js';
 import type { HistoryPayload, PersonHistoryEnv } from '../history.js';
+import { imageLoads } from '../image-loads.js';
+import { SettingsManager } from '../settings.js';
+import { defaultOutputPrivacy, rememberOutputPrivacy } from '../output-privacy-default.js';
+import { GIFT_DEFAULT_DEPTH, GIFT_DEPTHS, giftCutIds, type GiftDepth } from '../gift-tree.js';
+import { citationMainShown } from '../citation-gates.js';
 
-type Kind = 'tree' | 'rods' | 'ancestors' | 'descendants' | 'persons';
+type Kind = 'tree' | 'rods' | 'ancestors' | 'descendants' | 'gift' | 'persons' | 'house' | 'family' | 'list';
 type PersonKind = 'ancestors' | 'descendants';
 /** The phone's sub-sheets (§4.1, 4b; the pages' rows, 026 6b). */
-type Sub = 'sel' | 'parts' | 'detail' | 'notes' | 'privacy' | 'lang' | 'title' | 'families' | 'images' | 'groups' | 'include';
+type Sub = 'sel' | 'parts' | 'detail' | 'notes' | 'privacy' | 'lang' | 'title' | 'families' | 'images' | 'groups' | 'include' | 'houses';
 /**
  * The pages' footer (026 §6.5, §6.6): the options with the estimate; the
  * file being built (its progress only after ~1 s); the file ready to save.
  */
 type Phase = 'options' | 'building' | 'progress' | 'result' | 'zipFail';
 
-/** Chosen people are a selection of the pages only (1102 §4.1). */
-const KINDS: readonly Kind[] = ['tree', 'rods', 'ancestors', 'descendants', 'persons'];
+/** The book's memory check: its images are read a few at a time and none kept in the page (image-standin.ts, 1127). */
+const BOOK_MEMORY: OutputCheck = { streamed: true, what: 'book' };
+
+/** The book windows' images (object URLs) to free when the window closes or is filled again. */
+const bookWindowImages = new WeakMap<Window, () => void>();
+
+/**
+ * Chosen people are a selection of the pages only (1102 §4.1), but for the people of Export's view; a person's family tree:
+ * spec 093 §10 [69]; a house of the book only, for a tree with a numbered house (spec 030 §8); a person's family (spec 164)
+ * after the person's descendants, a list of people (spec 084/136) for a tree with a list of people (spec 166 O7, C29).
+ */
+const KINDS: readonly Kind[] = ['tree', 'rods', 'ancestors', 'descendants', 'family', 'gift', 'house', 'list', 'persons'];
+/** The rows of the house popover per group. */
+const HOUSE_PICK_LIMIT = 50;
 const DETAILS: readonly BookDetail[] = ['brief', 'normal', 'all'];
-const PRIVACY: readonly PrivacyMode[] = ['full', 'initials', 'minimal', 'anonymous'];
 const LANGS: readonly BookLang[] = ['cs', 'en', 'de', 'pl'];
 const IMAGE_CHOICES: readonly ImageChoice[] = ['full', 'small', 'none'];
 const INCLUDES = ['map', 'timelines'] as const;
+/** The option Houses of the pages (spec 145 T6). */
+const HOUSES_CHOICES: readonly PagesHouses[] = ['pages', 'mention', 'none'];
 /** The pages' depths of ancestors (1102 §4.1); "All" in the phone's sub-sheet only. */
 const ANC_GENS: readonly (number | 'all')[] = [2, 3, 4, 5, 6, 8, 'all'];
 const ANC_GENS_DEFAULT = 4;
@@ -130,10 +170,38 @@ interface DialogState {
     /** The pages' chosen people (not remembered) and depth of ancestors (1102 §4.1). */
     selIds: PersonId[];
     ancGens: number | 'all';
+    /** The depth of the ancestors' families of a person's family tree (spec 093 §10). */
+    giftDepth: GiftDepth;
+    /** The book may take chosen people: the dialog came with the people of Export's current view (spec 093 §10, K2.1). */
+    personsBook: boolean;
+    /** A person's family (spec 166 O7): the circle, or own axes taken from the window's selection (a step goes to a circle). */
+    famRing: FamilyRing;
+    famAxes?: FamilyAxes;
+    /** The people of the person's family by its key (person, circle), the last one. */
+    famCount?: { key: string; n: number };
+    /** A list of people (spec 166 C29): the chosen one, and the tree's lists with people (once per opening). */
+    listId: string | null;
+    lists: Array<{ id: string; name: string; n: number }>;
+    /** The house of a book of a house (spec 030 §8): its town and house as the tree writes them; kept while another kind is chosen. */
+    house: { place: string; house: string } | null;
+    /** The tree has a numbered house: the House tile is offered (book only). */
+    hasHouse: boolean;
+    /** The tree's houses, worked out once per opening when the House tile is used. */
+    houses?: TreeHouse[];
+    /** The tree's houses whose history the research has done (the Houses chapter, K7.3). */
+    finishedHouses: ReadonlySet<HouseId>;
+    /** The research's results of the tree's houses read so far (the locations the book may show, spec 145 T3). */
+    houseResearch?: (house: TreeHouse) => HouseResearch | null;
+    /** The scope sentence under the house, kept for its house. */
+    houseScope?: { key: string; text: string };
     /** The book took the whole tree for chosen people: said once under the selection, until the next change. */
     moved: boolean;
     /** The options apart from the selection (that one comes from kind / rods / person). */
     opts: BookOptions;
+    /** Living people of the tree, counted once per opening: 0 → the block says there are none (spec 151 B2). */
+    living: number;
+    /** Where the protection's mode came from: this tree's last book or pages, the Settings' default, or a change here (none). */
+    privacyOrigin: 'tree' | 'settings' | null;
     /** The preset chosen, Custom's own values and the hint line (§4.9). */
     presets: BookPresetState;
     titleEdited: boolean;
@@ -146,6 +214,14 @@ interface DialogState {
     phase: Phase;
     est: PagesEstimate | null;
     estTimer: number | null;
+    /**
+     * The book's estimates by their options (a large tree's is counted after a painted frame, §8): the
+     * last few kept, so a choice and back shows the one counted before at once.
+     */
+    bookEsts?: Map<string, BookEstimate | null>;
+    bookEstPending?: string | null;
+    /** The title page's automatic title and period by the options that change them (bookTitlePage), the last few. */
+    titlePages?: Map<string, { title: string; period: string }>;
     job: PagesJob | null;
     prog: { done: number; total: number; text: string };
     file: PagesFile | null;
@@ -162,12 +238,26 @@ interface DialogState {
 }
 
 /** Whether "Save file" makes the set of files: chosen over 15 MB, always over 50 MB (§6.3). */
+/** How much longer than the estimate a save may take: another program's load, a slower disk (prod 3.33.0 N4). */
+export const PAGE_SET_TIME_SPREAD = 2;
+
+/** The footer's time (prod 3.33.0 N4): under a minute as it is, from a minute a span of minutes, not a promise. */
+export function estimateTimeText(sec: number): string {
+    const F = strings.familyPages;
+    if (sec < 60) return F.dur(sec);
+    const from = Math.max(1, Math.round(sec / 60));
+    return F.durSpan(from, Math.max(from + 1, Math.ceil(sec * PAGE_SET_TIME_SPREAD / 60)));
+}
+
 function savesZip(s: DialogState): boolean {
     const v = s.est ? sizeVerdict(s.est.size.bytes) : 'ok';
     return v === 'set' || (v === 'big' && s.zip);
 }
 
 let st: DialogState | null = null;
+
+/** The book's building stopped: Cancel in the progress toast, or its window closed meanwhile. */
+class BookBuildStopped extends Error {}
 /** The build going on with the dialog closed ("Continue in background", 1102 §7.2); its chip in the toolbar. */
 let running: DialogState | null = null;
 let closePicker: (() => void) | null = null;
@@ -192,12 +282,101 @@ function selectionOf(s: DialogState): BookSelectionSpec | null {
         case 'tree': return { kind: 'tree' };
         case 'rods': return { kind: 'rods', rods: [...s.rods] };
         case 'persons': return { kind: 'persons', ids: [...s.selIds] };
+        case 'gift': return s.person ? { kind: 'gift', personId: s.person, depth: s.giftDepth } : null;
+        case 'house': return s.house ? { kind: 'house', place: s.house.place, house: s.house.house } : null;
+        case 'family': return s.person ? { kind: 'family', personId: s.person, ring: s.famRing, ...(s.famAxes ? { axes: s.famAxes } : {}) } : null;
+        case 'list': return s.listId ? { kind: 'list', listId: s.listId } : null;
         default:
             if (!s.person) return null;
             // The pages' ancestors: the segment's depth (1102 §4.1); the book keeps its stepper.
             if (s.kind === 'ancestors' && s.output === 'pages') return { kind: 'ancestors', person: s.person, generations: s.ancGens };
             return { kind: s.kind, person: s.person, generations: s.gens[s.kind] };
     }
+}
+
+/** The tree's houses (once per opening). */
+/** The research's results of the last book's houses, read before it was built (K7.3): its save uses them too. */
+let bookHouseRead: (BookHouseResearch & { base: string }) | null = null;
+/** The cuts of today's map of the last book's houses (spec 145 T3), made before it was built: its save uses them too. */
+let bookHouseShots: ReadonlyMap<HouseId, HouseMapShots> | null = null;
+
+function housesOf(s: DialogState): TreeHouse[] {
+    if (!s.houses) s.houses = collectHouses(s.data);
+    return s.houses;
+}
+
+/** What the parts' availability takes besides the data and the options. */
+function partsEnvOf(s: DialogState): BookEnv {
+    // The tree's houses only for a tree that has some (the Houses chapter and the index of houses, spec 030 §8).
+    return {
+        index: s.index, hasHistory: s.hasHistory, houses: s.hasHouse ? housesOf(s) : [], finishedHouses: s.finishedHouses,
+        ...(s.houseResearch ? { houseResearch: s.houseResearch } : {}),
+    };
+}
+
+/** The house parts the tree cannot have with these options: not remembered, so their default still follows the tree. */
+function unavailableHouseParts(s: DialogState, opts: BookOptions): BookPartKey[] {
+    const avail = bookPartAvailability(s.data, opts, partsEnvOf(s));
+    return BOOK_HOUSE_PARTS.filter(k => !avail[k].available);
+}
+
+/** The chosen house, or null. */
+function chosenHouse(s: DialogState): TreeHouse | null {
+    return s.house ? findHouse(s.data, s.house.place, s.house.house, housesOf(s)) : null;
+}
+
+/**
+ * The house a book of a house starts with: one of the person in focus (a
+ * house with history first), else the house with history with the most people,
+ * else the first house.
+ */
+function defaultHouse(s: DialogState): { place: string; house: string } | null {
+    const houses = housesOf(s);
+    const focus = TreeRenderer.getFocusPersonId();
+    const byPeople = (list: TreeHouse[]): TreeHouse | undefined =>
+        [...list].sort((a, b) => Number(b.overThreshold) - Number(a.overThreshold) || b.persons - a.persons)[0];
+    const h = (focus ? byPeople(houses.filter(x => x.personIds.includes(focus))) : undefined) ?? byPeople(houses);
+    return h ? { place: h.ref.town, house: h.text } : null;
+}
+
+/** "The house's family across generations: 23 people from 1781–1934, …" for the chosen house. */
+/**
+ * A house's title as markup: the town and the number in their own spans, so a narrow place
+ * shortens the town and never the number ("Horní Bělok… čp. 16"); its text is houseTitle's.
+ */
+function houseTitleHtml(house: TreeHouse): string {
+    return `<span class="book-ht">${esc(house.ref.town)}</span> <span class="book-hn">${esc(houseLabel(house.text))}</span>`;
+}
+
+function houseScopeText(s: DialogState, house: TreeHouse): string {
+    const key = house.id;
+    if (s.houseScope?.key === key) return s.houseScope.text;
+    const sel = selection(s.index, { kind: 'house', place: house.ref.town, house: house.text });
+    const text = strings.book.dlg.houseScope(sel.personIds.length, house.period?.from ?? null, house.period?.to ?? null);
+    s.houseScope = { key, text };
+    return text;
+}
+
+/** The people of a person's family tree (spec 093 §10): the gift's cut of the chosen person. */
+function giftCount(s: DialogState): number {
+    return s.person ? giftCutIds(s.index, { recipients: [s.person], depth: s.giftDepth, branches: {} }).size : 0;
+}
+
+/** The people of the person's family (spec 166 O7): the circle's, counted once per person and circle. */
+function famCount(s: DialogState): number {
+    if (!s.person) return 0;
+    const key = JSON.stringify([s.person, s.famRing, s.famAxes ?? null]);
+    if (s.famCount?.key !== key) {
+        const spec = familySpecOf({ kind: 'family', personId: s.person, ring: s.famRing, ...(s.famAxes ? { axes: s.famAxes } : {}) });
+        s.famCount = { key, n: familySet(s.index, spec).size };
+    }
+    return s.famCount.n;
+}
+
+/** The tree's lists of people with someone in them (spec 166 C29), in the lists' order. */
+function treeLists(data: StromData, index: LineageIndex): DialogState['lists'] {
+    return personListsOf(data).map(l => ({ id: l.id, name: listDisplayName(l), n: selectionPersonIds(data, index, { kind: 'list', listId: l.id })?.size ?? 0 }))
+        .filter(l => l.n > 0);
 }
 
 /** The book can be opened: something is chosen (a set of chosen people from two of them; one is a person page). */
@@ -217,9 +396,27 @@ function currentOptions(s: DialogState): BookOptions {
     return { ...rest, selection: sel, ...(s.titleEdited && s.opts.title?.trim() ? { title: s.opts.title.trim() } : {}) };
 }
 
+/**
+ * The automatic title and the period as the book's title page shows them: from the same protected tree as the
+ * book (privacy, a house book's people of the last ~100 years by name only), never a name or year it leaves out.
+ */
+function titlePage(s: DialogState): { title: string; period: string } {
+    const sel = selectionOf(s);
+    if (!selectionReady(sel)) return { title: autoBookTitle(s.data, sel ?? { kind: 'tree' }, s.opts.lang, { index: s.index, treeName: s.treeName }), period: '' };
+    const opts: BookOptions = { ...currentOptions(s), selection: sel };
+    const key = JSON.stringify([sel, opts.privacy, bookHouseRecent(opts), opts.lang]);
+    const kept = s.titlePages ??= new Map();
+    let tp = kept.get(key);
+    if (!tp) {
+        tp = bookTitlePage(s.data, opts, { index: s.index, treeName: s.treeName });
+        kept.set(key, tp);
+        while (kept.size > BOOK_ESTIMATES_KEPT) kept.delete(kept.keys().next().value!);
+    }
+    return tp;
+}
+
 function autoTitle(s: DialogState): string {
-    const sel = selectionOf(s) ?? { kind: 'tree' as const };
-    return autoBookTitle(s.data, sel, s.opts.lang, { index: s.index, treeName: s.treeName });
+    return titlePage(s).title;
 }
 
 function personLabel(data: StromData, id: PersonId | null): string {
@@ -255,12 +452,14 @@ function optionsHtml(s: DialogState): string {
     const persons = Object.values(s.data.persons).filter(p => !p.isPlaceholder).length;
     const hint: Record<Kind, string> = {
         tree: D.treeHint(persons, counts.rods, counts.other),
-        rods: D.kindHint.rods, ancestors: D.kindHint.ancestors, descendants: D.kindHint.descendants, persons: D.kindHint.persons,
+        rods: D.kindHint.rods, ancestors: D.kindHint.ancestors, descendants: D.kindHint.descendants, gift: D.kindHint.gift, persons: D.kindHint.persons,
+        house: D.kindHint.house, family: D.kindHint.family, list: D.kindHint.list,
     };
     // The pages of the whole tree: its lineages and the other families (spec 026 P3 §3.1).
     if (pages) hint.tree = F.treeHintPages(persons, counts.rods);
-    const kinds = KINDS.filter(k => pages || k !== 'persons').map(k => {
-        return `<label class="book-kind" data-kind="${k}">`
+    const kinds = KINDS.filter(k => (pages || k !== 'persons' || s.personsBook) && (k !== 'house' || (!pages && s.hasHouse))
+        && (k !== 'list' || s.lists.length > 0)).map(k => {
+        return `<label class="book-kind sel-opt" data-sel-form="tile" data-kind="${k}">`
             + `<input type="radio" name="book-kind" value="${k}">`
             + `<span class="book-kind-text"><span class="book-kind-t">${esc(D.kind[k])}</span><span class="book-kind-h">${esc(hint[k])}</span></span>`
             + (k === 'tree' ? '' : `<button type="button" class="book-kind-sum" data-sub-open="sel" tabindex="-1"><span class="book-sum-v"></span><span class="book-chev" aria-hidden="true">›</span></button>`)
@@ -269,7 +468,7 @@ function optionsHtml(s: DialogState): string {
     const labels = rodLabels(s.index);
     const byId = new Map(allRods(s.index).map(r => [r.id, r]));
     const rods = s.rodChoices.map(id => byId.get(id)).filter((r): r is Rod => !!r).map(r => {
-        const period = r.period ? `${r.period.from}–${r.period.to}` : '';
+        const period = r.period ? yearSpanText(r.period) : '';
         return `<label class="book-rod-row"><input type="checkbox" value="${esc(r.id)}">`
             + `<span class="book-rod-name">${esc(labels.get(r.id) ?? r.surname)}</span>`
             + `<span class="book-rod-meta">${esc(D.rodMeta(r.realMemberCount, period))}</span></label>`;
@@ -277,16 +476,12 @@ function optionsHtml(s: DialogState): string {
     const parts = BOOK_PART_KEYS.map(k => `<label class="book-part" data-part="${k}"><input type="checkbox" value="${k}">`
         + `<span class="book-part-text"><span class="book-part-t">${esc(T.parts[k])}</span><span class="book-part-r"></span></span></label>`).join('');
     const seg = (name: string, items: ReadonlyArray<[string, string]>, label: string): string =>
-        `<div class="book-seg" role="radiogroup" aria-label="${esc(label)}">`
-        + items.map(([v, l]) => `<button type="button" role="radio" data-${name}="${v}">${esc(l)}</button>`).join('') + `</div>`;
-    const sw = (key: 'notes' | 'research', title: string, hintText: string): string =>
+        `<div class="book-seg sel-seg" role="radiogroup" aria-label="${esc(label)}">`
+        + items.map(([v, l]) => `<button type="button" role="radio" class="sel-opt" data-sel-form="seg" data-${name}="${v}">${esc(l)}</button>`).join('') + `</div>`;
+    const sw = (key: 'notes' | 'research' | 'houseRecent' | 'houseMaps' | 'webPhotos' | 'houseStoriesLiving', title: string, hintText: string): string =>
         `<div class="book-switch-row"><button type="button" class="book-switch" role="switch" data-switch="${key}" aria-labelledby="book-sw-${key}">`
         + `<span class="book-switch-track" aria-hidden="true"></span></button>`
         + `<div class="book-switch-text"><span class="book-switch-t" id="book-sw-${key}">${esc(title)}</span><span class="book-hint">${esc(hintText)}</span></div></div>`;
-    const privacyLabel: Record<PrivacyMode, string> = {
-        full: strings.privacy.modeFull, initials: strings.privacy.modeInitials,
-        minimal: strings.privacy.modeMinimal, anonymous: strings.privacy.modeAnonymous,
-    };
     const sum = (sub: Sub, label: string): string =>
         `<button type="button" class="book-sum-row" data-sub-open="${sub}"><span class="book-sum-l">${esc(label)}</span>`
         + `<span class="book-sum-v" data-sum="${sub}"></span><span class="book-chev" aria-hidden="true">›</span></button>`;
@@ -294,8 +489,6 @@ function optionsHtml(s: DialogState): string {
         + `<span class="book-sub-title"></span></div>`
         + `<section class="book-sec book-sec-what" data-sec="what"><h3 class="book-sec-h" id="book-what-h">${esc(pages ? F.what : D.what)}</h3>`
         + `<div class="book-kinds" role="radiogroup" aria-labelledby="book-what-h">${kinds}`
-        + (pages ? '' : `<div class="book-kind book-kind--house" aria-disabled="true"><input type="radio" disabled tabindex="-1" aria-hidden="true">`
-            + `<span class="book-kind-text"><span class="book-kind-h">${esc(D.house)}</span></span></div>`)
         + `</div><p class="book-sel-moved" role="status" hidden></p></section>`
         + `<section class="book-sec book-sec-sel" data-sec="sel"><h3 class="book-sec-h book-sub-only" data-sub-title></h3>`
         + `<div class="book-sel book-sel-tree"><p class="book-hint">${esc(D.treeSentence)}</p></div>`
@@ -309,33 +502,58 @@ function optionsHtml(s: DialogState): string {
         + `<button type="button" class="book-step" data-gen="1" aria-label="${esc(D.more)}">+</button></span></div>`
         + `<p class="book-hint book-gens-t"></p>`
         + (pages ? `<div class="book-anc-line"><span class="book-anc-l" id="book-anc-l">${esc(F.gensOf)}</span>`
-            + `<div class="book-seg book-anc-seg" role="radiogroup" aria-labelledby="book-anc-l">`
-            + ANC_GENS.map(g => `<button type="button" role="radio" data-anc-gen="${g}">${esc(g === 'all' ? F.gensAll : String(g))}</button>`).join('')
+            + `<div class="book-seg book-anc-seg sel-seg" role="radiogroup" aria-labelledby="book-anc-l">`
+            + ANC_GENS.map(g => `<button type="button" role="radio" class="sel-opt" data-sel-form="seg" data-anc-gen="${g}">${esc(g === 'all' ? F.gensAll : String(g))}</button>`).join('')
             + `</div><span class="book-anc-n" aria-live="polite"></span></div>` : '')
+        // A person's family tree (spec 093 §10 [69]): the depth of the ancestors' families.
+        + `<div class="book-gift-line"><label class="book-anc-l" for="book-gift-depth">${esc(strings.giftTree.cut.depthH)}</label>`
+        + `<select id="book-gift-depth" name="book-gift-depth">`
+        + GIFT_DEPTHS.map((d, i) => `<option value="${d}">${esc(strings.giftTree.cut.depth[i])}</option>`).join('')
+        + `</select><span class="book-gift-n" aria-live="polite"></span></div>`
+        // A person's family (spec 166 O7): the circle's − / + as in the window's selection (spec 164 §1); sync() fills it.
+        + `<div class="book-fam-line"></div>`
         + `</div>`
+        // A list of people (spec 166 C29): the tree's lists with people, the count beside.
+        + (s.lists.length ? `<div class="book-sel book-sel-list"><div class="book-gift-line book-list-line"><label class="book-anc-l" for="book-list">${esc(D.listLabel)}</label>`
+            + `<select id="book-list" name="book-list">${s.lists.map(l => `<option value="${esc(l.id)}">${esc(l.name)}</option>`).join('')}</select>`
+            + `<span class="book-list-n" aria-live="polite"></span></div></div>` : '')
+        // A house (spec 030 §8): the house's button with its search, the scope in a muted sentence.
+        + (!pages && s.hasHouse ? `<div class="book-sel book-sel-house"><div class="book-person-line book-house-line"><span class="book-person-l">${esc(D.houseLabel)}</span>`
+            + `<button type="button" class="book-house-btn" aria-haspopup="listbox" aria-expanded="false"><span class="book-house-name"></span>`
+            + `<span class="book-house-alias"></span><span class="book-caret" aria-hidden="true">▾</span></button></div>`
+            + `<p class="book-hint book-house-scope"></p></div>` : '')
         + (pages ? `<div class="book-sel book-sel-persons"><div class="book-sel-picker"></div>`
             + `<p class="book-hint book-sel-state" aria-live="polite"></p>`
             + `<button type="button" class="primary book-sub-done">${esc(F.selDone)}</button></div>` : '')
         + `</section>`;
-    const privacyRadios = `<div class="book-radios" role="radiogroup" aria-labelledby="book-privacy-h">`
-        + PRIVACY.map(m => `<label class="book-radio"><input type="radio" name="book-privacy" value="${m}"><span>${esc(privacyLabel[m])}</span></label>`).join('')
-        + `</div>`;
-    if (pages) return head + pagesOptionsHtml(sum, privacyRadios);
+    // The protection of the living (spec 151 §5): the one block, remembered per tree (strom.book.{treeId}).
+    const privacy = (extraHtml: string): string => privacyBlockHtml({
+        name: 'book-privacy', mode: s.opts.privacy, origin: s.privacyOrigin, heading: 'section', living: s.living, extraHtml,
+    });
+    // Web photos in outputs (spec 145 T8): the app's setting (Settings → Data), offered where the houses are.
+    const photos = `<div class="book-house-photos" hidden>${sw('webPhotos', strings.outputWebPhotos.bookSwitch, strings.outputWebPhotos.bookSwitchHint)}</div>`
+        // The stories of houses with a living person in them (spec 145 T8): offered only when there is such a story.
+        + `<div class="book-house-stories" hidden>${sw('houseStoriesLiving', D.houseStoriesLiving, D.houseStoriesLivingHint)}</div>`;
+    // The houses' locations and maps (spec 145 T3, T10): for a chapter or house pages with a house that has a location.
+    const maps = `<div class="book-house-maps" hidden>${sw('houseMaps', strings.outputHouseLocation.housesSwitch, strings.outputHouseLocation.housesSwitchHint)}</div>`;
+    if (pages) return head + pagesOptionsHtml(sum, privacy, maps + photos);
     return head
         + `<div class="book-sum">${sum('parts', D.parts)}${sum('detail', D.detail)}${sum('notes', D.notesRow)}`
-        + `${sum('privacy', D.privacy)}${sum('lang', D.lang)}${sum('title', D.title)}</div>`
-        + `<section class="book-sec" data-sec="parts"><h3 class="book-sec-h">${esc(D.parts)}</h3><div class="book-parts">${parts}</div></section>`
+        + `${sum('privacy', strings.privacy.label)}${sum('lang', D.lang)}${sum('title', D.title)}</div>`
+        + `<section class="book-sec" data-sec="parts"><h3 class="book-sec-h">${esc(D.parts)}</h3><div class="book-parts">${parts}</div>`
+        + `${maps}${photos}</section>`
         + `<section class="book-sec" data-sec="detail"><h3 class="book-sec-h">${esc(D.detail)}</h3><div class="book-detail-line">`
         + seg('detail', DETAILS.map(d => [d, T.detail[d]] as [string, string]), D.detail)
         + `<p class="book-hint book-detail-hint"></p></div></section>`
         + `<section class="book-sec" data-sec="notes"><h3 class="book-sec-h book-sub-only">${esc(D.notesRow)}</h3>`
         + sw('notes', D.notes, D.notesHint) + sw('research', D.research, D.researchHint) + `</section>`
-        + `<div class="book-pair">`
-        + `<section class="book-sec" data-sec="privacy"><h3 class="book-sec-h" id="book-privacy-h">${esc(D.privacy)}</h3>`
-        + privacyRadios + `<p class="book-hint">${esc(D.privacyHint)}</p></section>`
+        // Privacy, then the book's language across the column (all four names whole at every width; question 20).
+        + `<section class="book-sec" data-sec="privacy">` + privacy(`<p class="book-hint">${esc(D.privacyHint)}</p>`)
+        // A book of a house: people of the last ~100 years by name only (K1.4a), under the protection of the living.
+        + `<div class="book-house-recent" hidden>${sw('houseRecent', D.houseRecent, D.houseRecentHint)}</div></section>`
         + `<section class="book-sec" data-sec="lang"><h3 class="book-sec-h">${esc(D.lang)}</h3>`
         + seg('lang', LANGS.map(l => [l, D.langName[l]] as [string, string]), D.lang)
-        + `<p class="book-hint">${esc(D.langHint)}</p></section></div>`
+        + `<p class="book-hint">${esc(D.langHint)}</p></section>`
         + `<section class="book-sec" data-sec="title"><h3 class="book-sec-h"><label for="book-title-input">${esc(D.title)}</label></h3>`
         + `<input type="text" id="book-title-input" class="book-title-input" autocomplete="off" spellcheck="false">`
         + `<p class="book-hint book-title-note"></p></section>`;
@@ -346,17 +564,18 @@ function optionsHtml(s: DialogState): string {
  * the families, the images, what the pages include; on a phone rows with a
  * summary, each opening a sub-sheet (6b).
  */
-function pagesOptionsHtml(sum: (sub: Sub, label: string) => string, privacyRadios: string): string {
+function pagesOptionsHtml(sum: (sub: Sub, label: string) => string, privacy: (extraHtml: string) => string, photos: string): string {
     const D = strings.book.dlg;
     const F = strings.familyPages;
     const imgRow = (key: 'clips' | 'photos', label: string): string =>
         `<div class="fp-img-row"><span class="fp-img-l" id="fp-img-${key}">${esc(label)}</span>`
-        + `<div class="book-seg" role="radiogroup" aria-labelledby="fp-img-${key}">`
-        + IMAGE_CHOICES.map(c => `<button type="button" role="radio" data-${key}="${c}">${esc(F.imgChoice[c])}</button>`).join('')
+        + `<div class="book-seg sel-seg" role="radiogroup" aria-labelledby="fp-img-${key}">`
+        + IMAGE_CHOICES.map(c => `<button type="button" role="radio" class="sel-opt" data-sel-form="seg" data-${key}="${c}">${esc(F.imgChoice[c])}</button>`).join('')
         + `</div><span class="fp-img-n" data-n="${key}"></span></div>`;
-    return `<div class="book-sum">${sum('privacy', D.privacy)}${sum('families', F.families)}${sum('groups', F.groupsRow)}${sum('images', F.images)}${sum('include', F.include)}</div>`
-        + `<section class="book-sec" data-sec="privacy"><h3 class="book-sec-h" id="book-privacy-h">${esc(D.privacy)}</h3>`
-        + privacyRadios + `<p class="fp-warn" role="status" hidden></p><p class="book-hint">${esc(F.privacyHint)}</p></section>`
+    return `<div class="book-sum">${sum('privacy', strings.privacy.label)}${sum('families', F.families)}${sum('groups', F.groupsRow)}${sum('images', F.images)}${sum('include', F.include)}${sum('houses', F.housesRow)}</div>`
+        // The living of the selection under full data: a quiet line under the block, no longer a warning (spec 151 §5).
+        + `<section class="book-sec" data-sec="privacy">`
+        + privacy(`<p class="pv-line fp-living" role="status" hidden></p><p class="book-hint">${esc(F.privacyHint)}</p>`) + `</section>`
         + `<section class="book-sec" data-sec="families"><h3 class="book-sec-h" id="fp-families-h">${esc(F.families)}</h3>`
         + `<div class="book-radios" role="radiogroup" aria-labelledby="fp-families-h">`
         + (['pages', 'section'] as const).map(v => `<label class="book-radio"><input type="radio" name="fp-families" value="${v}"><span>${esc(F.famOpt[v])}</span></label>`).join('')
@@ -370,7 +589,12 @@ function pagesOptionsHtml(sum: (sub: Sub, label: string) => string, privacyRadio
         + `<section class="book-sec" data-sec="include"><h3 class="book-sec-h" id="fp-inc-h">${esc(F.include)}</h3>`
         + `<div class="fp-inc" role="group" aria-labelledby="fp-inc-h">`
         + INCLUDES.map(k => `<label class="book-radio" data-inc="${k}"><input type="checkbox" name="fp-inc" value="${k}"><span>${esc(F.inc[k])}</span></label>`).join('')
-        + `</div><p class="book-hint">${esc(F.alwaysIdx)}</p></section>`;
+        + `</div><p class="book-hint">${esc(F.alwaysIdx)}</p></section>`
+        // The houses (spec 145 T6): only for a selection whose people lived in a house with history.
+        + `<section class="book-sec" data-sec="houses" hidden><h3 class="book-sec-h" id="fp-houses-h">${esc(F.housesRow)}</h3>`
+        + `<div class="book-radios" role="radiogroup" aria-labelledby="fp-houses-h">`
+        + HOUSES_CHOICES.map(v => `<label class="book-radio"><input type="radio" name="fp-houses" value="${v}"><span>${esc(F.housesOpt[v])}</span></label>`).join('')
+        + `</div>${photos}</section>`;
 }
 
 function setText(root: ParentNode, sel: string, text: string): void {
@@ -397,9 +621,29 @@ function sync(s: DialogState): void {
     modal.dataset.kind = s.kind;
     modal.querySelector<HTMLElement>('.book-sel-tree')!.hidden = s.kind !== 'tree';
     modal.querySelector<HTMLElement>('.book-sel-rods')!.hidden = s.kind !== 'rods';
-    modal.querySelector<HTMLElement>('.book-sel-person')!.hidden = s.kind !== 'ancestors' && s.kind !== 'descendants';
+    modal.querySelector<HTMLElement>('.book-sel-person')!.hidden = s.kind !== 'ancestors' && s.kind !== 'descendants' && s.kind !== 'gift' && s.kind !== 'family';
+    const selList = modal.querySelector<HTMLElement>('.book-sel-list');
+    const list = s.kind === 'list' ? s.lists.find(l => l.id === s.listId) ?? null : null;
+    if (selList) {
+        selList.hidden = s.kind !== 'list';
+        const pick = selList.querySelector<HTMLSelectElement>('#book-list');
+        if (pick && s.listId && pick.value !== s.listId) pick.value = s.listId;
+        setText(selList, '.book-list-n', list ? F.nPersons(list.n) : '');
+    }
     const selPersons = modal.querySelector<HTMLElement>('.book-sel-persons');
     if (selPersons) selPersons.hidden = s.kind !== 'persons';
+    const selHouse = modal.querySelector<HTMLElement>('.book-sel-house');
+    const house = s.kind === 'house' ? chosenHouse(s) : null;
+    if (selHouse) {
+        selHouse.hidden = s.kind !== 'house';
+        if (s.kind === 'house') {
+            const name = modal.querySelector<HTMLElement>('.book-house-name');
+            if (name) name.innerHTML = house ? houseTitleHtml(house) : esc(D.chooseHouse);
+            const alias = modal.querySelector<HTMLElement>('.book-house-alias');
+            if (alias) { alias.hidden = !house?.name; setText(modal, '.book-house-alias', house?.name ?? ''); }
+            setText(modal, '.book-house-scope', house ? houseScopeText(s, house) : '');
+        }
+    }
     const moved = modal.querySelector<HTMLElement>('.book-sel-moved');
     if (moved) {
         moved.hidden = !s.moved || pages;
@@ -411,10 +655,27 @@ function sync(s: DialogState): void {
     setText(modal, '.book-person-name', label || D.choosePerson);
     // The pages' ancestors: the segment of depths and the count instead of the stepper (1102 §4.1).
     const ancSeg = pages && s.kind === 'ancestors';
+    const gift = s.kind === 'gift';
+    const fam = s.kind === 'family';
     const stepper = modal.querySelector<HTMLElement>('.book-gens');
-    if (stepper) stepper.hidden = ancSeg;
+    if (stepper) stepper.hidden = ancSeg || gift || fam;
     const gensT = modal.querySelector<HTMLElement>('.book-gens-t');
-    if (gensT) gensT.hidden = ancSeg;
+    if (gensT) gensT.hidden = ancSeg || gift || fam;
+    const famLine = modal.querySelector<HTMLElement>('.book-fam-line');
+    const famN = fam ? famCount(s) : 0;
+    if (famLine) {
+        famLine.hidden = !fam;
+        const html = fam ? ringStepperHtml({ value: s.famAxes ? 'custom' : s.famRing, ...(s.person ? { count: famN } : {}) }) : '';
+        if (famLine.dataset.html !== html) { famLine.dataset.html = html; famLine.innerHTML = html; }
+    }
+    const giftLine = modal.querySelector<HTMLElement>('.book-gift-line');
+    if (giftLine) giftLine.hidden = !gift;
+    const giftN = gift && s.person ? giftCount(s) : 0;
+    if (gift) {
+        const sel = modal.querySelector<HTMLSelectElement>('#book-gift-depth');
+        if (sel) sel.value = String(s.giftDepth);
+        setText(modal, '.book-gift-n', s.person ? strings.giftTree.cut.count(giftN) : '');
+    }
     const ancLine = modal.querySelector<HTMLElement>('.book-anc-line');
     if (ancLine) ancLine.hidden = !ancSeg;
     if (ancSeg) {
@@ -441,16 +702,24 @@ function sync(s: DialogState): void {
         modal.querySelector<HTMLButtonElement>('[data-gen="1"]')!.disabled = n >= BOOK_GENERATIONS_MAX;
     }
     modal.querySelectorAll<HTMLInputElement>('input[name="book-privacy"]').forEach(i => { i.checked = i.value === s.opts.privacy; });
+    setText(modal, '[data-sec="privacy"] .pv-desc', privacyDescText(s.opts.privacy));
 
     const sum = (key: string, text: string): void => setText(modal, `[data-sum="${key}"]`, text);
-    sum('privacy', D.privacyShort[s.opts.privacy]);
+    sum('privacy', s.living ? privacyModeLabel(s.opts.privacy, true) : '');
     const labels = rodLabels(s.index);
     const selSum = s.kind === 'rods' ? (s.rods.map(id => labels.get(id) ?? '').filter(Boolean).join(', ') || D.choose)
         : s.kind === 'persons' ? (s.selIds.length ? F.nPersons(s.selIds.length) : D.choose)
-        : s.kind === 'tree' ? '' : (s.person ? shownName(s.data.persons[s.person]) : D.choose);
+        : s.kind === 'tree' ? ''
+        : s.kind === 'gift' ? (s.person ? `${shownName(s.data.persons[s.person])} · ${giftN.toLocaleString(s.appLang)}` : D.choose)
+        : s.kind === 'house' ? (house ? houseTitle(house) : D.choose)
+        : s.kind === 'family' ? (s.person ? `${shownName(s.data.persons[s.person])} · ${famN.toLocaleString(s.appLang)}` : D.choose)
+        : s.kind === 'list' ? (list ? `${list.name} · ${list.n.toLocaleString(s.appLang)}` : D.choose)
+        : (s.person ? shownName(s.data.persons[s.person]) : D.choose);
     modal.querySelectorAll<HTMLElement>('.book-kind[data-kind]').forEach(k => {
         const v = k.querySelector<HTMLElement>('.book-sum-v');
-        if (v) v.textContent = k.dataset.kind === s.kind ? selSum : '';
+        if (!v) return;
+        if (k.dataset.kind === s.kind && s.kind === 'house' && house) v.innerHTML = houseTitleHtml(house);
+        else v.textContent = k.dataset.kind === s.kind ? selSum : '';
     });
 
     if (pages) setText(modal, '.book-preset-hint', '');
@@ -461,8 +730,8 @@ function sync(s: DialogState): void {
     // The phone's sub-sheet
     if (s.sub) modal.dataset.sub = s.sub; else delete modal.dataset.sub;
     const subTitle: Record<Sub, string> = {
-        sel: D.kind[s.kind], parts: D.parts, detail: D.detail, notes: D.notesRow, privacy: D.privacy, lang: D.lang, title: D.title,
-        families: F.families, images: F.images, groups: F.groupsRow, include: F.include,
+        sel: D.kind[s.kind], parts: D.parts, detail: D.detail, notes: D.notesRow, privacy: strings.privacy.label, lang: D.lang, title: D.title,
+        families: F.families, images: F.images, groups: F.groupsRow, include: F.include, houses: F.housesRow,
     };
     setText(modal, '.book-sub-title', s.sub ? subTitle[s.sub] : '');
     setText(modal, '[data-sub-title]', D.kind[s.kind]);
@@ -477,7 +746,7 @@ function syncBook(s: DialogState, modal: HTMLElement): string {
     const sel = selectionOf(s);
     const ready = selectionReady(sel);
     const opts = currentOptions(s);
-    const env = { index: s.index, hasHistory: s.hasHistory };
+    const env = partsEnvOf(s);
 
     // Presets, and the hint line while Custom is chosen (§4.9)
     const P = s.presets;
@@ -489,7 +758,8 @@ function syncBook(s: DialogState, modal: HTMLElement): string {
     if (hint) customBtn?.setAttribute('aria-describedby', 'book-preset-hint'); else customBtn?.removeAttribute('aria-describedby');
 
     // Parts: an unavailable one stays in sight, grey, unticked, with its reason (in the app's language)
-    const avail = bookPartAvailability(s.data, { ...opts, lang: s.appLang }, env);
+    // A part made of images still on their way is there (spec 116 §5: the book waits for them).
+    const avail = bookPartAvailability(imageLoads.view(s.data), { ...opts, lang: s.appLang }, env);
     let ticked = 0;
     for (const k of BOOK_PART_KEYS) {
         const row = modal.querySelector<HTMLElement>(`.book-part[data-part="${k}"]`);
@@ -500,15 +770,28 @@ function syncBook(s: DialogState, modal: HTMLElement): string {
         input.checked = on;
         input.disabled = k === 'families' || !avail[k].available;
         row.classList.toggle('is-off', !avail[k].available);
-        setText(row, '.book-part-r', avail[k].reason);
+        setText(row, '.book-part-r', avail[k].reason || avail[k].note || '');
     }
 
     // Detail, notes, language
     modal.querySelectorAll<HTMLElement>('[data-detail]').forEach(b => b.setAttribute('aria-checked', String(b.dataset.detail === s.opts.detail)));
     setText(modal, '.book-detail-hint', T.detailHint[s.opts.detail]);
     modal.querySelectorAll<HTMLElement>('[data-switch]').forEach(b => {
-        b.setAttribute('aria-checked', String(b.dataset.switch === 'notes' ? s.opts.notes : s.opts.research));
+        const k = b.dataset.switch;
+        b.setAttribute('aria-checked', String(k === 'notes' ? s.opts.notes : k === 'research' ? s.opts.research
+            : k === 'houseMaps' ? bookHouseMaps(s.opts) : k === 'webPhotos' ? SettingsManager.isOutputWebPhotos()
+            : k === 'houseStoriesLiving' ? bookHouseStoriesLiving(s.opts) : s.opts.houseRecent !== false));
     });
+    modal.querySelectorAll<HTMLElement>('.book-house-recent').forEach(el => { el.hidden = s.kind !== 'house'; });
+    const mapsShown = avail.houses.available && !!s.opts.parts.houses && bookHouseMapsState(s.data, opts, env).shown;
+    modal.querySelectorAll<HTMLElement>('.book-house-maps').forEach(el => { el.hidden = !mapsShown; });
+    // Web photos (spec 145 T8): with the Houses chapter whose houses have pictures under a free licence.
+    const chapterHouses = avail.houses.available && !!s.opts.parts.houses ? bookChapterHousesFor(s.data, opts, env) : [];
+    const photosShown = chapterHouses.some(h => housePicturesOf(env.houseResearch?.(h) ?? null));
+    modal.querySelectorAll<HTMLElement>('.book-house-photos').forEach(el => { el.hidden = !photosShown; });
+    // The stories of houses with living people (spec 145 T8): with a chapter's house whose story names one.
+    const storiesShown = housesStoryWithLiving(s.data, chapterHouses, env.houseResearch);
+    modal.querySelectorAll<HTMLElement>('.book-house-stories').forEach(el => { el.hidden = !storiesShown; });
     modal.querySelectorAll<HTMLElement>('[data-lang]').forEach(b => b.setAttribute('aria-checked', String(b.dataset.lang === s.opts.lang)));
 
     // Title: automatic by the selection and the book's language, until edited
@@ -518,17 +801,23 @@ function syncBook(s: DialogState, modal: HTMLElement): string {
     if (!s.titleEdited && input.value !== auto) input.value = auto;
     // The rows written again (back from the pages): the edited title into its field.
     if (s.titleEdited && !input.value && s.opts.title) input.value = s.opts.title;
-    const period = ready ? bookPeriod(s.data, sel, env) : '';
+    const period = titlePage(s).period;
     const note = modal.querySelector<HTMLElement>('.book-title-note')!;
     note.innerHTML = s.titleEdited
         ? `${esc(D.titleEdited)} · <button type="button" class="book-title-revert">${esc(D.titleRevert)}</button>`
         : esc(D.titleAuto(period));
 
     // The estimate, the outline and the title page
-    const est = ready ? estimateBook(s.data, opts, env) : null;
+    const counted = ready ? bookEstimateOf(s, opts, env) : null;
+    const pending = counted === 'pending';
+    const est = pending ? null : counted;
     const estEl = modal.querySelector<HTMLElement>('.book-estimate')!;
-    estEl.textContent = est ? T.estimate(est.pages, est.persons, est.chapters) : s.kind === 'rods' ? T.noRodSelected : D.noPerson;
+    if (pending) estEl.innerHTML = `${busySpinHtml()}${esc(T.estimating)}`;
+    else estEl.textContent = est ? T.estimate(est.pages, est.persons, est.chapters) : s.kind === 'rods' ? T.noRodSelected : D.noPerson;
     estEl.classList.toggle('is-empty', !est);
+    if (pending) estEl.setAttribute('aria-busy', 'true'); else estEl.removeAttribute('aria-busy');
+    // The living of the book as chosen, not of the whole tree (spec 151 P2.5); kept while it is being counted.
+    if (!pending) setPrivacyCount(modal, 'book-privacy', est ? est.living : 0, s.opts.privacy);
     const open = modal.querySelector<HTMLButtonElement>('#book-open');
     if (open) open.disabled = !est;
     const outline = modal.querySelector<HTMLElement>('.book-outline')!;
@@ -539,7 +828,7 @@ function syncBook(s: DialogState, modal: HTMLElement): string {
     cover.innerHTML = `<div class="book-cover-rule"></div><div class="book-cover-title">${esc(title)}</div>`
         + (period ? `<div class="book-cover-sub">${esc(period)}</div>` : '')
         + `<div class="book-cover-foot">${meta ? `<div>${esc(meta)}</div>` : ''}<div>${esc(BL.compiled(new Date().toLocaleDateString(s.opts.lang)))}</div>`
-        + (s.opts.privacy !== 'full' ? `<div class="book-cover-prot">${esc(BL.dlg.coverProtected)}</div>` : '') + `</div>`;
+        + (s.opts.privacy !== 'full' ? `<div class="book-cover-prot">${esc(s.opts.privacy === 'omit' ? BL.dlg.coverOmitted : BL.dlg.coverProtected)}</div>` : '') + `</div>`;
 
     // The phone's summaries
     const sum = (key: string, text: string): void => setText(modal, `[data-sum="${key}"]`, text);
@@ -559,13 +848,36 @@ function syncPages(s: DialogState, modal: HTMLElement): void {
     modal.querySelectorAll<HTMLElement>('[data-photos]').forEach(b => b.setAttribute('aria-checked', String(b.dataset.photos === p.photos)));
     modal.querySelectorAll<HTMLInputElement>('input[name="fp-inc"]').forEach(i => { i.checked = p.include[i.value as typeof INCLUDES[number]]; });
     modal.querySelectorAll<HTMLInputElement>('input[name="fp-grp"]').forEach(i => { i.checked = p.groups[i.value as keyof PagesGroups]; });
+    modal.querySelectorAll<HTMLInputElement>('input[name="fp-houses"]').forEach(i => { i.checked = i.value === p.houses; });
+    // The living of the pages as chosen (spec 151 P2.5): the set's people the protection treats as living.
+    if (s.est) {
+        setPrivacyCount(modal, 'book-privacy', pageSetLivingCount(s.est.set), s.opts.privacy);
+    }
+    // Houses (spec 145 T6): only when the selection's people lived in a house with history.
+    const houses = !!s.est?.set.houseIds?.size;
+    modal.querySelectorAll<HTMLElement>('[data-sec="houses"], [data-sub-open="houses"]').forEach(el => { el.hidden = !houses; });
+    // Web photos (spec 145 T8): for house pages whose houses have pictures under a free licence.
+    const photosOf = s.houseResearch;
+    const setHouses = houses && p.houses === 'pages' && !!photosOf ? housesOf(s).filter(h => s.est!.set.houseIds!.has(h.id)) : [];
+    const webPics = setHouses.some(h => housePicturesOf(photosOf!(h)));
+    modal.querySelectorAll<HTMLElement>('.book-house-photos').forEach(el => { el.hidden = !webPics; });
+    modal.querySelectorAll<HTMLElement>('[data-switch="webPhotos"]').forEach(b => b.setAttribute('aria-checked', String(SettingsManager.isOutputWebPhotos())));
+    // The house pages' locations and maps (spec 145 T10): for a house page with a location not hidden by hand.
+    const pagesHouses = houses && p.houses === 'pages' ? housesOf(s).filter(h => s.est!.set.houseIds!.has(h.id)) : [];
+    const mapsShown = housesWithLocation(s.data, pagesHouses, { ...(photosOf ? { houseResearch: photosOf } : {}) }).size > 0;
+    modal.querySelectorAll<HTMLElement>('.book-house-maps').forEach(el => { el.hidden = !mapsShown; });
+    modal.querySelectorAll<HTMLElement>('[data-switch="houseMaps"]').forEach(b => b.setAttribute('aria-checked', String(bookHouseMaps(s.opts))));
+    // The house pages' stories with living people (spec 145 T8): with a house page whose story names one.
+    const storiesShown = housesStoryWithLiving(s.data, setHouses, photosOf);
+    modal.querySelectorAll<HTMLElement>('.book-house-stories').forEach(el => { el.hidden = !storiesShown; });
+    modal.querySelectorAll<HTMLElement>('[data-switch="houseStoriesLiving"]').forEach(b => b.setAttribute('aria-checked', String(p.houseStoriesLiving !== false)));
     // The lines' timelines: hidden for a selection without lines (1102 §4.4).
-    const noLines = s.kind === 'persons' || s.kind === 'ancestors' || s.kind === 'descendants';
+    const noLines = s.kind === 'persons' || s.kind === 'gift' || s.kind === 'ancestors' || s.kind === 'descendants' || s.kind === 'family' || s.kind === 'list';
     const tl = modal.querySelector<HTMLElement>('[data-inc="timelines"]');
     if (tl) tl.hidden = noLines;
     setText(modal, '.fp-img-n[data-n="clips"]', s.est ? F.nClips(s.est.clips) : '');
     setText(modal, '.fp-img-n[data-n="photos"]', s.est ? F.nPhotos(s.est.photos) : '');
-    const warn = modal.querySelector<HTMLElement>('.fp-warn');
+    const warn = modal.querySelector<HTMLElement>('.fp-living');
     if (warn) {
         const text = s.opts.privacy === 'full' ? s.est?.warn ?? '' : '';
         warn.hidden = !text;
@@ -579,6 +891,7 @@ function syncPages(s: DialogState, modal: HTMLElement): void {
     sum('groups', strings.book.dlg.partsCount(grp, PAGES_GROUP_KEYS.length));
     const inc = INCLUDES.filter(k => p.include[k] && !(k === 'timelines' && noLines)).map(k => F.incShort[k]).join(', ');
     sum('include', inc ? inc.charAt(0).toLocaleUpperCase() + inc.slice(1) : F.incNone);
+    sum('houses', F.housesShort[p.houses]);
 }
 
 /** "12" / "4,3" MB in the app's language: one decimal under 10 MB (or always, for a file made). */
@@ -659,7 +972,7 @@ function syncFoot(s: DialogState, modal: HTMLElement): void {
     setText(foot, '.fp-file', ready && est ? (zip ? pageSetZipName(est.set) : est.name) : '');
     // The time saving takes on this device, and on a phone over 2000 pages that a computer is faster (1102 §7.1).
     const slow = !!est && est.phone && est.size.pages > PHONE_SLOW_PAGES;
-    setText(foot, '.fp-est-time', ready && est ? F.estTime(F.dur(est.size.seconds), est.phone) + (slow ? ` ${F.fasterDesktop}` : '') : '');
+    setText(foot, '.fp-est-time', ready && est ? F.estTime(estimateTimeText(est.size.seconds), est.phone) + (slow ? ` ${F.fasterDesktop}` : '') : '');
     // Pages for people with only a name and year: from 1000 pages, with the pages it saves (§7.3).
     const min = foot.querySelector<HTMLElement>('.fp-min');
     if (min) {
@@ -676,7 +989,8 @@ function syncFoot(s: DialogState, modal: HTMLElement): void {
         // The text alone over 50 MB: no single file even without images, so no offers (§7.1).
         const textOver = verdict === 'set' && est.size.textMb > TEXT_OVER_MB;
         big.querySelector<HTMLElement>('.fp-offers')!.hidden = textOver;
-        setText(big, '.fp-big-t', verdict === 'set' ? F.splitT(mb) : F.tooBig(F.estSize(mb)));
+        // The set's own size beside the single file's (prod 3.33.0 N4: the single file's read as the set's).
+        setText(big, '.fp-big-t', verdict === 'set' ? F.splitT(mb, mbText(est.size.zipBytes)) : F.tooBig(F.estSize(mb)));
         setText(big, '.fp-big-d', textOver ? F.textOver : verdict === 'set' ? F.splitD : F.bigNote);
         const offer = (key: string, bytes: number | null, text: (size: string) => string): void => {
             const b = big.querySelector<HTMLButtonElement>(`[data-offer="${key}"]`)!;
@@ -696,9 +1010,9 @@ function syncFoot(s: DialogState, modal: HTMLElement): void {
 function estimateHtml(): string {
     return `<div class="fp-est" aria-live="polite"><span class="fp-est-t"></span><span class="fp-est-d"></span><span class="fp-est-s"></span></div>`
         + `<div class="fp-big" hidden><p class="fp-big-t"></p><p class="fp-big-d"></p><div class="fp-offers">`
-        + `<button type="button" class="fp-offer" data-offer="small"></button>`
-        + `<button type="button" class="fp-offer" data-offer="noclips"></button>`
-        + `<button type="button" class="fp-offer" data-offer="zip" aria-pressed="false"></button></div></div>`
+        + `<button type="button" class="fp-offer sel-opt" data-sel-form="tile" data-offer="small"></button>`
+        + `<button type="button" class="fp-offer sel-opt" data-sel-form="tile" data-offer="noclips"></button>`
+        + `<button type="button" class="fp-offer sel-opt" data-sel-form="tile" data-offer="zip" aria-pressed="false"></button></div></div>`
         + `<p class="fp-est-time"></p>`
         + `<label class="fp-min" hidden><input type="checkbox" name="fp-min"><span><span class="fp-min-t">${esc(strings.familyPages.minimalPages)}</span> <span class="fp-min-n"></span></span></label>`
         + `<p class="fp-file"></p>`;
@@ -773,7 +1087,14 @@ function pageSetOptionsOf(s: DialogState): PageSetOptions {
     return {
         lang: getCurrentLanguage(), privacy: s.opts.privacy, families: p.families, clips: p.clips, photos: p.photos,
         map: p.include.map, groups: { ...p.groups }, timelines: p.include.timelines, history: s.history,
-        minimal: s.est?.minimal ?? false,
+        minimal: s.est?.minimal ?? false, houses: p.houses,
+        // A fact's main citation ★ on the person pages, as the person page has it (spec 166 B-N5).
+        ...(citationMainShown() ? { citationMain: true } : {}),
+        // Web photos in outputs (spec 145 T8): the app's setting.
+        ...(SettingsManager.isOutputWebPhotos() ? {} : { webPhotos: false }),
+        ...(p.houseStoriesLiving === false ? { houseStoriesLiving: false } : {}),
+        // The houses' locations and maps (spec 145 T10): the book's switch, from Settings.
+        ...(bookHouseMaps(s.opts) ? {} : { houseLocations: false }),
     };
 }
 
@@ -808,6 +1129,45 @@ function computeEstimate(s: DialogState): PagesEstimate | null {
     };
 }
 
+/** From this many people the book's estimate is counted after the dialog is painted (it takes longer than 120 ms). */
+export const BOOK_ESTIMATE_DEFERRED_AT = 5000;
+
+/**
+ * The book's estimate for `opts`, kept while they stay the same. A large tree's is counted after a painted frame
+ * (§8): 'pending' meanwhile (the line says "Counting the pages…", Open waits), then the dialog is synced again.
+ */
+function bookEstimateOf(s: DialogState, opts: BookOptions, env: BookEnv): BookEstimate | null | 'pending' {
+    const key = JSON.stringify(opts);
+    const kept = s.bookEsts ??= new Map();
+    if (kept.has(key)) {
+        const est = kept.get(key)!;
+        // The newest last: the oldest goes first.
+        kept.delete(key);
+        kept.set(key, est);
+        return est;
+    }
+    const keep = (est: BookEstimate | null): BookEstimate | null => {
+        kept.set(key, est);
+        while (kept.size > BOOK_ESTIMATES_KEPT) kept.delete(kept.keys().next().value!);
+        return est;
+    };
+    const count = (): BookEstimate | null => { try { return estimateBook(s.data, opts, env); } catch { return null; } };
+    if (Object.keys(s.data.persons).length < BOOK_ESTIMATE_DEFERRED_AT) return keep(count());
+    if (s.bookEstPending !== key) {
+        s.bookEstPending = key;
+        void nextPaint().then(() => {
+            if (st !== s || s.bookEstPending !== key) return;
+            s.bookEstPending = null;
+            keep(count());
+            sync(s);
+        });
+    }
+    return 'pending';
+}
+
+/** How many of the book's estimates a dialog keeps (each a few kB: its outline). */
+const BOOK_ESTIMATES_KEPT = 8;
+
 /** Recompute the pages' estimate 150 ms after the last change (at once when asked). */
 function scheduleEstimate(s: DialogState, now = false): void {
     if (s.estTimer !== null) clearTimeout(s.estTimer);
@@ -830,6 +1190,14 @@ function renderOptions(s: DialogState): void {
     if (!body) return;
     body.innerHTML = optionsHtml(s);
     body.scrollTop = 0;
+    // The help mark and the sentence; the choice itself goes through the dialog's change handler (book-privacy).
+    const pv = body.querySelector<HTMLElement>('[data-sec="privacy"] .pv');
+    if (pv) bindPrivacyBlock(pv, () => {
+        // The options follow through the modal's change listener; a change of the Settings' default is no longer it.
+        if (s.privacyOrigin !== 'settings') return;
+        s.privacyOrigin = null;
+        pv.querySelector('.pv-origin')?.remove();
+    });
     const host = body.querySelector<HTMLElement>('.book-sel-picker');
     if (host) mountSelPicker(s, host);
 }
@@ -853,12 +1221,26 @@ function mountSelPicker(s: DialogState, host: HTMLElement): void {
 
 /** What the memory keeps besides the options: the output, the pages' choices, the preset and Custom's values. */
 function memoryExtra(s: DialogState): Parameters<typeof saveBookMemory>[3] {
-    return { output: s.output, pages: s.pages, preset: s.presets.preset, custom: s.presets.custom };
+    return {
+        output: s.output, pages: s.pages, preset: s.presets.preset, custom: s.presets.custom,
+        omitParts: unavailableHouseParts(s, currentOptions(s)),
+    };
+}
+
+/**
+ * Remember the options and, with living people in the tree, the mode of their
+ * protection the same way as every output's dialog (output-privacy-default.ts):
+ * a tree without the living offers no choice and remembers none.
+ */
+function rememberBook(s: DialogState, options: BookOptions = currentOptions(s)): void {
+    saveBookMemory(storage(), s.treeId, options, memoryExtra(s));
+    if (s.living > 0) rememberOutputPrivacy(s.output === 'pages' ? 'familyPages' : 'book', s.treeId, options.privacy, storage());
 }
 
 /** A change: remember the options (not the selection's person or the title) and refresh. */
 function changed(s: DialogState): void {
-    saveBookMemory(storage(), s.treeId, currentOptions(s), memoryExtra(s));
+    if (s.kind === 'house' && !s.house) s.house = defaultHouse(s);
+    rememberBook(s);
     // A file made for other options is not the one to save.
     if (s.phase === 'result') { s.phase = 'options'; s.file = null; }
     if (s.output === 'pages') scheduleEstimate(s);
@@ -944,7 +1326,7 @@ export const bookUiMethods = uiModule({
      * the pages, its set). The output: given, else the book for an entry of
      * the book (a lineage, a person, Change options), else the remembered one.
      */
-    openBookDialog(entry: BookEntry, reuse?: { options: BookOptions; win: Window }, over?: { output?: BookOutput; selection?: BookSelectionSpec }): void {
+    openBookDialog(entry: BookEntry, reuse?: { options: BookOptions; win: Window }, over?: { output?: BookOutput; selection?: BookSelectionSpec; personsBook?: boolean }): void {
         this.closeMobileMenu?.();
         // Take over the dialog stack from the export menu (same pattern as poster).
         document.getElementById('export-modal')?.classList.remove('active');
@@ -955,9 +1337,23 @@ export const bookUiMethods = uiModule({
         const treeId = TreeManager.getActiveTreeId();
         const appLang = appBookLang();
         const memory = loadBookMemory(storage(), treeId);
+        // A book of a house only while the tree has a numbered house (spec 030 §8); the houses whose history the
+        // research has done put the Houses chapter and the index of houses on by default (K7.3).
+        const hasHouse = hasNumberedHouse(data);
+        const treeHouses = hasHouse ? collectHouses(data) : undefined;
+        if (hasHouse) this.houseStatesSync();
+        const finishedHouses = this.bookFinishedHouses(treeHouses ?? []);
         const opts = reuse
             ? { ...reuse.options, parts: { ...reuse.options.parts } }
-            : bookOptionsFromMemory(appLang, memory, over?.selection ?? bookEntrySelection(entry, index, memory?.lastRods));
+            : bookOptionsFromMemory(appLang, memory, over?.selection ?? bookEntrySelection(entry, index, memory?.lastRods),
+                bookHouseDefaults({ finishedHouses }));
+        // The protection of the living (spec 151 K1.3, spec 166 K1.5): chosen for this tree, else the Settings' default;
+        // a stricter Settings set after the choice wins (the rule of every output's dialog).
+        const privacyStart = reuse ? null : defaultOutputPrivacy(over?.output === 'pages' ? 'familyPages' : 'book', treeId, storage());
+        if (privacyStart) opts.privacy = privacyStart.mode;
+        const privacyRemembered = !privacyStart || privacyStart.origin === 'tree';
+        // The houses' locations and maps (spec 145 T10): remembered for this tree, else the Settings' default.
+        if (!reuse && memory?.houseMaps === undefined) opts.houseMaps = SettingsManager.isOutputHouseLocation();
         const sel = opts.selection;
         // A small lineage is listed only when the entry asks for it (its pages' window's Save as file).
         const all = new Set(allRods(index).map(r => r.id));
@@ -976,7 +1372,13 @@ export const bookUiMethods = uiModule({
         const firstId = Object.keys(data.persons)[0];
         const output: BookOutput = over?.output ?? (!reuse && entry.kind === 'menu' ? memory?.output ?? 'book' : 'book');
         // Chosen people are for the pages only: the book takes the whole tree and says so (1102 §3.1).
-        const movedToTree = sel.kind === 'persons' && output !== 'pages';
+        const personsBook = !!over?.personsBook && sel.kind === 'persons';
+        const movedToTree = sel.kind === 'persons' && output !== 'pages' && !personsBook;
+        // A book of a house never as pages (spec 030 §8).
+        const houseGone = sel.kind === 'house' && (!hasHouse || output === 'pages');
+        // The tree's lists with people (spec 166 C29): a list gone or emptied falls back to the whole tree.
+        const lists = treeLists(data, index);
+        const listGone = sel.kind === 'list' && !lists.some(l => l.id === sel.listId);
         if (st?.job) st.job.cancelled = true;
         if (st?.estTimer != null) clearTimeout(st.estTimer);
         st = {
@@ -984,14 +1386,27 @@ export const bookUiMethods = uiModule({
             treeName: TreeManager.getActiveTreeMetadata()?.name || '',
             hasHistory: !!(firstId && this.personPageHistory(firstId as PersonId)),
             history: (firstId && this.personPageHistory(firstId as PersonId)) || null,
-            kind: movedToTree ? 'tree' : sel.kind,
+            kind: movedToTree || houseGone || listGone ? 'tree' : sel.kind,
             rods: (sel.kind === 'rods' ? sel.rods : memory?.lastRods ?? []).filter(id => choosable.has(id)),
-            person: (sel.kind === 'ancestors' || sel.kind === 'descendants' ? real(sel.person) : null) ?? focus,
+            person: (sel.kind === 'ancestors' || sel.kind === 'descendants' ? real(sel.person) : sel.kind === 'gift' || sel.kind === 'family' ? real(sel.personId) : null) ?? focus,
             gens,
             selIds: sel.kind === 'persons' ? sel.ids.filter((id, i, all) => !!real(id) && all.indexOf(id) === i) : [],
             ancGens: sel.kind === 'ancestors' && sel.generations != null ? sel.generations : ANC_GENS_DEFAULT,
+            giftDepth: sel.kind === 'gift' ? sel.depth : GIFT_DEFAULT_DEPTH,
+            personsBook,
+            famRing: sel.kind === 'family' ? sel.ring ?? 1 : 1,
+            ...(sel.kind === 'family' && sel.axes ? { famAxes: sel.axes } : {}),
+            listId: sel.kind === 'list' && lists.some(l => l.id === sel.listId) ? sel.listId : lists[0]?.id ?? null,
+            lists,
+            house: sel.kind === 'house' ? { place: sel.place, house: sel.house } : null,
+            hasHouse,
+            ...(treeHouses ? { houses: treeHouses } : {}),
+            finishedHouses,
+            ...(treeHouses?.length ? { houseResearch: (house: TreeHouse) => this.houseResearchRead(house) } : {}),
             moved: movedToTree,
             opts,
+            living: countLivingPersons(data),
+            privacyOrigin: privacyRemembered ? 'tree' : 'settings',
             presets: initialPresetState(opts, memory),
             titleEdited: !!opts.title?.trim(),
             win: reuse?.win ?? null,
@@ -1011,6 +1426,22 @@ export const bookUiMethods = uiModule({
             started: null,
         };
         this.presentBookDialog(st);
+        this.readDialogHouses(st);
+    },
+
+    /**
+     * The research's results of the tree's houses, read over the bridge when the dialog opens (spec 145 T8): the
+     * switches that depend on them (web photos, stories of houses with living people) show at once, not only after a
+     * first book. A failure leaves what was read so far; a dialog opened again meanwhile is not touched.
+     */
+    readDialogHouses(s: DialogState): void {
+        const b = this.houseResearchBridge();
+        if (!b || !s.houses?.length) return;
+        void loadBookHouseResearch(b.base, s.houses).then(got => {
+            if (st !== s || !got.research.size) return;
+            s.houseResearch = (house: TreeHouse) => got.research.get(house.id) ?? this.houseResearchRead(house);
+            sync(s);
+        }).catch(() => { /* what was read so far */ });
     },
 
     /** Show the dialog for a state: a new one, or the build brought back from the background (1102 §7.2). */
@@ -1024,13 +1455,13 @@ export const bookUiMethods = uiModule({
         if (presets) {
             presets.setAttribute('aria-label', strings.book.dlg.presetsLabel);
             presets.innerHTML = (['family', 'research', 'custom'] as const)
-                .map(p => `<button type="button" role="radio" data-preset="${p}">${esc(strings.book.preset[p])}</button>`).join('');
+                .map(p => `<button type="button" role="radio" class="sel-opt" data-sel-form="seg" data-preset="${p}">${esc(strings.book.preset[p])}</button>`).join('');
         }
         const out = modal.querySelector<HTMLElement>('.book-out');
         if (out) {
             const F = strings.familyPages;
-            out.innerHTML = `<div class="book-seg book-out-seg" role="radiogroup" aria-label="${esc(F.output)}">`
-                + (['book', 'pages'] as const).map(o => `<button type="button" role="radio" data-output="${o}">${esc(o === 'book' ? F.outBook : F.outPages)}</button>`).join('')
+            out.innerHTML = `<div class="book-seg book-out-seg sel-seg" role="radiogroup" aria-label="${esc(F.output)}">`
+                + (['book', 'pages'] as const).map(o => `<button type="button" role="radio" class="sel-opt" data-sel-form="seg" data-output="${o}">${esc(o === 'book' ? F.outBook : F.outPages)}</button>`).join('')
                 + `</div><p class="book-hint book-out-hint"></p>`;
         }
         const foot = modal.querySelector<HTMLElement>('.fp-foot');
@@ -1078,8 +1509,8 @@ export const bookUiMethods = uiModule({
                 closePicker?.();
                 st.output = out;
                 st.sub = null;
-                st.moved = out === 'book' && st.kind === 'persons';
-                if (st.moved) st.kind = 'tree';
+                st.moved = out === 'book' && st.kind === 'persons' && !st.personsBook;
+                if (st.moved || (out === 'pages' && st.kind === 'house')) st.kind = 'tree';
                 st.phase = 'options';
                 st.file = null;
                 renderOptions(st);
@@ -1149,10 +1580,24 @@ export const bookUiMethods = uiModule({
                 return;
             }
             if (t.closest('.book-person-btn')) { this.openBookPersonPicker(); return; }
+            if (t.closest('.book-house-btn')) { this.openBookHousePicker(); return; }
             const anc = t.closest<HTMLElement>('[data-anc-gen]');
             if (anc) {
                 const v = anc.dataset.ancGen === 'all' ? 'all' as const : Number(anc.dataset.ancGen);
                 update(s => { s.ancGens = v; });
+                return;
+            }
+            // The person's family: one circle − / + (spec 166 O7), own axes step to the nearest circle (spec 164 K2.3).
+            const ringStep = t.closest<HTMLButtonElement>('.book-fam-line [data-ring-step]');
+            if (ringStep) {
+                if (ringStep.disabled) return;
+                update(s => {
+                    if (!s.person) return;
+                    const next = stepRing(s.index, s.person, s.famAxes ?? s.famRing, ringStep.dataset.ringStep === '-1' ? -1 : 1);
+                    if (next === null) return;
+                    s.famRing = next;
+                    s.famAxes = undefined;
+                });
                 return;
             }
             const step = t.closest<HTMLButtonElement>('[data-gen]');
@@ -1167,6 +1612,30 @@ export const bookUiMethods = uiModule({
             if (detail) { updateValues(s => { s.opts = { ...s.opts, detail: detail.dataset.detail as BookDetail }; }); return; }
             const sw = t.closest<HTMLElement>('[data-switch]');
             if (sw) {
+                // Not a preset's value: a book of a house's protection (K1.4a).
+                if (sw.dataset.switch === 'houseRecent') {
+                    update(s => { s.opts = { ...s.opts, houseRecent: s.opts.houseRecent === false }; });
+                    return;
+                }
+                // The app's setting, not the book's (spec 145 T8): Web photos in outputs.
+                if (sw.dataset.switch === 'webPhotos') {
+                    SettingsManager.setOutputWebPhotos(!SettingsManager.isOutputWebPhotos());
+                    update(() => { /* the switch and the preview follow the setting */ });
+                    return;
+                }
+                // Not a preset's value: the stories of houses with living people (spec 145 T8), the book's or the pages'.
+                if (sw.dataset.switch === 'houseStoriesLiving') {
+                    update(s => {
+                        if (s.output === 'pages') s.pages = { ...s.pages, houseStoriesLiving: s.pages.houseStoriesLiving === false };
+                        else s.opts = { ...s.opts, houseStoriesLiving: !bookHouseStoriesLiving(s.opts) };
+                    });
+                    return;
+                }
+                // Not a preset's value either: the Houses chapter's locations (spec 145 T3).
+                if (sw.dataset.switch === 'houseMaps') {
+                    update(s => { s.opts = { ...s.opts, houseMaps: !bookHouseMaps(s.opts) }; });
+                    return;
+                }
                 updateValues(s => {
                     s.opts = sw.dataset.switch === 'notes' ? { ...s.opts, notes: !s.opts.notes } : { ...s.opts, research: !s.opts.research };
                 });
@@ -1182,9 +1651,16 @@ export const bookUiMethods = uiModule({
         modal.addEventListener('change', (e) => {
             const t = e.target as HTMLInputElement;
             if (t.name === 'book-kind') { update(s => { s.kind = t.value as Kind; }); return; }
+            if (t.name === 'book-list') { update(s => { s.listId = t.value || null; }); return; }
+            if (t.name === 'book-gift-depth') {
+                const depth = GIFT_DEPTHS.find(d => String(d) === t.value);
+                if (depth !== undefined) update(s => { s.giftDepth = depth; });
+                return;
+            }
             if (t.name === 'fp-min') { update(s => { s.minimal = t.checked; }); return; }
             if (t.name === 'book-privacy') { update(s => { s.opts = { ...s.opts, privacy: t.value as PrivacyMode }; }); return; }
             if (t.name === 'fp-families') { update(s => { s.pages = { ...s.pages, families: t.value as PagesChoices['families'] }; }); return; }
+            if (t.name === 'fp-houses') { update(s => { s.pages = { ...s.pages, houses: t.value as PagesHouses }; }); return; }
             if (t.name === 'fp-grp') {
                 const k = t.value as keyof PagesGroups;
                 update(s => { s.pages = { ...s.pages, groups: { ...s.pages.groups, [k]: t.checked } }; });
@@ -1258,6 +1734,46 @@ export const bookUiMethods = uiModule({
         });
     },
 
+    /** The house of a book of a house (spec 030 §8): its search, houses with history first, then the others. */
+    openBookHousePicker(): void {
+        const s = st;
+        const overlay = document.getElementById('book-modal');
+        const button = overlay?.querySelector<HTMLElement>('.book-house-btn');
+        if (!s || !overlay || !button) return;
+        if (closePicker) { closePicker(); return; }
+        const D = strings.book.dlg;
+        const H = strings.houses;
+        const houses = housesOf(s);
+        const texts = new Map(houses.map(h => [h.id, houseSearchText(h, s.data)]));
+        const row = (h: TreeHouse): SearchPopoverRow => ({
+            id: h.id,
+            name: houseTitle(h),
+            meta: [h.name ?? '', h.period ? (h.period.from === h.period.to ? String(h.period.from) : `${h.period.from}–${h.period.to}`) : '',
+                h.surnames.join(' → ')].filter(Boolean).join(' · '),
+            count: H.persons(h.persons),
+        });
+        const current = chosenHouse(s);
+        closePicker = openSearchPopover({
+            host: overlay, anchor: button, selectedId: current?.id ?? null,
+            labels: { search: H.searchPh, list: D.chooseHouse, noMatch: strings.treeOverview.noMatch },
+            groups: (q) => {
+                const found = houses.filter(h => houseMatches(h, q, texts.get(h.id)));
+                return [
+                    { head: D.housesHistory, rows: found.filter(h => h.overThreshold).slice(0, HOUSE_PICK_LIMIT).map(row) },
+                    { head: D.housesOther, rows: found.filter(h => !h.overThreshold).slice(0, HOUSE_PICK_LIMIT).map(row) },
+                ];
+            },
+            onClose: () => { closePicker = null; },
+            onPick: (id) => {
+                const h = houses.find(x => x.id === id);
+                if (!st || !h) return;
+                st.house = { place: h.ref.town, house: h.text };
+                changed(st);
+                button.focus();
+            },
+        });
+    },
+
     closeBookDialog(): void {
         // A file being built is dropped: nothing is saved.
         if (st?.job) st.job.cancelled = true;
@@ -1282,14 +1798,34 @@ export const bookUiMethods = uiModule({
         if (!s || s.output !== 'pages' || s.phase !== 'options') return;
         // One build at a time (1102 §7.2).
         if (running && running !== s) { this.showAlert(strings.familyPages.running, 'info'); return; }
+        const el = activatedElement();
+        if (!selectionReady(selectionOf(s))) return;
+        // The tree's photos still on their way: the file waits for them (spec 116 §8), its button says so.
+        if (await imagesBeforeOutput(strings.photos.out.familyPages, { el, treeId: s.treeId }) === 'cancelled') return;
+        if (st !== s || s.phase !== 'options' || (running && running !== s)) return;
+        // The file gets its images a few at a time and keeps none (1127): near the memory limit by the open tree, asked first (spec 135).
+        const asked = selectionOf(s);
+        if (!selectionReady(asked)) return;
+        if (await confirmMemoryForOutput({
+            streamed: true, data: s.data, treeId: s.treeId as TreeId | null, refine: () => pagesImageChars(s.data, asked, pageSetOptionsOf(s)),
+        }) === 'cancel') return;
+        if (st !== s || s.phase !== 'options' || (running && running !== s)) return;
         const sel = selectionOf(s);
         if (!selectionReady(sel)) return;
         if (s.estTimer !== null) scheduleEstimate(s, true);
         if (!s.est) return;
         const zip = savesZip(s);
-        saveBookMemory(storage(), s.treeId, currentOptions(s), memoryExtra(s));
+        rememberBook(s);
+        // The research's results of the set's houses (spec 145 T6), read before it is built as the book's.
+        const houseResearch = await this.pagesHouseResearch(s.est.set);
+        // The cuts of the map of its houses (spec 145 T3): pictures in the file, made once and kept.
+        const houseMapShots = await this.pagesHouseShots(s.est.set, houseResearch);
+        if (st !== s || s.phase !== 'options' || (running && running !== s)) return;
         // A copy of the tree as it is now: it may be browsed and edited meanwhile (7b).
-        s.started = { sel, opts: pageSetOptionsOf(s), data: snapshotData(s.data) };
+        s.started = {
+            sel, opts: { ...pageSetOptionsOf(s), ...(houseResearch ? { houseResearch } : {}), ...(houseMapShots ? { houseMapShots } : {}) },
+            data: snapshotData(s.data),
+        };
         await this.runPagesBuild(s, s.started.sel, s.started.opts, zip);
     },
 
@@ -1439,7 +1975,8 @@ export const bookUiMethods = uiModule({
     savePagesResult(): void {
         const file = st?.file;
         if (!file) return;
-        savePagesFile(file).then((saved) => {
+        // The button carries the writing after the system's "Save as" (§9).
+        savePagesFile(file, activatedElement()).then((saved) => {
             if (saved) this.showToast(strings.familyPages.saved(file.name));
         }, () => {
             this.showAlert(strings.familyPages.saveFailed, 'warning');
@@ -1463,24 +2000,194 @@ export const bookUiMethods = uiModule({
         this.openFamilyPagesExact(sel);
     },
 
+    /**
+     * The research's results of a set's house pages (spec 145 T6), over the
+     * bridge (`house`); null without the bridge, without house pages or when
+     * the list cannot be read (the pages of the tree alone, no error).
+     */
+    async pagesHouseResearch(set: PageSet): Promise<ReadonlyMap<HouseId, HouseResearch> | null> {
+        const b = this.houseResearchBridge();
+        const ids = set.houseSlug;
+        if (!b || !ids?.size) return null;
+        try {
+            const houses = protectedHouseIndex(set.protectedTree).houses.filter(h => ids.has(h.id));
+            const got = await loadBookHouseResearch(b.base, houses);
+            return got.research.size ? got.research : null;
+        } catch { return null; }
+    },
+
+    /**
+     * The cuts of the map of a set's house pages (spec 145 T3): today's map and the research's historical layers of
+     * each house whose location the pages show; null none (offline without them kept, no consent to the map: the
+     * location in words, no error).
+     */
+    async pagesHouseShots(set: PageSet, research: ReadonlyMap<HouseId, HouseResearch> | null): Promise<ReadonlyMap<HouseId, HouseMapShots> | null> {
+        const ids = set.houseSlug;
+        if (!ids?.size) return null;
+        const b = this.houseResearchBridge();
+        const layers = b ? houseStatus(this.researchStatusOf(b.researchId))?.layers ?? [] : [];
+        const houses = protectedHouseIndex(set.protectedTree).houses.filter(h => ids.has(h.id));
+        const reqs = houseShotRequests(DataManager.getData(), houses, h => research?.get(h.id) ?? this.houseResearchRead(h), set.options.now, layers,
+            set.houseLocations === false ? { location: false } : {});
+        const got = await prepareHouseShots(reqs, set.options.lang);
+        return got.size ? got : null;
+    },
+
     /** The book's HTML for these options: for the window, or for a saved file. */
-    familyBookHtml(options: BookOptions, forSave: boolean): string {
+    familyBookHtml(options: BookOptions, forSave: boolean, data: StromData = DataManager.getData()): string {
+        return buildFamilyBook(data, options, this.familyBookEnv(options, forSave));
+    },
+
+    /** The houses whose history the research has done, of these houses of the tree (by the research's list read so far). */
+    bookFinishedHouses(houses: readonly TreeHouse[]): ReadonlySet<HouseId> {
+        const out = new Set<HouseId>();
+        if (!houses.length || !this.houseResearchBridge()) return out;
+        for (const h of houses) if (this.houseResearchRow(h)?.state === 'done') out.add(h.id);
+        return out;
+    },
+
+    /**
+     * Before a book with the Houses chapter, the index of houses or a house as its selection: the research's
+     * results of its houses, read over the bridge (`house`). A failure leaves the book to the tree, no error shown.
+     */
+    async loadBookHouses(options: BookOptions, data: StromData): Promise<void> {
+        bookHouseRead = null;
+        bookHouseShots = null;
+        const b = this.houseResearchBridge();
+        if (!(options.parts.houses || options.parts.houseIndex || options.selection.kind === 'house') || !hasNumberedHouse(data)) return;
+        if (b) {
+            try {
+                const got = await loadBookHouseResearch(b.base, bookSelectionHouses(data, options));
+                bookHouseRead = { base: b.base, ...got };
+            } catch { /* built from the tree */ }
+        }
+        // The Houses chapter's locations (spec 145 T3): a cut of today's map of each house whose location outputs may
+        // show, made once and kept; none (offline, no consent to the map, an error): its coordinates only.
+        if (!options.parts.houses || !bookHouseMaps(options)) return;
+        const read = bookHouseRead;
+        const houses = bookChapterHousesFor(data, options, {
+            finishedHouses: new Set([...this.bookFinishedHouses(collectHouses(data)), ...(read?.finished ?? [])]),
+        });
+        const reqs = houseShotRequests(data, houses, h => read?.research.get(h.id) ?? this.houseResearchRead(h), new Date());
+        bookHouseShots = await prepareHouseShots(reqs, options.lang);
+    },
+
+    /** What the book is built with besides the data and the options (window or saved file). */
+    familyBookEnv(options: BookOptions, forSave: boolean): BookBuildEnv {
         const data = DataManager.getData();
         const firstId = Object.keys(data.persons)[0];
         const lang = options.lang;
         const locale = lang === 'cs' ? 'cs-CZ' : lang === 'de' ? 'de-DE' : lang === 'pl' ? 'pl-PL' : 'en-GB';
-        return buildFamilyBook(data, options, {
+        const read = bookHouseRead && bookHouseRead.base === this.houseResearchBridge()?.base ? bookHouseRead : null;
+        return {
             treeName: TreeManager.getActiveTreeMetadata()?.name,
             dateLabel: getStringsForLang(lang).book.compiled(new Date().toLocaleDateString(locale)),
             fontCss: appFontFaceCss(POSTER_SERIF_FACES) + bookItalicFontCss(),
             hasHistory: !!(firstId && this.personPageHistory(firstId as PersonId)),
             personHistory: (id) => this.personPageHistory(id),
+            // The research's results of the book's houses (read before it), else those read so far (the Houses window).
+            houseResearch: (house) => read?.research.get(house.id) ?? this.houseResearchRead(house),
+            houseMapShot: (house) => bookHouseShots?.get(house.id)?.today ?? null,
+            webPhotos: SettingsManager.isOutputWebPhotos(),
+            finishedHouses: new Set([
+                ...this.bookFinishedHouses(options.parts.houses && hasNumberedHouse(data) ? collectHouses(data) : []),
+                ...(read?.finished ?? []),
+            ]),
             ...(forSave ? { forSave: true } : {
                 approveStoryUrl: (p) => this.storyApproveUrl(p.id),
                 storyDraftUrls: (owner) => this.storyCompareUrls('person' in owner
                     ? { personId: owner.person.id } : { partnershipId: owner.couple.id }),
             }),
+        };
+    },
+
+    /**
+     * 8c / 3f: the book's window says "Preparing the book…" at once (in the click), the chapters are built in
+     * parts with "chapter k of n" between them; past 120 ms the main window shows the progress toast with Cancel.
+     * Cancel (or the window closed) stops the building; the window opened for it closes.
+     */
+    async fillBookWindow(win: Window, options: BookOptions, openedNow: boolean): Promise<void> {
+        const started = Date.now();
+        const doc = win.document;
+        doc.open();
+        doc.write(bookPreparingHtml(options.lang));
+        doc.close();
+        const W = getStringsForLang(options.lang).busy;
+        let cancelled = false;
+        let toast: ProgressToastHandle | null = null;
+        let lastYield = started;
+        // The book's window paints (it is the one in front); the opener may be hidden behind it.
+        const yieldToWindow = (): Promise<void> => new Promise(resolve => {
+            let done = false;
+            const go = (): void => { if (!done) { done = true; resolve(); } };
+            try { win.requestAnimationFrame(() => win.setTimeout(go, 0)); } catch { /* closed */ }
+            setTimeout(go, 100);
         });
+        try {
+            // The tree's photos still on their way: the book waits for them (spec 116 §8, 8c), its window says so.
+            const closed = new AbortController();
+            const watch = setInterval(() => { if (win.closed) closed.abort(); }, 250);
+            const go = await imagesBeforeOutput(strings.photos.out.book, {
+                el: null, signal: closed.signal,
+                step: (line) => { const k$ = doc.querySelector('.bp-k'); if (k$) k$.textContent = line; },
+            }).finally(() => clearInterval(watch));
+            if (go === 'cancelled' || win.closed) throw new BookBuildStopped();
+            const k0 = doc.querySelector('.bp-k');
+            if (k0) k0.textContent = '';
+            // Its pooled images as stand-ins, shown in the window as object URLs (image-standin.ts, 1127): a tree
+            // with gigabytes of photos is never held whole; the window and its print show every image.
+            const bookData = await treeWithPoolStandIns(DataManager.getData());
+            if (cancelled || win.closed) throw new BookBuildStopped();
+            await this.loadBookHouses(options, bookData);
+            if (cancelled || win.closed) throw new BookBuildStopped();
+            const html = await buildFamilyBookAsync(bookData, options, this.familyBookEnv(options, false), async ({ k, n }) => {
+                if (cancelled || win.closed) throw new BookBuildStopped();
+                const k$ = doc.querySelector('.bp-k');
+                if (k$) k$.textContent = W.chapterK(k, n);
+                const bar = doc.querySelector<HTMLElement>('.bp-bar > i');
+                if (bar) bar.style.width = `${Math.round(((k - 1) / n) * 100)}%`;
+                const now = Date.now();
+                if (!toast && now - started >= BUSY_SHOW_MS) {
+                    toast = showProgressToast({
+                        title: strings.busy.preparingBook,
+                        startedAt: started,
+                        cancel: () => { cancelled = true; },
+                        show: () => { try { win.focus(); } catch { /* the browser decides */ } },
+                    });
+                }
+                toast?.update({ step: strings.busy.chapterK(k, n), percent: Math.round(((k - 1) / n) * 100) });
+                // The first chapter's step painted, then a pause for the window every 40 ms of work.
+                if (k === 1 || now - lastYield >= 40) {
+                    await yieldToWindow();
+                    lastYield = Date.now();
+                    if (cancelled || win.closed) throw new BookBuildStopped();
+                }
+            });
+            if (win.closed) throw new BookBuildStopped();
+            const shown = await textWithImageUrls(html);
+            if (win.closed) { shown.revoke(); throw new BookBuildStopped(); }
+            bookWindowImages.get(win)?.();
+            bookWindowImages.set(win, shown.revoke);
+            doc.open();
+            doc.write(shown.text);
+            doc.close();
+            // After document.open (it erases the window's listeners): the images freed with the window.
+            try { win.addEventListener('pagehide', shown.revoke, { once: true }); } catch { /* closed */ }
+            this.wireBookWindow(win, options);
+            if (toast) {
+                const t: ProgressToastHandle = toast;
+                setTimeout(() => t.close(), Math.max(0, started + BUSY_SHOW_MS + BUSY_MIN_MS - Date.now()));
+            }
+            try { win.focus(); } catch { /* the browser decides */ }
+        } catch (e) {
+            (toast as ProgressToastHandle | null)?.close();
+            if (e instanceof BookBuildStopped) {
+                if (openedNow && !win.closed) win.close();
+                return;
+            }
+            if (!win.closed) win.close();
+            this.showAlert(strings.export.failed, 'warning');
+        }
     },
 
     /** The book's window straight away for a selection (from the pages' window): the remembered options. */
@@ -1488,13 +2195,15 @@ export const bookUiMethods = uiModule({
         const data = DataManager.getData();
         if (Object.keys(data.persons).length === 0) { this.showAlert(strings.book.empty, 'warning'); return; }
         const options = bookOptionsFromMemory(appBookLang(), loadBookMemory(storage(), TreeManager.getActiveTreeId()), spec);
-        const win = window.open('', '_blank');
-        if (!win) { this.showAlert(strings.export.failed, 'warning'); return; }
-        win.document.open();
-        win.document.write(this.familyBookHtml(options, false));
-        win.document.close();
-        this.wireBookWindow(win, options);
-        try { win.focus(); } catch { /* the browser decides */ }
+        const open = (): void => {
+            const win = window.open('', '_blank');
+            if (!win) { this.showAlert(strings.export.failed, 'warning'); return; }
+            void this.fillBookWindow(win, options, true);
+        };
+        // The book holds the tree's images whole: near the memory limit asked first (spec 135),
+        // its window opened in the click of Continue; else at once (a popup opens in the click).
+        if (outputNearLimit(BOOK_MEMORY) === null) { open(); return; }
+        void confirmMemoryForOutput(BOOK_MEMORY).then(go => { if (go !== 'cancel') open(); });
     },
 
     /** "Open book": the window opens (or the one being changed is rewritten); for the pages, the file is built. */
@@ -1508,7 +2217,7 @@ export const bookUiMethods = uiModule({
                 if (s.phase !== 'options') return;
                 this.closeBookDialog();
                 this.showPersonPage(one);
-                this.showPersonPageExport(false);
+                void this.personPageExportAfterImages(false);
                 return;
             }
             void this.buildPagesFromDialog();
@@ -1521,17 +2230,19 @@ export const bookUiMethods = uiModule({
             return;
         }
         const options = currentOptions(s);
-        saveBookMemory(storage(), s.treeId, options, memoryExtra(s));
-        // The window first (a popup must open in the click), then the book.
-        const win = s.win && !s.win.closed ? s.win : window.open('', '_blank');
-        this.closeBookDialog();
-        if (!win) { this.showAlert(strings.export.failed, 'warning'); return; }
-        const html = this.familyBookHtml(options, false);
-        win.document.open();
-        win.document.write(html);
-        win.document.close();
-        this.wireBookWindow(win, options);
-        try { win.focus(); } catch { /* the browser decides */ }
+        rememberBook(s, options);
+        const open = (): void => {
+            // The window first (a popup must open in the click), then the book.
+            const reused = s.win && !s.win.closed ? s.win : null;
+            const win = reused ?? window.open('', '_blank');
+            this.closeBookDialog();
+            if (!win) { this.showAlert(strings.export.failed, 'warning'); return; }
+            void this.fillBookWindow(win, options, !reused);
+        };
+        // The book holds the tree's images whole: near the memory limit asked first (spec 135), the window
+        // opened in the click of Continue (the dialog stays on Cancel); else at once.
+        if (outputNearLimit(BOOK_MEMORY) === null) { open(); return; }
+        void confirmMemoryForOutput(BOOK_MEMORY).then(go => { if (go !== 'cancel' && st === s) open(); });
     },
 
     /** The book window's app actions: Change options, Save as HTML, Share; the story comparison. */
@@ -1542,7 +2253,11 @@ export const bookUiMethods = uiModule({
         const share = doc.querySelector<HTMLElement>('[data-book-act="share"]');
         if (share) share.hidden = !canShareFiles(win);
         const title = (): string => options.title?.trim()
-            || autoBookTitle(DataManager.getData(), options.selection, options.lang, { treeName: TreeManager.getActiveTreeMetadata()?.name });
+            // A person's family, a list and lineages (spec 166 O7, C29, D-b): named as their title page, never by a person
+            // the book protects.
+            || (options.selection.kind === 'family' || options.selection.kind === 'list' || options.selection.kind === 'rods'
+                ? bookTitlePage(DataManager.getData(), options, { treeName: TreeManager.getActiveTreeMetadata()?.name }).title
+                : autoBookTitle(DataManager.getData(), options.selection, options.lang, { treeName: TreeManager.getActiveTreeMetadata()?.name }));
         doc.addEventListener('click', (e) => {
             const el = (e.target as Element | null)?.closest?.('[data-book-act]');
             if (!el) return;
@@ -1558,26 +2273,72 @@ export const bookUiMethods = uiModule({
                 this.openFamilyPages(options.selection);
                 return;
             }
-            try {
-                const html = this.familyBookHtml(options, true);
-                const name = bookFileName(title());
-                if (act === 'save') {
-                    const W = win as Window & typeof globalThis;
-                    const url = W.URL.createObjectURL(new W.Blob([html], { type: 'text/html;charset=utf-8' }));
-                    const a = doc.createElement('a');
-                    a.href = url;
-                    a.download = name;
-                    doc.body.appendChild(a);
-                    a.click();
-                    a.remove();
-                    setTimeout(() => W.URL.revokeObjectURL(url), 2000);
-                } else if (act === 'share') {
-                    const file = new File([html], name, { type: 'text/html' });
-                    void win.navigator.share({ files: [file], title: title() }).catch(() => { /* cancelled */ });
-                }
-            } catch {
-                win.alert(getStringsForLang(options.lang).book.win.saveFailed);
-            }
+            // C46, §8: the saved book is built anew; its button says "Saving…" first (painted), locked meanwhile.
+            const btn = el as HTMLElement;
+            if (btn.getAttribute('aria-busy') === 'true') return;
+            const label = btn.textContent ?? '';
+            btn.setAttribute('aria-busy', 'true');
+            btn.setAttribute('aria-disabled', 'true');
+            btn.style.minWidth = `${btn.offsetWidth}px`;
+            btn.textContent = getStringsForLang(options.lang).busy.saving;
+            const rest = (): void => {
+                btn.textContent = label;
+                btn.style.minWidth = '';
+                btn.removeAttribute('aria-busy');
+                btn.removeAttribute('aria-disabled');
+            };
+            let painted = false;
+            const run = (): void => {
+                if (painted) return;
+                painted = true;
+                // The tree's photos still on their way: the file waits for them (spec 116 §8), the button stays "Saving…".
+                // The file gets the pooled images put in a few at a time as it is written (image-standin.ts, 1127).
+                void imagesBeforeOutput(strings.photos.out.book, { el: null })
+                    .then(async (go) => {
+                        if (go === 'cancelled' || win.closed) return null;
+                        const data = await treeWithPoolStandIns(DataManager.getData());
+                        // The research's results of its houses, read again for the file (K7.3).
+                        await this.loadBookHouses(options, data);
+                        return data;
+                    })
+                    .then(async (data) => {
+                        try { if (data && !win.closed) await this.saveOrShareBook(win, options, act, title(), data); } finally { rest(); }
+                    }, rest);
+            };
+            try { win.requestAnimationFrame(() => win.setTimeout(run, 0)); } catch { /* closed */ }
+            setTimeout(run, 100);
         });
+    },
+
+    /** Save as HTML / Share from the book's window: the book built for a file. */
+    async saveOrShareBook(win: Window, options: BookOptions, act: string | null, bookTitle: string, data: StromData = DataManager.getData()): Promise<void> {
+        const doc = win.document;
+        try {
+            // A Blob of its pieces with each image put in (stand-ins of the pool's images, 1127); a large one a file of the page's own (spool.ts).
+            const spool = await spoolFor('book', treeImageChars(data));
+            // Embed in file (1129): the houses' web pictures downloaded and put in (one that does not come stays from the web).
+            const built = this.familyBookHtml(options, true, data);
+            const text = SettingsManager.isOutputWebPhotosEmbed() ? await embedWebPictures(built) : built;
+            if (win.closed) return;
+            const html = await textBlobWithImages(text, 'text/html;charset=utf-8', spool);
+            if (win.closed) return;
+            const name = bookFileName(bookTitle);
+            if (act === 'save') {
+                const W = win as Window & typeof globalThis;
+                const url = W.URL.createObjectURL(new W.Blob([html], { type: 'text/html;charset=utf-8' }));
+                const a = doc.createElement('a');
+                a.href = url;
+                a.download = name;
+                doc.body.appendChild(a);
+                a.click();
+                a.remove();
+                setTimeout(() => W.URL.revokeObjectURL(url), 2000);
+            } else if (act === 'share') {
+                const file = new File([html], name, { type: 'text/html' });
+                void win.navigator.share({ files: [file], title: bookTitle }).catch(() => { /* cancelled */ });
+            }
+        } catch {
+            win.alert(getStringsForLang(options.lang).book.win.saveFailed);
+        }
     },
 });

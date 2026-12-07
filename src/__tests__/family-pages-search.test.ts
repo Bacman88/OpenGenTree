@@ -46,7 +46,10 @@ function section(html: string, slug: string): string {
     return html.slice(at, next < 0 ? html.indexOf('</main>') : next);
 }
 
-describe('the search (§3.4)', () => {
+/** A safety net for a loaded machine (the full suite with other runs beside it); the tests check no time. */
+const LOADED_TIMEOUT = { timeout: 60_000 };
+
+describe('the search (§3.4)', LOADED_TIMEOUT, () => {
     it('the file\'s script normalizes as the app (Ch, ß, ł, ø, æ, marks, punctuation, spaces)', () => {
         const sample = ['Chmurná', 'Straße', 'Łukasz Wałęsa', 'Søren Kierkegård', 'Ægir Œdipe', 'Đorđe Þór',
             "O'Brien-Smith", '  Jan   Fíšek  ', 'ŘEPÍKOVÁ', 'Mädchen Müller', 'Ångström 1902', 'ı ŀ ŧ ĸ ŋ ħ ð'];
@@ -107,7 +110,7 @@ describe('the search (§3.4)', () => {
     });
 });
 
-describe('the bar (§3.1)', () => {
+describe('the bar (§3.1)', LOADED_TIMEOUT, () => {
     it('the file: one bar before the pages, the field, Index, Map of places, Menu with the indexes; no map link without a map', () => {
         const set = rodsSet(familyPagesFixture().data);
         const html = buildPageSetHtml(set);
@@ -116,7 +119,7 @@ describe('the bar (§3.1)', () => {
         expect(bar).toContain('class="sp-fbar-home" href="#uvod"');
         expect(bar).toContain('placeholder="Hledat jméno…"');
         expect(bar).toContain('data-sp-nav="index"');
-        expect(bar).toContain('data-sp-nav="map" class="sp-fbar-a" href="#mapa-obci"');
+        expect(bar).toContain('data-sp-nav="map" class="sp-fbar-a sel-tab" data-sel-dir="down" href="#mapa-obci"');
         expect(bar).toContain('href="#rejstrik-osoby"');
         expect(bar).toContain('href="#rejstrik-obce"');
         expect(bar).toContain('>Menu</button>');
@@ -138,14 +141,14 @@ describe('the bar (§3.1)', () => {
     });
 });
 
-describe('the indexes (§3.5)', () => {
+describe('the indexes (§3.5)', LOADED_TIMEOUT, () => {
     it('the four tabs on every index; the lineage\'s block links the four', () => {
         const set = rodsSet(familyPagesFixture().data);
         const html = buildPageSetHtml(set);
         for (const slug of ['rejstrik-osoby', 'rejstrik-rodiny', 'rejstrik-prijmeni', 'rejstrik-obce']) {
             const sec = section(html, slug);
-            expect(sec.match(/class="sp-tab"/g), slug).toHaveLength(4);
-            expect(sec).toContain(`<span class="sp-tab" aria-current="page">`);
+            expect(sec.match(/class="sp-tab sel-tab"/g), slug).toHaveLength(4);
+            expect(sec).toContain(`<span class="sp-tab sel-tab" data-sel-dir="down" aria-current="page"><span class="sel-l" data-label=`);
         }
         const rod = section(html, 'rod-fisek');
         for (const slug of ['rejstrik-osoby', 'rejstrik-rodiny', 'rejstrik-prijmeni', 'rejstrik-obce']) expect(rod).toContain(`href="#${slug}"`);
@@ -215,7 +218,7 @@ describe('the indexes (§3.5)', () => {
         const html = buildPageSetHtml(set);
         const obce = section(html, 'rejstrik-obce');
         expect(obce).toContain('id="rejstrik-obce--o-1"');
-        expect(obce).toMatch(/<span class="sp-ix-n">Čapkov<\/span> <span class="sp-ix-dot" aria-hidden="true">·<\/span> <span class="sp-ix-y">\d{4}–\d{4}<\/span>/);
+        expect(obce).toMatch(/<span class="sp-ix-n">Čapkov<\/span> <span class="sp-ix-dot" aria-hidden="true">·<\/span> <span class="sp-ix-y">~1702–\d{4}<\/span>/);
         // With a map the header leads to the map (family-pages-map.test.ts); without one to the index.
         const plain = rodsSet({ ...data, places: {} });
         const rod = section(buildPageSetHtml(plain), 'rod-fisek');

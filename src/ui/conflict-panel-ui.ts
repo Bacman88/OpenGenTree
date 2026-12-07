@@ -12,13 +12,18 @@
  */
 
 import { researchActionLabel } from './research-open-mark.js';
+import { showcaseOffAttrs } from './sample-why.js';
+import { isHelpOpen } from './help-ui.js';
+import { helpMark } from './help-mark.js';
 import { DataManager } from '../data.js';
 import { strings } from '../strings.js';
+import { inDeviceMode } from './device-mode-ui.js';
+import { conflictKeepWords } from '../conflict-devices.js';
 import { PersonId, ResearchConflict, ResearchConflictValue } from '../types.js';
 import { researchConflictRef, ResearchConflictTake, researchLinkMark } from '../research-link.js';
 import { canDecideInApp, conflictSides } from '../research-decide.js';
 import { isPhoneBar } from '../breakpoints.js';
-import { conflictValueHtml, researchConflictTitle, researchValueText } from './person-research-ui.js';
+import { conflictUnderReview, conflictValueHtml, researchConflictTitle, researchValueText, retractedSourceHtml, reviewTagHtml } from './person-research-ui.js';
 import { uiModule } from './module.js';
 
 const PANEL_ID = 'prc-panel';
@@ -83,6 +88,8 @@ export const conflictPanelMethods = uiModule({
         tag.setAttribute('aria-expanded', 'true');
 
         const onKey = (e: KeyboardEvent): void => {
+            // "How Strom works" opened from the panel sits above it and takes the keys.
+            if (isHelpOpen()) return;
             if (e.key === 'Escape') {
                 e.preventDefault();
                 e.stopImmediatePropagation();
@@ -100,7 +107,7 @@ export const conflictPanelMethods = uiModule({
         };
         const onDown = (e: Event): void => {
             const t = e.target as Node;
-            if (sheet || panel.contains(t) || tag.contains(t)) return;
+            if (sheet || panel.contains(t) || tag.contains(t) || isHelpOpen()) return;
             // A click elsewhere: the panel goes, the keyboard where the click went.
             this.closeResearchConflictPanel({ focus: false });
         };
@@ -170,6 +177,10 @@ export const conflictPanelMethods = uiModule({
         const focusKey = panel.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset.focus ?? '' : null;
         // The arrow outside the scrolling body (it sticks out of the box).
         panel.innerHTML = `<span class="prc-panel-arrow" aria-hidden="true"></span><div class="prc-panel-body">${html}</div>`;
+        // "?" right before ×: how a conflict is decided here (1105 §10).
+        const mark = helpMark('conflicts');
+        mark.dataset.focus = 'help';
+        panel.querySelector('.prc-panel-close')?.before(mark);
         if (focusKey !== null) {
             const target = focusKey ? panel.querySelector<HTMLElement>(`[data-focus="${focusKey}"]:not(:disabled)`) : null;
             // Not decidable from the app: the choice asked is off, the keyboard on the way that is left.
@@ -203,7 +214,7 @@ export const conflictPanelMethods = uiModule({
         } else if (view.notice) {
             const n = view.notice;
             const text = n.text === 'sendFirst' ? k.sendFirst
-                : n.text === 'remote' ? k.remote
+                : n.text === 'remote' ? (inDeviceMode() ? strings.device.onlyComputer : k.remote)
                 : n.text === 'errBusy' ? k.errBusy
                 : n.text === 'errLocked' ? k.errLocked
                 : n.text === 'noEdit' ? k.noEdit
@@ -211,15 +222,25 @@ export const conflictPanelMethods = uiModule({
             const label = n.action === 'send' ? strings.sync.barSend : n.action === 'retry' ? k.retry : n.action === 'decide' ? strings.research.decide : '';
             notice = `<div class="prc-notice prc-notice--${n.tone}" role="status">
                     <span class="prc-notice-text">${esc(text)}</span>${label ? `
-                    <button type="button" class="prc-notice-action" data-notice-action="${n.action}" data-focus="notice">${researchActionLabel(label, n.action === 'decide' ? researchLinkMark('conflict', { conflictDo: 'decide' }) : 'none')}</button>` : ''}
+                    <button type="button" class="prc-notice-action" data-notice-action="${n.action}" data-focus="notice"${n.action === 'decide' ? showcaseOffAttrs('conflict', label) : ''}>${researchActionLabel(label, n.action === 'decide' ? researchLinkMark('conflict', { conflictDo: 'decide' }) : 'none')}</button>` : ''}
                 </div>`;
         }
 
         const disabled = view.disabled || saveFirst;
         const notes = view.notes && view.choices !== 'none' && !saveFirst;
+        // A conflict about a family tree's value or a person's (spec 066 §3): its sentence, its sides' names and choices.
+        const o = strings.origin;
+        const kind = c.kind === 'import' || c.kind === 'user' ? c.kind : null;
+        const importSource = kind === 'import' ? this.originConflictImportSource(personId, c) : '';
+        // A conflict between two sends (spec 094 K2.4): each side by the device its edit came from.
+        const devices = this.researchConflictDevices(c);
+        const keepLabel = kind === 'import' ? o.keepImport : null;
+        const takeLabel = kind ? o.accept : null;
         const sourceLink = (v: ResearchConflictValue): string => {
             const sid = v.sourceIds?.find(s => sources[s]);
-            return sid ? `<button type="button" class="link-button prc-panel-source" data-source="${esc(sid)}" data-focus="source">${esc(sources[sid].title)}</button>` : '';
+            const link = sid ? `<button type="button" class="link-button prc-panel-source" data-source="${esc(sid)}" data-focus="source">${esc(sources[sid].title)}</button>` : '';
+            // A source deleted in the research (spec 117 §8): said in its place, or after the other one.
+            return retractedSourceHtml(v, link) || link;
         };
         const row = (which: ResearchConflictTake): string => {
             const v = sides[which];
@@ -229,20 +250,27 @@ export const conflictPanelMethods = uiModule({
             const value = which === 'user' && view.unsent ? this.researchConflictValueNow(personId, c) : researchValueText(c.fact, v.raw ?? v.value);
             let choice = '';
             if (view.choices === 'buttons') {
-                choice = `<button type="button" class="prc-panel-choice" data-decide="${which}" data-focus="choice-${which}"
-                    aria-label="${esc(which === 'user' ? k.keep : k.take)}"${busy ? ' aria-busy="true" aria-disabled="true"' : ''}${off ? ' disabled' : ''}${notes ? ` aria-describedby="${noteId}"` : ''}>${busy
-                    ? `<span class="prc-spinner" aria-hidden="true"></span>${esc(k.busyTag)}` : esc(which === 'user' ? k.keepShort : k.takeShort)}</button>`;
+                const label = which === 'user' ? keepLabel : takeLabel;
+                choice = `<button type="button" class="prc-panel-choice${kind && which === 'research' ? ' prc-kind-choice--primary' : ''}" data-decide="${which}" data-focus="choice-${which}"
+                    aria-label="${esc(label ?? (devices ? conflictKeepWords(devices, which) : which === 'user' ? k.keep : k.take))}"${busy ? ' aria-busy="true" aria-disabled="true"' : ''}${off ? ' disabled' : ''}${notes ? ` aria-describedby="${noteId}"` : ''}>${busy
+                    ? `<i class="busy-spin s12" aria-hidden="true"></i>${esc(k.busyTag)}` : esc(label ?? (devices?.short ? conflictKeepWords(devices, which) : which === 'user' ? k.keepShort : k.takeShort))}</button>`;
             } else if (view.choices === 'links') {
+                const words = (which === 'user' ? keepLabel : takeLabel) ?? (devices ? conflictKeepWords(devices, which) : which === 'user' ? k.keepLink : k.takeLink);
+                // The showcase (spec 143 K4.1): greyed with its mark, a click says why.
+                const sc = showcaseOffAttrs('conflict', words, notes ? noteId : '');
                 choice = `<button type="button" class="prc-panel-choice" data-take="${which}" data-focus="choice-${which}"
-                    aria-label="${esc(`${which === 'user' ? k.keepLink : k.takeLink}, ${strings.research.opensInResearchSr}`)}"${off ? ' disabled' : ''}${notes ? ` aria-describedby="${noteId}"` : ''}>${researchActionLabel(which === 'user' ? k.keepShort : k.takeShort, researchLinkMark('conflict', { conflictDo: 'decide' }), { sr: false })}</button>`;
+                    aria-label="${esc(`${words}, ${strings.research.opensInResearchSr}`)}"${sc || `${off ? ' disabled' : ''}${notes ? ` aria-describedby="${noteId}"` : ''}`}>${researchActionLabel((which === 'user' ? keepLabel : takeLabel) ?? (which === 'user' ? k.keepShort : k.takeShort), researchLinkMark('conflict', { conflictDo: 'decide' }), { sr: false })}</button>`;
             }
-            const note = notes ? `<p class="prc-panel-note" id="${noteId}">${esc(which === 'user' ? k.keepNote : this.researchConflictTakeNote(c))}</p>` : '';
+            const was = kind === 'import' && which === 'research' ? this.originConflictWas(c) : '';
+            const note = notes ? `<p class="prc-panel-note" id="${noteId}">${esc(which === 'user' ? (devices ? k.keepNoteFrom(devices.user, devices.research) : k.keepNote) : was ? o.acceptNote(was) : this.researchConflictTakeNote(c, devices))}</p>` : '';
             return `
                 <div class="prc-panel-row" data-side="${which}">
                     <div class="prc-panel-main">
-                        <span class="prc-side-label">${esc(which === 'user' ? k.sideApp : k.sideResearch)}</span>
+                        <span class="prc-side-label">${esc(devices ? k.sideFrom(devices[which])
+                            : which === 'research' ? (kind ? o.sideProposal : k.sideResearch)
+                            : kind === 'import' ? o.sideImport : kind === 'user' ? o.sideUser : k.sideApp)}</span>
                         <span class="prc-panel-value">${conflictValueHtml(value)}</span>
-                        ${which === 'research' ? sourceLink(v) : ''}
+                        ${which === 'research' ? sourceLink(v) : importSource ? `<span class="prc-panel-meta">${esc(importSource)}</span>` : retractedSourceHtml(v, '')}
                     </div>
                     ${choice}${note}
                 </div>`;
@@ -250,10 +278,10 @@ export const conflictPanelMethods = uiModule({
 
         return `
             <div class="prc-panel-head" data-row="${saveFirst ? 'saveFirst' : view.row}">
-                <h3 class="prc-panel-title" id="${PANEL_ID}-title">${esc(k.panelTitle(researchConflictTitle(c)))}</h3>
+                <h3 class="prc-panel-title" id="${PANEL_ID}-title">${esc(k.panelTitle(researchConflictTitle(c)))}${conflictUnderReview(c) ? ` ${reviewTagHtml()}` : ''}</h3>
                 <button type="button" class="prc-panel-close" data-focus="close" aria-label="${esc(strings.buttons.close)}">&times;</button>
             </div>
-            ${notice}
+            ${kind ? `<p class="prc-kind">${esc(kind === 'import' ? o.proposeImport : o.proposeUser)}.</p>` : ''}${notice}
             <div class="prc-panel-box${view.choices === 'none' ? ' prc-panel-box--plain' : ''}">${row('user')}${row('research')}</div>
             ${view.linkNote && !saveFirst ? `<p class="prc-link-note">${esc(k.linkNote)}</p>` : ''}
             <button type="button" class="link-button prc-panel-more" data-focus="more" data-conflict-id="${esc(id)}">${esc(k.moreInKnows)}</button>`;

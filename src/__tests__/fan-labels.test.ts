@@ -6,10 +6,12 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import {
     fanLabelBox, fanRadialRotation, fitFanLabel, fanScreenSizes, fanPrintSizes, fanBaseSize, fanFullDate, fanFullDates, fanYears,
-    estimateFanMeasure as measure, defaultFanMeasure, clearFanMeasureCache, FanLabelBox,
+    estimateFanMeasure as measure, defaultFanMeasure, clearFanMeasureCache, FanLabelBox, fanShortPlace, fanPlaceRows, FAN_CONTENTS,
+    fitFanSectorLabel, FanContent,
 } from '../fan-labels.js';
+import { buildFanModel, FanModel } from '../fan-chart.js';
 import { setLanguage } from '../strings.js';
-import { Person, PersonId } from '../types.js';
+import { Person, PersonId, StromData } from '../types.js';
 
 function person(o: Partial<Person> = {}): Person {
     return {
@@ -187,10 +189,11 @@ describe('sizes (§4.1)', () => {
 });
 
 describe('dates', () => {
-    it('writes approximate years as the language does', () => {
-        expect(fanFullDate('~1712')).toBe('c. 1712');
+    it('writes approximate dates in the long form of the person card (spec 166 C18)', () => {
+        expect(fanFullDate('~1712')).toBe('about 1712');
+        expect(fanFullDate('<1798')).toBe('before 1798');
         setLanguage('cs');
-        expect(fanFullDate('~1712')).toBe('asi 1712');
+        expect(fanFullDate('~1712')).toBe('kolem 1712');
         setLanguage('de');
         expect(fanFullDate('~1712')).toBe('um 1712');
     });
@@ -206,5 +209,201 @@ describe('measure', () => {
     it('falls back to the estimate without a document and clears its cache', () => {
         expect(defaultFanMeasure('Laroulek', 10, true)).toBeCloseTo(measure('Laroulek', 10, true));
         clearFanMeasureCache();
+    });
+});
+
+describe('content of the sectors (spec 118 §5)', () => {
+    const placed = (o: Partial<Person> = {}) => person({
+        firstName: 'Ilsa', lastName: 'Quellmoser', gender: 'female', birthDate: '1888-11-22', deathDate: '1960-01-25',
+        birthPlace: 'Kessenau, okres Dolní Lhota', deathPlace: 'Tálov', ...o,
+    });
+
+    it('writes a place as its first part', () => {
+        expect(fanShortPlace('Horní Vrbná, okres X')).toBe('Horní Vrbná');
+        expect(fanShortPlace('  Tálov ')).toBe('Tálov');
+        expect(fanShortPlace(undefined)).toBe('');
+    });
+
+    it('rows of birth and death: a place without a date stays, nothing without places', () => {
+        setLanguage('cs');
+        expect(fanPlaceRows(placed())).toEqual(['* 22. 11. 1888 Kessenau', '† 25. 1. 1960 Tálov']);
+        // Only the place.
+        expect(fanPlaceRows(placed({ birthDate: undefined, deathDate: undefined, deathPlace: undefined }))).toEqual(['* Kessenau']);
+        // The death's date with the birth's place: both rows, each with what it has.
+        expect(fanPlaceRows(placed({ birthDate: undefined, deathPlace: undefined }))).toEqual(['* Kessenau', '† 25. 1. 1960']);
+        // Only dates: no places, the years say the rest.
+        expect(fanPlaceRows(placed({ birthPlace: undefined, deathPlace: undefined }))).toEqual([]);
+        expect(fanPlaceRows(person({ birthDate: undefined, deathDate: undefined }))).toEqual([]);
+    });
+
+    it("'places' writes the name with two rows of dates and places where they fit (step 0)", () => {
+        setLanguage('cs');
+        const l = fit(placed(), box(400, 80), { content: 'places' })!;
+        expect(l.level).toBe(0);
+        expect(texts(l)).toEqual(['Ilsa Quellmoser', '* 22. 11. 1888 Kessenau', '† 25. 1. 1960 Tálov']);
+        // The dates' rows as the years: lighter and smaller than the name.
+        expect(l.rows.slice(1).every(r => !r.bold && r.fs < l.rows[0].fs)).toBe(true);
+    });
+
+    it("'places' in a small box is the same label as 'years'", () => {
+        for (const [len, cross] of [[110, 40], [110, 28], [60, 14], [38, 14], [140, 30]]) {
+            expect(fit(placed(), box(len, cross), { content: 'places' })).toEqual(fit(placed(), box(len, cross)));
+        }
+    });
+
+    it("'places' without any place is the same label as 'years'", () => {
+        const p = placed({ birthPlace: undefined, deathPlace: undefined });
+        expect(fit(p, box(400, 80), { content: 'places' })).toEqual(fit(p, box(400, 80)));
+    });
+
+    it("'names' never writes a row of dates or years", () => {
+        for (const [len, cross] of [[400, 80], [400, 60], [110, 40], [110, 28], [60, 30], [60, 14], [38, 14]]) {
+            const l = fit(placed(), box(len, cross), { content: 'names' });
+            expect(l, `${len}×${cross}`).not.toBeNull();
+            expect(l!.rows.every(r => r.bold), `${len}×${cross}`).toBe(true);
+            expect(l!.rows.some(r => /\d/.test(r.text)), `${len}×${cross}`).toBe(false);
+        }
+    });
+
+    it('a protected living person stays "Living person" whatever the content', () => {
+        const p = placed({ deathDate: undefined, deathPlace: undefined });
+        const years = fit(p, box(400, 80), { protect: true });
+        for (const content of FAN_CONTENTS) expect(fit(p, box(400, 80), { protect: true, content })).toEqual(years);
+        expect(texts(years)).toEqual(['Living person']);
+    });
+});
+
+// A safety net for a loaded machine (the full suite with other runs beside it): the 10 rings take
+// under a second alone, past the default 5 s when the machine is busy; the tests check no time.
+describe('no text overflows its sector (spec 118 §5, large fans)', { timeout: 60_000 }, () => {
+    /** A complete pedigree of `gens` rings, everybody with dates and places. */
+    function pedigree(gens: number): StromData {
+        const persons: Record<string, Person> = {};
+        const names = ['Laroulek', 'Quellmoser', 'Oberwaldenburger-Kreuzfeldt', 'Ostružník', 'Kvítek'];
+        for (let n = 1; n < 2 ** (gens + 1); n++) {
+            const g = Math.floor(Math.log2(n));
+            const born = 2000 - 27 * g;
+            persons[`a${n}`] = person({
+                id: `a${n}` as PersonId, gender: n === 1 || n % 2 === 0 ? 'male' : 'female',
+                firstName: n % 2 === 0 ? 'Bohumil Karel' : 'Anna', lastName: names[n % names.length],
+                parentIds: n < 2 ** gens ? [`a${2 * n}`, `a${2 * n + 1}`] as PersonId[] : [],
+                birthDate: `${born}-11-22`, deathDate: `${born + 60}-01-25`,
+                birthPlace: n % 3 ? 'Horní Vrbná, okres X' : 'Kessenau', deathPlace: n % 4 ? 'Tálov' : undefined,
+            });
+        }
+        return { persons, partnerships: {} } as unknown as StromData;
+    }
+    const LINE = 1.18;
+
+    function check(model: FanModel, ppu: number, content: FanContent): { places: number; labels: number } {
+        const sizes = fanScreenSizes(false);
+        let places = 0, labels = 0;
+        for (const s of model.sectors) {
+            if (!s.person) continue;
+            const r = fitFanSectorLabel(s.person, s, ppu, {
+                base: fanBaseSize(sizes, 'anc', s.generation) + (content === 'names' ? 1 : 0), min: sizes.min,
+                yearsDrop: sizes.yearsDrop, content, measure,
+            });
+            if (!r) continue;
+            labels++;
+            if (r.label.level === 0) places++;
+            const w = Math.max(...r.label.rows.map(row => measure(row.text, row.fs, row.bold)));
+            const h = r.label.rows.reduce((a, row) => a + row.fs * LINE, 0);
+            const at = `${content} a${s.ahnentafel} @${ppu}`;
+            expect(w, at).toBeLessThanOrEqual(r.box.len + 1e-6);
+            // A single cut row (steps 7, 8) may use the full line height of the minimum.
+            expect(h, at).toBeLessThanOrEqual(Math.max(r.box.cross, sizes.min * LINE) + 1e-6);
+            if (content === 'names') expect(r.label.rows.every(row => row.bold), at).toBe(true);
+        }
+        return { places, labels };
+    }
+
+    for (const gens of [8, 10]) {
+        it(`${gens} rings, every content, at the whole fan and zoomed in`, () => {
+            const d = pedigree(gens);
+            for (const shape of ['half', 'full'] as const) {
+                const model = buildFanModel(d, 'a1' as PersonId, { generations: gens, shape })!;
+                for (const ppu of [0.6, 1.5, 4]) {
+                    for (const content of FAN_CONTENTS) check(model, ppu, content);
+                }
+            }
+            // The places show where they fit: the inner rings when zoomed in, never the outermost at the whole fan.
+            const half = buildFanModel(d, 'a1' as PersonId, { generations: gens, shape: 'half' })!;
+            expect(check(half, 4, 'places').places).toBeGreaterThan(0);
+            const outer = half.sectors.filter(s => s.generation === gens);
+            const sizes = fanScreenSizes(false);
+            expect(outer.some(s => fitFanSectorLabel(s.person!, s, 0.6, { base: sizes.base, min: sizes.min, content: 'places', measure })?.label.level === 0)).toBe(false);
+        });
+    }
+});
+
+describe('an SVG file names every sector, below the print minimum where needed (1129)', () => {
+    const sizes = fanPrintSizes(0.26);
+    const FLOOR = 1;
+    const LINE = 1.18;
+    /** A complete pedigree of ten rings (fictional names, one double surname). */
+    function pedigree(gens: number): StromData {
+        const persons: Record<string, Person> = {};
+        const names = ['Laroulek', 'Zwirnhaber', 'Oberwaldenburger-Kreuzfeldt', 'Ostružník', 'Kvítek'];
+        for (let n = 1; n < 2 ** (gens + 1); n++) {
+            const born = 2000 - 27 * Math.floor(Math.log2(n));
+            persons[`a${n}`] = person({
+                id: `a${n}` as PersonId, gender: n === 1 || n % 2 === 0 ? 'male' : 'female',
+                firstName: n % 2 === 0 ? 'Bohumil Karel' : 'Anna', lastName: names[n % names.length],
+                parentIds: n < 2 ** gens ? [`a${2 * n}`, `a${2 * n + 1}`] as PersonId[] : [],
+                birthDate: `${born}-11-22`, deathDate: `${born + 60}-01-25`,
+            });
+        }
+        return { persons, partnerships: {} } as unknown as StromData;
+    }
+    const opts = (g: number, floor?: number) => ({
+        base: fanBaseSize(sizes, 'anc', g), min: sizes.min, yearsDrop: sizes.yearsDrop, measure, ...(floor != null ? { floor } : {}),
+    });
+    const d = pedigree(10);
+
+    for (const shape of ['half', 'full'] as const) {
+        it(`${shape} fan of ten rings at the poster's scale: every sector named, inside its box; the named ones as in print`, () => {
+            const model = buildFanModel(d, 'a1' as PersonId, { generations: 10, shape })!;
+            const ppu = 3;
+            let below = 0;
+            for (const s of model.sectors) {
+                const at = `a${s.ahnentafel}`;
+                const print = fitFanSectorLabel(s.person!, s, ppu, opts(s.generation));
+                const file = fitFanSectorLabel(s.person!, s, ppu, opts(s.generation, FLOOR));
+                expect(file, at).not.toBeNull();
+                // Print keeps what fits at its minimum; the file the same wherever print names the sector.
+                if (print) { expect(file, at).toEqual(print); continue; }
+                below++;
+                const r = file!;
+                expect(r.label.rows.every(row => row.fs >= FLOOR - 1e-9 && row.fs < sizes.min), at).toBe(true);
+                // No text past its box (so none over the neighbouring sector).
+                expect(Math.max(...r.label.rows.map(row => measure(row.text, row.fs, row.bold))), at).toBeLessThanOrEqual(r.box.len + 1e-6);
+                expect(r.label.rows.reduce((a, row) => a + row.fs * LINE, 0), at).toBeLessThanOrEqual(r.box.cross + 1e-6);
+                // At least the given name and the surname's initial where the ring is long enough.
+                expect(r.label.level, at).toBeLessThanOrEqual(6);
+            }
+            if (shape === 'half') expect(below).toBe(512 + 1024);
+        });
+    }
+
+    it('a short narrow box: the initials (or a cut surname), never nothing; nothing only below the floor', () => {
+        const p = person({ firstName: 'Bohumil', lastName: 'Oberwaldenburger' });
+        const s = { r1: 300, r2: 306, lo: 40, hi: 40.3 };
+        const ppu = 3;
+        expect(fitFanSectorLabel(p, s, ppu, opts(10))).toBeNull();
+        const r = fitFanSectorLabel(p, s, ppu, opts(10, FLOOR))!;
+        expect(r).not.toBeNull();
+        expect(r.label.level).toBeGreaterThanOrEqual(6);
+        expect(measure(r.label.rows[0].text, r.label.rows[0].fs, true)).toBeLessThanOrEqual(r.box.len + 1e-6);
+        // A sector thinner than the floor's line stays without text, its title says who it is.
+        expect(fitFanSectorLabel(p, { ...s, hi: 40.01 }, ppu, opts(10, FLOOR))).toBeNull();
+    });
+
+    it('prefers the given name and the surname\'s initial, smaller, to the initials', () => {
+        const p = person({ firstName: 'Jan', lastName: 'Laroulek' });
+        // Long enough for "Jan L." only well below the size at which "J. L." fits.
+        const s = { r1: 300, r2: 305, lo: 40, hi: 40.6 };
+        const r = fitFanSectorLabel(p, s, 3, opts(10, FLOOR))!;
+        expect(r.label.rows.map(x => x.text).join(' ')).toMatch(/^Jan/);
     });
 });

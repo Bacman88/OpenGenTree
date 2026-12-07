@@ -7,7 +7,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { lifeChartInput, lifeChartHtml, chartAnchorId, chartHistAnchorId, chartSet, CHART_WIDE, CHART_NARROW, historyGlyphs, historyLabelLanes, historyTouchHalves, barsOver, residenceLabel } from '../person-page-chart.js';
+import { lifeChartInput, lifeChartHtml, chartAnchorId, chartHistAnchorId, chartSet, CHART_WIDE, CHART_NARROW, historyGlyphs, historyLabelLanes, historyTouchHalves, barsOver, residenceLabel, historyBarLanes, historyBarTops } from '../person-page-chart.js';
 import { PERSON_PAGE_CHART_CSS, HIST_TOUCH_MIN_H } from '../person-page-viz-css.js';
 import { historyKindSvg } from '../history-symbols.js';
 import type { ChartHistory } from '../person-page-chart.js';
@@ -67,6 +67,101 @@ describe('lifeChartInput', () => {
         const input = lifeChartInput(t, JAN, { now: NOW })!;
         expect(input.periods.find(x => x.kind === 'divorced')).toBeDefined();
         expect(input.marks.some(m => m.kind === 'divorce')).toBe(true);
+    });
+
+    it('a union without a marriage ended by a separation: "after the separation", no hatch of widowhood (spec 166 X2)', () => {
+        const t = tree();
+        Object.assign(t.partnerships['u1' as PartnershipId], { status: 'separated', endDate: '1895-01-01' });
+        const input = lifeChartInput(t, JAN, { now: NOW })!;
+        expect(input.periods.map(x => `${x.kind}:${Math.floor(x.from)}-${Math.floor(x.to)}`)).toEqual([
+            'youth:1860-1883', 'partnership:1883-1895', 'separated:1895-1905', 'marriage:1905-1920',
+        ]);
+        const words = { cs: ['po rozchodu', 'po rozvodu'], en: ['after the separation', 'after divorce'], de: ['nach der Trennung', 'nach der Scheidung'], pl: ['po rozstaniu', 'po rozwodzie'] } as const;
+        for (const lang of ['cs', 'en', 'de', 'pl'] as const) {
+            const html = lifeChartHtml(input, { lang, mode: 'file' });
+            const C = getStringsForLang(lang).personPage.chart;
+            expect(C.separated).toBe(words[lang][0]);
+            expect(html).toContain(`title="${words[lang][0]}"`);
+            expect(html).not.toContain(words[lang][1]);
+            // Neither the bar nor the legend speaks of widowhood: the partner lives on after a separation.
+            expect(html).not.toContain('pp-ch-p--widowed');
+            expect(html).not.toContain(C.legend.widowed);
+        }
+    });
+
+    it('after a divorce the bar is plain and the legend has no widowhood; a widowhood keeps its hatch (spec 166 X2)', () => {
+        const t = tree();
+        Object.assign(t.partnerships['u1' as PartnershipId], { status: 'divorced', endDate: '1895-01-01' });
+        const html = lifeChartHtml(lifeChartInput(t, JAN, { now: NOW })!, { lang: 'de', mode: 'file' });
+        expect(html).toContain('title="nach der Scheidung"');
+        expect(html).not.toContain('Witwenschaft');
+        expect(html).not.toContain('pp-ch-p--widowed');
+        expect(PERSON_PAGE_CHART_CSS).toMatch(/\.pp-ch-p--divorced, \.pp-ch-p--separated \{ background: var\(--chart-life\); \}/);
+        expect(PERSON_PAGE_CHART_CSS).not.toMatch(/\.pp-ch-p--(divorced|separated)[^{]*\{[^}]*repeating-linear-gradient/);
+        const widowed = lifeChartHtml(lifeChartInput(tree(), JAN, { now: NOW })!, { lang: 'de', mode: 'file' });
+        expect(widowed).toContain('pp-ch-p--widowed');
+        expect(widowed).toContain('Witwenschaft');
+    });
+
+    it("a dated divorce or separation ends the former partner's line there, faded out; a widowhood or an undated divorce does not (1106)", () => {
+        // A living woman divorced in 2015 from a living man: his line no longer runs on to today.
+        const living = (status: Partnership['status'], endDate?: string): StromData => {
+            const t = tree();
+            const jan = t.persons[JAN];
+            jan.birthDate = '1980-03-12';
+            delete jan.deathDate;
+            delete jan.deathPlace;
+            jan.events = [];
+            jan.childIds = [];
+            jan.partnerships = ['u1'] as PartnershipId[];
+            Object.assign(t.persons['roza' as PersonId], { birthDate: '1979-01-01', deathDate: undefined, isDeceased: false });
+            t.partnerships['u1' as PartnershipId] = u('u1', 'jan', 'roza', { startDate: '2009-05-01', status, ...(endDate ? { endDate } : {}) });
+            return t;
+        };
+        for (const status of ['divorced', 'separated'] as const) {
+            const input = lifeChartInput(living(status, '2015-03-01'), JAN, { now: NOW })!;
+            const line = input.lines.find(l => l.kind === 'partner')!;
+            expect(Math.floor(line.to!)).toBe(2015);
+            expect(line.fadeEnd).toBe(true);
+            expect(line.deathYear).toBeUndefined();
+            const html = lifeChartHtml(input, { lang: 'cs', mode: 'file' });
+            const a = html.match(/<a class="pp-ch-ln pp-ch-ln--partner[^"]*"[^>]*>.*?<\/a>/)![0];
+            expect(a).toContain('pp-ch-ln--fe');
+            expect(a).not.toContain('pp-ch-ln--on');
+            expect(a).not.toContain('→');
+            // The line spans 2009 to 2015 of the axis, not up to its right edge.
+            const left = Number(a.match(/left:([\d.]+)%/)![1]);
+            const width = Number(a.match(/width:([\d.]+)%/)![1]);
+            const at = (y: number): number => ((8 + ((y - input.start) / (input.end - input.start)) * (CHART_WIDE - 16)) / CHART_WIDE) * 100;
+            expect(left + width).toBeCloseTo(at(line.to!), 1);
+            expect(left + width).toBeLessThan(at(input.end) - 10);
+        }
+        // A divorce without a date: as before, the line goes on to today.
+        const undated = lifeChartInput(living('divorced'), JAN, { now: NOW })!.lines.find(l => l.kind === 'partner')!;
+        expect(undated.to).toBeUndefined();
+        expect(undated.fadeEnd).toBeUndefined();
+        // A marriage ended by the partner's death: the line ends at the death, unchanged.
+        const t = tree();
+        const roza = tree().persons['roza' as PersonId];
+        const widow = lifeChartInput(t, JAN, { now: NOW })!.lines.find(l => l.kind === 'partner' && l.name === 'Rozálie')!;
+        expect(widow.fadeEnd).toBeUndefined();
+        expect(widow.deathYear).toBe(Number(roza.deathDate!.slice(0, 4)));
+        // A partner who died before the date of the divorce: the death ends the line.
+        const early = living('divorced', '2015-03-01');
+        early.persons['roza' as PersonId].deathDate = '2012-01-01';
+        const died = lifeChartInput(early, JAN, { now: NOW })!.lines.find(l => l.kind === 'partner')!;
+        expect(died.fadeEnd).toBeUndefined();
+        expect(died.deathYear).toBe(2012);
+    });
+
+    it('in the Timeline\'s axis (spec 128 §1): the axis\' scale without a margin, no axis of years, no legend', () => {
+        const input = lifeChartInput(tree(), JAN, { now: NOW })!;
+        const html = lifeChartHtml(input, { lang: 'cs', mode: 'app', width: 1000, axis: { from: input.start - 100, to: input.start + 100 } });
+        expect(html).not.toContain('pp-ch-axis');
+        expect(html).not.toContain('pp-chart-legend');
+        // The life starts in the middle of the axis.
+        expect(html).toMatch(/pp-ch-barin[^"]*" style="left:50%/);
+        expect(lifeChartHtml(input, { lang: 'cs', mode: 'app', width: 1000 })).toContain('pp-ch-axis');
     });
 
     it('no marriage: one bar of the whole life', () => {
@@ -217,7 +312,7 @@ describe('lifeChartInput', () => {
         // Without protection the union keeps its length and the time after it.
         const full = lifeChartInput(ended(variants[0]), JAN, { now: NOW })!;
         expect(full.periods.map(x => `${x.kind}:${Math.floor(x.from)}-${Math.floor(x.to)}`)).toEqual([
-            'youth:1860-1883', 'marriage:1883-1900', 'widowed:1900-1905', 'partnership:1905-1911', 'divorced:1911-1920',
+            'youth:1860-1883', 'marriage:1883-1900', 'widowed:1900-1905', 'partnership:1905-1911', 'separated:1911-1920',
         ]);
     });
 
@@ -530,6 +625,41 @@ describe('lifeChartHtml', () => {
         expect(coarse).toContain('.pp-ch-hm--ub::before { top: -3px; height: 32px; }');
         // The phone held sideways: the bar of life 14 px under the glyph, the target 7 px of it.
         expect(coarse).toMatch(/@media \(max-width: 1024px\) and \(max-height: 500px\) and \(orientation: landscape\) and \(pointer: coarse\) \{[^}]*\.pp-ch-hist--n \.pp-ch-hm::before \{ top: -15px; height: 36px; \}/);
+    });
+
+    it('history (1. 12. 2026): periods at the same time go in lines of their own, labels never over each other', () => {
+        // Three periods from one year, one after the first ends, one 1 px after: the lines open as needed, at most `max`.
+        const spans: [number, number][] = [[10, 200], [10, 80], [10, 300], [201, 260], [202, 400], [10, 50]];
+        const lanes = historyBarLanes(spans, 4);
+        expect(lanes.map(l => l.lane)).toEqual([1, 2, 0, 2, 1, 3]);
+        expect(lanes.every(l => !l.crowded)).toBe(true);
+        // In each line the bars never touch (2 px free at least).
+        for (let k = 0; k < 4; k++) {
+            const on = spans.filter((_, i) => lanes[i].lane === k).sort((a, b) => a[0] - b[0]);
+            for (let i = 1; i < on.length; i++) expect(on[i][0]).toBeGreaterThanOrEqual(on[i - 1][1] + 2);
+        }
+        // Past the most lines: shares the line that frees up first, marked (drawn without a label).
+        const tight = historyBarLanes([[0, 100], [0, 90], [0, 80]], 2);
+        expect(tight).toEqual([{ lane: 0, crowded: false }, { lane: 1, crowded: false }, { lane: 1, crowded: true }]);
+        expect(historyBarLanes([], 4)).toEqual([]);
+        // Tops: the first line right above the glyphs, a label's line above a labelled bar, 3 px between lines.
+        expect(historyBarTops([true])).toEqual({ tops: [0], above: 14 });
+        expect(historyBarTops([false])).toEqual({ tops: [0], above: 0 });
+        expect(historyBarTops([true, true, false])).toEqual({ tops: [0, -23, -46], above: 46 });
+        expect(historyBarTops([false, true])).toEqual({ tops: [0, -9], above: 23 });
+
+        // In the chart: four periods of one start each on a line of its own, each labelled, the row moved down for them.
+        const item = (id: string, from: number, to: number, kind: string) => ({ ev: { id, from, to, kind, scope: 'region', text: { cs: `${kind} ${from}` } }, year: from, age: '', place: 'Čapkov', placeKey: 'capkov', text: `${kind} ${from}`, textLang: 'cs' });
+        const hist = [item('s', 1861, 1890, 'state'), item('e', 1861, 1885, 'emigration'), item('w', 1861, 1880, 'war'), item('p', 1861, 1889, 'politics')] as unknown as LifelineHistoryItem[];
+        const html = lifeChartHtml(lifeChartInput(tree(), JAN, { now: NOW, history: hist }), { lang: 'cs', mode: 'app', width: 900 });
+        const bars = [...html.matchAll(/<a class="pp-ch-hbar"[^>]*style="([^"]*)"[^>]*>(<span class="pp-ch-hbl"[^>]*>[^<]*<\/span>)?<\/a>/g)];
+        expect(bars.length).toBe(4);
+        expect(new Set(bars.map(b => /top:(-?\d+)px/.exec(b[1])?.[1] ?? '0')).size).toBe(4);
+        expect(bars.every(b => !!b[2])).toBe(true);
+        expect(html).toMatch(/<div class="pp-ch-row pp-ch-hist" style="margin-top:83px">/);
+        // A glyph's label keeps to its reserved room.
+        const one = lifeChartHtml(lifeChartInput(tree(), JAN, { now: NOW, history: [item('x', 1870, 1870, 'war')] as unknown as LifelineHistoryItem[] }), { lang: 'cs', mode: 'app', width: 900 });
+        expect(one).toMatch(/<span class="pp-ch-hl" aria-hidden="true" style="left:[\d.]+%;top:32px;max-width:[\d.]+%">válka<\/span>/);
     });
 
     it('history (round 6, point 45): a glyph\'s target is at least 24 px tall; clipped sideways under a period bar it grows down, the period bar keeps its half', () => {

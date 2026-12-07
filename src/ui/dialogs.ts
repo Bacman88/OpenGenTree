@@ -5,6 +5,7 @@
 
 import { setResearchOpenLabel } from './research-open-mark.js';
 import { DataManager, auditPersonName } from '../data.js';
+import { sharedEventTitle, sharedDeleteLines } from '../shared-event-editor.js';
 import { TreeManager } from '../tree-manager.js';
 import { TreeRenderer } from '../renderer.js';
 import { ZoomPan } from '../zoom.js';
@@ -19,9 +20,9 @@ import {
     RelationContext,
     StromData,
     TreeId,
-    LAST_FOCUSED,
     LastFocusedMarker
 } from '../types.js';
+import { LAST_FOCUSED } from '../model-values.js';
 import { strings } from '../strings.js';
 import { parseGedcom, convertToStrom, GedcomConversionResult } from '../ged-parser.js';
 import {
@@ -43,6 +44,8 @@ import * as CrossTree from '../cross-tree.js';
 import { AuditLogManager } from '../audit-log.js';
 import { uiModule } from './module.js';
 import { shownName } from '../person-name.js';
+import { personMedia, placePersonId } from '../media.js';
+import { viewLinkTreeSide } from '../view-links.js';
 
 /** Options of UI.showConfirm (see there). */
 export interface ConfirmOptions {
@@ -53,13 +56,21 @@ export interface ConfirmOptions {
     cancel?: string;
     /** 'danger' paints the confirm button in --danger instead of the primary green. */
     variant?: 'default' | 'danger';
-    /** A small line under the message with a label before it (a delete in a research archive). */
-    note?: { tag: string; text: string };
+    /** A small line under the message, with a label before it when given (a delete in a research archive). */
+    note?: { tag?: string; text: string };
     /**
      * A checkbox under the message ("Also discard the original waiting…");
      * its state at the confirm is in `UI.confirmChecked`.
      */
     checkbox?: { label: string; hint?: string; checked: boolean };
+    /**
+     * A list under the message (the persons a shared event disappears for,
+     * the shared events that stay with others), an optional lead before it
+     * and a sentence after it.
+     */
+    list?: { lead?: string; items: string[]; after?: string };
+    /** The quiet sentence of an output for oneself, right after the message (spec 151 §11, K3.1). */
+    selfLine?: string;
 }
 
 export const dialogsMethods = uiModule({
@@ -158,7 +169,8 @@ export const dialogsMethods = uiModule({
             // No options in a simple confirm; a note goes there when given.
             if (optionsEl) {
                 const note = options?.note
-                    ? `<p class="confirm-note"><span class="research-sync-tag research-sync-tag--inline">${this.escapeHtml(options.note.tag)}</span> ${this.escapeHtml(options.note.text)}</p>`
+                    ? `<p class="confirm-note">${options.note.tag
+                        ? `<span class="research-sync-tag research-sync-tag--inline">${this.escapeHtml(options.note.tag)}</span> ` : ''}${this.escapeHtml(options.note.text)}</p>`
                     : '';
                 const check = options?.checkbox ? `
                     <label class="confirm-check">
@@ -166,7 +178,13 @@ export const dialogsMethods = uiModule({
                         <span><span class="confirm-check-label">${this.escapeHtml(options.checkbox.label)}</span>${options.checkbox.hint
                             ? `<span class="confirm-check-hint">${this.escapeHtml(options.checkbox.hint)}</span>` : ''}</span>
                     </label>` : '';
-                optionsEl.innerHTML = check + note;
+                const list = options?.list && options.list.items.length > 0
+                    ? `${options.list.lead ? `<p class="confirm-list-lead">${this.escapeHtml(options.list.lead)}</p>` : ''}`
+                        + `<ul class="confirm-list">${options.list.items.map(i => `<li>${this.escapeHtml(i)}</li>`).join('')}</ul>`
+                        + `${options.list.after ? `<p class="confirm-list-after">${this.escapeHtml(options.list.after)}</p>` : ''}`
+                    : '';
+                const self = options?.selfLine ? `<p class="pv-self confirm-self">${this.escapeHtml(options.selfLine)}</p>` : '';
+                optionsEl.innerHTML = self + list + check + note;
             }
             this.confirmChecked = !!options?.checkbox?.checked;
 
@@ -237,6 +255,8 @@ export const dialogsMethods = uiModule({
             cancelLabel?: string;
             /** Shown above the message, small (what the dialog is about). */
             subtitle?: string;
+            /** `warning`: something did not happen — the warning dot before the title. */
+            tone?: 'warning';
         } = {}
     ): Promise<string | null> {
         return new Promise((resolve) => {
@@ -249,8 +269,9 @@ export const dialogsMethods = uiModule({
                 resolve(null);
                 return;
             }
-            modal.className = 'modal-overlay dialog-confirm' + (extra.aside ? ' dialog-has-aside' : '');
-            titleEl.textContent = title;
+            modal.className = 'modal-overlay ' + (extra.tone === 'warning' ? 'dialog-warning' : 'dialog-confirm') + (extra.aside ? ' dialog-has-aside' : '');
+            if (extra.tone === 'warning') titleEl.innerHTML = `<span class="dialog-dot" aria-hidden="true"></span>${this.escapeHtml(title)}`;
+            else titleEl.textContent = title;
             messageEl.textContent = message;
             if (extra.subtitle) {
                 const sub = document.createElement('span');
@@ -359,14 +380,29 @@ export const dialogsMethods = uiModule({
         }
         const links = d.personLinks(person.gender, person.parentIds.length, partners.size, person.childIds.length);
         // A link "linked in the view only" that stands on the person: it no longer holds afterwards.
-        const shown = (TreeRenderer.getViewLayer()?.links ?? []).filter(l => l.anchorId === personId || l.islandIds.includes(personId));
+        const shown = (TreeRenderer.getViewLayer()?.links ?? []).filter(l => viewLinkTreeSide(l).includes(personId) || l.islandIds.includes(personId));
         const viewLinks = shown.map(l => strings.viewLinks.deleteNote(l.hypo, l.variant)).join(' ');
-        const message = [lead, links, viewLinks, d.undoHint].filter(Boolean).join(' ');
+        // Its files (spec 102 §9g): those with other places stay without it, those only with it go with it.
+        const files = personMedia(DataManager.getData(), personId);
+        // With an archive the files stay there either way (spec 102 §9g): one sentence for all of them.
+        const only = this.materialsContext()?.caps.list ? 0 : files.filter(a => a.places.every(p => placePersonId(p) === personId)).length;
+        const filesText = [files.length > only ? strings.personModal.deleteFiles(files.length - only) : '', only ? strings.personModal.deleteFilesOnly(only) : ''];
+        const message = [lead, links, viewLinks, ...filesText, d.undoHint].filter(Boolean).join(' ');
+        // The shared events stay with the others (spec 085 §3d): "Census 1921 (Prokop, Terezie)".
+        const shared = DataManager.personSharedEvents(personId).map(se => {
+            const title = sharedEventTitle({ type: se.type, customLabel: se.customLabel,
+                date: se.year !== null ? String(se.year) : undefined }, strings.events.types[se.type]);
+            const others = se.otherPersonIds.map(id => DataManager.getPerson(id))
+                .filter((p): p is NonNullable<typeof p> => !!p)
+                .map(p => p.firstName?.trim() || shownName(p));
+            return others.length > 0 ? `${title} (${others.join(', ')})` : title;
+        });
         return this.showConfirm(message, d.deletePersonTitle(label), {
             confirmLabel: d.deletePerson,
             cancel: cancelLabel,
             variant: 'danger',
             note: this.researchArchiveDeleteNote(),
+            list: shared.length > 0 ? { lead: strings.person.deleteShared, items: sharedDeleteLines(shared) } : undefined,
         });
     },
 

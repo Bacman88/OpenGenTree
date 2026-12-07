@@ -40,7 +40,7 @@ test('desktop: the first level, the Add grid, More › with Delete apart', async
     const menu = page.locator('.context-menu');
     await expect(menu).toBeVisible();
     expect(await rowsOf(page, '.context-menu')).toEqual(
-        ['focus', 'edit', 'sources', 'descendants', 'grid', 'relationship', 'archives', '>more']);
+        ['focus', 'edit', 'sources', 'descendants', 'grid', 'relationship', 'archives', '>add-to-list', '>more']);
     // Labels without "Show": nouns open their dialog.
     await expect(menu.locator('[data-action="sources"]')).toHaveText('Sources');
     await expect(menu.locator('.menu-section-header')).toHaveText('Add');
@@ -147,7 +147,8 @@ test('a locked person: Unlock on the first level (a submenu of one is no submenu
     const id = await page.evaluate(() => Object.keys(window.Strom.DataManager.getData().persons)[0]);
     await page.evaluate((pid) => window.Strom.UI.runPersonMenuAction(pid as never, 'toggle-lock'), id);
     await card(page, 'Jan').click();
-    expect(await rowsOf(page, '.context-menu')).toEqual(['focus', 'view', 'toggle-lock']);
+    // Add to list › stays: a locked person may go to a list, a locked tree may not (spec 084 §4, Q1).
+    expect(await rowsOf(page, '.context-menu')).toEqual(['focus', 'view', '>add-to-list', 'toggle-lock']);
     await expect(page.locator('.context-menu [data-action="toggle-lock"]')).toHaveText('Unlock');
     await page.keyboard.press('Escape');
 
@@ -178,7 +179,7 @@ for (const width of [600, 1024]) {
         // Tiles first (Edit · Focus · Sources), then Add, the rows, More ›.
         expect(await actionsOf(page, '.bottom-sheet-person .sheet-tiles')).toEqual(['edit', 'focus', 'sources']);
         expect(await rowsOf(page, '.bottom-sheet-person .sheet-page-root')).toEqual(
-            ['edit', 'focus', 'sources', 'grid', 'descendants', 'relationship', 'archives', '>more']);
+            ['edit', 'focus', 'sources', 'grid', 'descendants', 'relationship', 'archives', '>add-to-list', '>more']);
         expect(await actionsOf(page, '.bottom-sheet-person .sheet-page-root').then(a => [...a].sort())).toEqual([...FIRST].sort());
 
         // Actionability (visible, stable, receives the pointer — not covered by
@@ -197,7 +198,7 @@ for (const width of [600, 1024]) {
 test.describe('phone 360 × 640', () => {
     test.use({ viewport: { width: 360, height: 640 }, hasTouch: true, isMobile: true });
 
-    test('tiles, the whole sheet without scrolling even with a notice; More › and ‹ Back in the same sheet', async ({ page }) => {
+    test('tiles in view with a notice and the marks explained, the sheet scrolling; More › and ‹ Back in the same sheet', async ({ page }) => {
         await openApp(page);
         await createFirstPerson(page, 'Jan', 'Novak');
         const id = await page.evaluate(() => Object.keys(window.Strom.DataManager.getData().persons)[0]);
@@ -209,15 +210,22 @@ test.describe('phone 360 × 640', () => {
         const sheet = page.locator('.bottom-sheet-person');
         await expect(sheet).toBeVisible();
         await expect(sheet.locator('.sheet-tile')).toHaveText(['Edit', 'Focus', 'Sources', 'Story']);
-        await expect(sheet.locator('.menu-signal')).toBeVisible();
+        await expect(sheet.locator('.menu-act[data-action="signal-knows"]')).toBeVisible();
         // Measured once the sheet has slid up.
         await page.waitForTimeout(300);
         const tile = await sheet.locator('.sheet-tile').first().boundingBox();
         expect(tile!.height).toBeGreaterThanOrEqual(63.5);
         const chip = await sheet.locator('.menu-chip').first().boundingBox();
         expect(chip!.height).toBeGreaterThanOrEqual(43.5);
-        const fit = await sheet.evaluate((el) => ({ scroll: el.scrollHeight, client: el.clientHeight }));
-        expect(fit.scroll, 'the whole sheet fits').toBeLessThanOrEqual(fit.client + 1);
+        // With the block explaining the marks above the tiles (spec 066 P4 §5) and the
+        // phone's 48px rows (§9) the sheet takes the window's height and scrolls; the
+        // block and the tiles are in view without scrolling.
+        const fit = await sheet.evaluate((el) => ({ bottom: el.getBoundingClientRect().bottom, top: el.getBoundingClientRect().top, overflow: getComputedStyle(el).overflowY }));
+        expect(fit.overflow).toBe('auto');
+        expect(fit.bottom).toBeLessThanOrEqual(641);
+        const tiles = (await sheet.locator('.sheet-tiles').boundingBox())!;
+        expect(tiles.y).toBeGreaterThanOrEqual(fit.top);
+        expect(tiles.y + tiles.height, 'the tiles in view').toBeLessThanOrEqual(fit.bottom);
 
         await sheet.locator('[data-menu="more"]').click();
         const sub = sheet.locator('.sheet-page-sub');
@@ -231,7 +239,7 @@ test.describe('phone 360 × 640', () => {
         await expect(sheet).toBeVisible();
     });
 
-    test('a notice of 200 characters takes two lines at most; the whole text is its tooltip', async ({ page }) => {
+    test('a question of 200 characters: the sheet\'s item stays one short line, the question itself is in what the research knows (spec 065 round 2)', async ({ page }) => {
         await openApp(page);
         await createFirstPerson(page, 'Jan', 'Novak');
         const text = 'Which parish kept the record of his baptism: the register of Voss says nothing, the emigrant list names Bergen, and the census of 1870 gives a third place altogether.';
@@ -241,12 +249,14 @@ test.describe('phone 360 × 640', () => {
             window.Strom.TreeRenderer.render();
         }, [id, text.padEnd(200, '.')]);
         await card(page, 'Jan').click();
-        const signal = page.locator('.bottom-sheet-person .menu-signal-text');
-        await expect(signal).toHaveAttribute('title', `Question: ${text.padEnd(200, '.')}`);
-        // Two lines of the notice's text, not more (one line ≈ 1.2–1.5 × the font size).
-        const geo = await signal.evaluate((el) => ({ height: el.getBoundingClientRect().height, font: parseFloat(getComputedStyle(el).fontSize) }));
-        expect(geo.height).toBeGreaterThan(geo.font * 2);
-        expect(geo.height).toBeLessThanOrEqual(geo.font * 3.2);
+        const item = page.locator('.bottom-sheet-person .menu-act[data-action="signal-knows"]');
+        await expect(item.locator('.menu-act-text')).toHaveText('What the research knows · 1 question ›');
+        const geo = await item.locator('.menu-act-text').evaluate((el) => ({ height: el.getBoundingClientRect().height, font: parseFloat(getComputedStyle(el).fontSize) }));
+        expect(geo.height).toBeLessThanOrEqual(geo.font * 1.6);
+        await item.click();
+        const question = page.locator('#person-research-modal .person-research-question');
+        await expect(question).toHaveText(text.padEnd(200, '.'));
+        await expect(question).toBeFocused();
     });
 });
 

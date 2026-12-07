@@ -4,19 +4,131 @@
  */
 
 import { parseFlexDate, yearOf } from '../dates.js';
-import { PersonId, Person, Partnership, StromData, gendersCompatible } from '../types.js';
-import { sameSurname } from '../surnames.js';
+import { PersonId, Person, Partnership, StromData } from '../types.js';
+import { sameImageSync } from '../image-equal.js';
+import { gendersCompatible } from '../model-values.js';
+import { sameSurname, withSurnameRules } from '../surnames.js';
 import { givenNameKey } from '../given-names.js';
 import { adjustSurnameSimilarity, adjustGivenNameSimilarity, adjustPlaceSimilarity } from '../ogt/variants/index.js'; // OGT-040
-import { detectPartnershipConflicts, AUTO_CONFIRM_SCORE } from './executor.js';
+import { detectPartnershipConflicts, AUTO_CONFIRM_SCORE, incomingAddedAsNew, existingTargetOf } from './executor.js';
+import { fileRecordKeys, idEvidence, sameFileRecord, strongIdIndex, StrongIdIndex } from './id-match.js';
 import {
     PersonMatch,
     MatchConfidence,
     MatchReason,
     FieldConflict,
     MergeState,
-    MergeStats
+    MergeStats,
+    MergeTarget,
+    MatchDecision
 } from './types.js';
+
+// ==================== ONE MATCHING PASS ====================
+
+/**
+ * What one matching pass (findMatches, findSimilarPersons) works out once.
+ * A pass compares every incoming person with every person of the tree, so
+ * the same names, surname pairs and dates come up again and again; each
+ * answer here is a pure function of its strings (and of a tree that does not
+ * change during the pass), so remembering it changes no result.
+ */
+interface MatchPass {
+    normalized: Map<string, string>;
+    similarity: Map<string, Map<string, number>>;
+    firstNames: Map<string, Map<string, FirstNamesResult>>;
+    lastNames: Map<string, Map<string, LastNameResult>>;
+    sameSurname: Map<StromData, Map<string, Map<string, boolean>>>;
+    /** bestLastNameMatch by tree, file and the two persons' surname signatures. */
+    bestLastNames: Map<StromData, Map<StromData, Map<string, Map<string, LastNameResult>>>>;
+    signatures: WeakMap<object, string>;
+    /** firstNameMayQuickMatch by the two normalized first names. */
+    firstNameBound: Map<string, Map<string, boolean>>;
+    /** A tree's persons (in order) and their strong ids, by tree. */
+    strongIds: Map<StromData, TreeStrongIds>;
+}
+
+/** A tree's persons in their order and the index of their strong ids. */
+interface TreeStrongIds {
+    persons: Person[];
+    index: StrongIdIndex;
+}
+
+let matchPass: MatchPass | null = null;
+
+/** The answer for (a, b) in a two-level memo, computed once. */
+function memo2<V>(table: Map<string, Map<string, V>>, a: string, b: string, compute: () => V): V {
+    let row = table.get(a);
+    if (!row) table.set(a, row = new Map());
+    let value = row.get(b);
+    if (value === undefined && !row.has(b)) {
+        value = compute();
+        row.set(b, value);
+    }
+    return value as V;
+}
+
+/**
+ * Run `fn` as one matching pass over these trees (see MatchPass); passes do
+ * not nest (inside a pass `fn` simply runs in it). The trees must not change
+ * while it runs. Cross-tree matching ("Also in" on the cards) runs its card
+ * loop in one pass over the current tree and every other tree.
+ */
+export function inMatchPass<T>(trees: StromData[], fn: () => T): T {
+    if (matchPass) return fn();
+    return runInPass(newMatchPass(), trees, fn);
+}
+
+function newMatchPass(): MatchPass {
+    return { normalized: new Map(), similarity: new Map(), firstNames: new Map(), lastNames: new Map(), sameSurname: new Map(), bestLastNames: new Map(), signatures: new WeakMap(), firstNameBound: new Map(), strongIds: new Map() };
+}
+
+/**
+ * Run `fn` in the given pass (a pass resumed part by part by findMatchesAsync
+ * keeps what it worked out; between the parts no pass runs).
+ */
+function runInPass<T>(pass: MatchPass, trees: StromData[], fn: () => T): T {
+    matchPass = pass;
+    try {
+        const run = trees.reduceRight<() => T>((inner, data) => () => withSurnameRules(data, inner), fn);
+        return run();
+    } finally {
+        matchPass = null;
+    }
+}
+
+/** A tree's persons and their strong-id index, remembered for the pass. */
+function strongIdsOf(data: StromData): TreeStrongIds {
+    const have = matchPass?.strongIds.get(data);
+    if (have) return have;
+    const persons = Object.values(data.persons);
+    const made: TreeStrongIds = { persons, index: strongIdIndex(persons, data) };
+    matchPass?.strongIds.set(data, made);
+    return made;
+}
+
+/**
+ * The tree has more than one person (of a name, or more than one "?") with
+ * a strong id the incoming person has: the id does not say which one it is,
+ * so it pairs none of them by itself — a match is only offered (spec 066
+ * K3.2, as the research's rule (a)).
+ */
+function idNamesSeveral(incoming: Person, existingData: StromData, incomingData: StromData): boolean {
+    if (existingData === incomingData || !incoming.originalIds?.length) return false;
+    const tree = strongIdsOf(existingData);
+    let found = 0;
+    for (const at of tree.index.sharing(incoming, incomingData)) {
+        if (!!tree.persons[at].isPlaceholder === !!incoming.isPlaceholder && ++found > 1) return true;
+    }
+    return false;
+}
+
+/** sameSurname, remembered for the pass. */
+function sameSurnameIn(a: string, b: string, data: StromData): boolean {
+    if (!matchPass) return sameSurname(a, b, data);
+    let table = matchPass.sameSurname.get(data);
+    if (!table) matchPass.sameSurname.set(data, table = new Map());
+    return memo2(table, a, b, () => sameSurname(a, b, data));
+}
 
 // ==================== NAME NORMALIZATION ====================
 
@@ -38,6 +150,14 @@ const LETTER_FOLDS: Record<string, string> = {
  * "no name": callers must treat '' as unknown, never as equal to another ''.
  */
 export function normalizeName(text: string): string {
+    const cache = matchPass?.normalized;
+    if (!cache) return normalizeNameNow(text);
+    let out = cache.get(text);
+    if (out === undefined) cache.set(text, out = normalizeNameNow(text));
+    return out;
+}
+
+function normalizeNameNow(text: string): string {
     return text
         .toLowerCase()
         .normalize('NFD')
@@ -53,9 +173,16 @@ export function normalizeName(text: string): string {
  * Returns value between 0 (no match) and 1 (exact match)
  */
 export function stringSimilarity(a: string, b: string): number {
-    const normalizedA = normalizeName(a);
-    const normalizedB = normalizeName(b);
+    if (matchPass) return memo2(matchPass.similarity, a, b, () => stringSimilarityNow(a, b));
+    return stringSimilarityNow(a, b);
+}
 
+function stringSimilarityNow(a: string, b: string): number {
+    return normalizedSimilarity(normalizeName(a), normalizeName(b));
+}
+
+/** stringSimilarity of two names already normalized (normalizeName). */
+function normalizedSimilarity(normalizedA: string, normalizedB: string): number {
     // No name is not a name: two blanks (or two names in a script the
     // normalizer cannot read) must never count as the same name.
     if (normalizedA.length === 0 || normalizedB.length === 0) return 0;
@@ -87,30 +214,27 @@ export function givenNameSimilarity(a: string, b: string): number {
  * Levenshtein distance between two strings
  */
 function levenshteinDistance(a: string, b: string): number {
-    const matrix: number[][] = [];
-
-    for (let i = 0; i <= b.length; i++) {
-        matrix[i] = [i];
-    }
-    for (let j = 0; j <= a.length; j++) {
-        matrix[0][j] = j;
-    }
+    // Two rows of the matrix (row i of b against every prefix of a) are enough.
+    let previous: number[] = [];
+    for (let j = 0; j <= a.length; j++) previous[j] = j;
 
     for (let i = 1; i <= b.length; i++) {
+        const current: number[] = [i];
         for (let j = 1; j <= a.length; j++) {
             if (b.charAt(i - 1) === a.charAt(j - 1)) {
-                matrix[i][j] = matrix[i - 1][j - 1];
+                current[j] = previous[j - 1];
             } else {
-                matrix[i][j] = Math.min(
-                    matrix[i - 1][j - 1] + 1, // substitution
-                    matrix[i][j - 1] + 1,     // insertion
-                    matrix[i - 1][j] + 1      // deletion
+                current[j] = Math.min(
+                    previous[j - 1] + 1,   // substitution
+                    current[j - 1] + 1,    // insertion
+                    previous[j] + 1        // deletion
                 );
             }
         }
+        previous = current;
     }
 
-    return matrix[b.length][a.length];
+    return previous[a.length];
 }
 
 // ==================== DATE HELPERS ====================
@@ -164,7 +288,14 @@ function yearsClose(date1: string | undefined, date2: string | undefined, tolera
  * Check if first names match considering middle names
  * Handles first word match and any word match for multi-part names
  */
-function firstNamesMatch(name1: string, name2: string): { exact: boolean; firstWord: boolean; anyWord: boolean; prefix: boolean; matchedWord?: string } {
+type FirstNamesResult = { exact: boolean; firstWord: boolean; anyWord: boolean; prefix: boolean; matchedWord?: string };
+
+function firstNamesMatch(name1: string, name2: string): FirstNamesResult {
+    if (matchPass) return memo2(matchPass.firstNames, name1, name2, () => firstNamesMatchNow(name1, name2));
+    return firstNamesMatchNow(name1, name2);
+}
+
+function firstNamesMatchNow(name1: string, name2: string): FirstNamesResult {
     const n1 = normalizeName(name1);
     const n2 = normalizeName(name2);
 
@@ -218,20 +349,46 @@ function writtenSurnames(person: SurnameFields): string[] {
     return [person.lastName, person.marriedSurname ?? '', ...(person.nameVariants ?? [])].filter(Boolean);
 }
 
+/** The surname fields bestLastNameMatch reads, as one key. */
+function surnameSignature(person: SurnameFields): string {
+    const cache = matchPass?.signatures;
+    let key = cache?.get(person);
+    if (key === undefined) {
+        key = JSON.stringify([person.lastName, person.marriedSurname ?? null, person.nameVariants ?? null]);
+        cache?.set(person, key);
+    }
+    return key;
+}
+
 /** The best match across every written form of both names. */
 function bestLastNameMatch(
     existing: SurnameFields,
     incoming: SurnameFields,
     existingData?: StromData,
     incomingData?: StromData,
-): { exact: boolean; similar: boolean; similarity: number } {
+): LastNameResult {
+    if (!matchPass || !existingData || !incomingData) return bestLastNameMatchNow(existing, incoming, existingData, incomingData);
+    let byIncomingData = matchPass.bestLastNames.get(existingData);
+    if (!byIncomingData) matchPass.bestLastNames.set(existingData, byIncomingData = new Map());
+    let table = byIncomingData.get(incomingData);
+    if (!table) byIncomingData.set(incomingData, table = new Map());
+    return memo2(table, surnameSignature(existing), surnameSignature(incoming),
+        () => bestLastNameMatchNow(existing, incoming, existingData, incomingData));
+}
+
+function bestLastNameMatchNow(
+    existing: SurnameFields,
+    incoming: SurnameFields,
+    existingData?: StromData,
+    incomingData?: StromData,
+): LastNameResult {
     // A rule (Fíšek/Fíšková) or a group the user entered is not a similarity
     // question — it is an answer, so it does not go near the fuzzy comparison.
     // Both the birth surname and the one after marriage are asked.
     const surnames = (p: SurnameFields): string[] => [p.lastName, p.marriedSurname ?? ''].filter(Boolean);
     const rulesSay = (data?: StromData): boolean =>
-        !!data && (sameSurname(existing.lastName, incoming.lastName, data)
-            || surnames(existing).some(a => surnames(incoming).some(b => sameSurname(a, b, data))));
+        !!data && (sameSurnameIn(existing.lastName, incoming.lastName, data)
+            || surnames(existing).some(a => surnames(incoming).some(b => sameSurnameIn(a, b, data))));
     if (rulesSay(existingData) || rulesSay(incomingData)) {
         return { exact: true, similar: true, similarity: 1.0 };
     }
@@ -253,7 +410,14 @@ function bestLastNameMatch(
 /**
  * Check if last names are similar (handles typos and spelling variations)
  */
-function lastNamesSimilar(name1: string, name2: string): { exact: boolean; similar: boolean; similarity: number } {
+type LastNameResult = { exact: boolean; similar: boolean; similarity: number };
+
+function lastNamesSimilar(name1: string, name2: string): LastNameResult {
+    if (matchPass) return memo2(matchPass.lastNames, name1, name2, () => lastNamesSimilarNow(name1, name2));
+    return lastNamesSimilarNow(name1, name2);
+}
+
+function lastNamesSimilarNow(name1: string, name2: string): LastNameResult {
     const n1 = normalizeName(name1);
     const n2 = normalizeName(name2);
 
@@ -321,6 +485,44 @@ function getParents(person: Person, data: StromData): Person[] {
     return parents;
 }
 
+/**
+ * The siblings of a person through a parent of no name (a "?"): nothing
+ * pairs that parent by its name, so the siblings are what relate the person
+ * to the matched ones. Siblings through a named parent are reached through
+ * that parent.
+ */
+function getSiblingsThroughStandIns(person: Person, data: StromData): Person[] {
+    const siblings = new Set<Person>();
+    for (const parentId of person.parentIds) {
+        const parent = data.persons[parentId];
+        if (!parent?.isPlaceholder) continue;
+        for (const childId of parent.childIds) {
+            const child = data.persons[childId];
+            if (child && child.id !== person.id) siblings.add(child);
+        }
+    }
+    return [...siblings];
+}
+
+/**
+ * The in-laws of a person through a spouse of no name (a "?"): the partners
+ * of the person's "?" children and the parents of the person's "?" partners.
+ * Nothing pairs that "?" by its name, so they are what relate the person to
+ * the matched ones.
+ */
+function getInLawsThroughStandIns(person: Person, data: StromData): Person[] {
+    const inLaws = new Set<Person>();
+    for (const child of getChildren(person, data)) {
+        if (!child.isPlaceholder) continue;
+        for (const partner of getPartners(child, data)) if (partner.id !== person.id) inLaws.add(partner);
+    }
+    for (const partner of getPartners(person, data)) {
+        if (!partner.isPlaceholder) continue;
+        for (const parent of getParents(partner, data)) if (parent.id !== person.id) inLaws.add(parent);
+    }
+    return [...inLaws];
+}
+
 // ==================== MATCHING ALGORITHM ====================
 
 /**
@@ -332,6 +534,49 @@ interface MatchCandidate {
     reasons: MatchReason[];
 }
 
+/** A pair's score; `cap` bounds it with any bonus added later (only offered, never auto-confirmed). */
+interface ScoreResult {
+    score: number;
+    reasons: MatchReason[];
+    cap?: number;
+    /** A shared strong id the names, sex and birth years agree with: the same person. */
+    idConfirmed?: boolean;
+}
+
+/** A strong id both files give the person (`_UID`, `_FSFTID`…) that the rest agrees with: the same person. */
+const ID_MATCH_SCORE = 100;
+/** A shared strong id the rest does not agree with: at least a candidate to look at, nothing more. */
+const ID_CANDIDATE_SCORE = 60;
+/** The most two birth (else baptism) years may differ for a shared strong id to confirm a match. */
+const ID_MAX_YEAR_GAP = 3;
+/** The same xref or RIN in files of one program: a contribution to a name match. */
+const WEAK_ID_BONUS = 25;
+
+/** The highest score of a match that is only offered (below the auto-confirm bar). */
+function offerOnlyCap(): number {
+    return AUTO_CONFIRM_SCORE - 1;
+}
+
+/** The year a person was born, else baptized; null when neither is known. */
+function birthOrBaptismYear(person: Person): number | null {
+    const born = yearOf(person.birthDate);
+    if (born !== null) return born;
+    const baptism = person.events?.find(e => e.type === 'baptism' && e.date);
+    return baptism ? yearOf(baptism.date) : null;
+}
+
+/** A shared strong id that is only a hint: offered with its reason, below the auto-confirm bar. */
+function idCandidate(score: number, reasons: MatchReason[]): ScoreResult {
+    const cap = offerOnlyCap();
+    const out: MatchReason[] = reasons.includes('id') ? [...reasons] : ['id', ...reasons];
+    return { score: Math.min(Math.max(score, ID_CANDIDATE_SCORE), cap), reasons: out, cap };
+}
+
+/** A base score plus a relationship bonus, within 100 and the base's cap. */
+function withBonus(base: ScoreResult, bonus: number): number {
+    return Math.min(base.score + bonus, base.cap ?? 100);
+}
+
 /**
  * Find matches between incoming persons and existing persons
  * Uses multiple strategies for smart matching
@@ -340,12 +585,138 @@ export function findMatches(
     existingData: StromData,
     incomingData: StromData
 ): PersonMatch[] {
+    return inMatchPass([existingData, incomingData], () => {
+        const steps = findMatchesSteps(existingData, incomingData, { done: 0 });
+        for (;;) {
+            const step = steps.next();
+            if (step.done) return step.value;
+        }
+    });
+}
+
+/** How far a matching run is: work units done (each incoming person with a name counts twice, see findMatchesAsync). */
+interface MatchProgress {
+    done: number;
+}
+
+/** Options of findMatchesAsync. */
+export interface FindMatchesAsyncOptions {
+    /** Called between the parts: `done` of `total` work units (each incoming person with a name twice: the scored pass and the relaxed one). */
+    onProgress?: (done: number, total: number) => void;
+    /** Stops the run: the promise rejects with an AbortError, nothing of the caller changes. */
+    signal?: AbortSignal;
+    /** The most incoming persons compared in one part (a part also ends after about 40 ms). */
+    chunk?: number;
+}
+
+/** A part of an asynchronous matching run ends after this long, so the window keeps answering. */
+const MATCH_SLICE_MS = 40;
+
+function abortError(): Error {
+    try {
+        return new DOMException('The comparison was stopped', 'AbortError');
+    } catch {
+        const e = new Error('The comparison was stopped');
+        e.name = 'AbortError';
+        return e;
+    }
+}
+
+/**
+ * findMatches in parts (spec 134 K3.5): the same result, with the event loop
+ * free between the parts (a 10 000-person tree no longer freezes the window).
+ * `onProgress` reports work units; `signal` stops it (AbortError). The trees
+ * must not change while it runs.
+ */
+export async function findMatchesAsync(
+    existingData: StromData,
+    incomingData: StromData,
+    options: FindMatchesAsyncOptions = {}
+): Promise<PersonMatch[]> {
+    const { onProgress, signal, chunk = 250 } = options;
+    const total = 2 * Object.values(incomingData.persons).filter(p => !p.isPlaceholder).length;
+    const progress: MatchProgress = { done: 0 };
+    const pass = newMatchPass();
+    const trees = [existingData, incomingData];
+    const steps = findMatchesSteps(existingData, incomingData, progress);
+    try {
+        for (;;) {
+            if (signal?.aborted) throw abortError();
+            const started = Date.now();
+            const result = runInPass(pass, trees, () => {
+                for (let i = 0; i < Math.max(1, chunk); i++) {
+                    const step = steps.next();
+                    if (step.done) return step;
+                    if (Date.now() - started >= MATCH_SLICE_MS) break;
+                }
+                return null;
+            });
+            if (result) {
+                onProgress?.(total, total);
+                return result.value;
+            }
+            onProgress?.(Math.min(progress.done, total), total);
+            await new Promise<void>(resolve => setTimeout(resolve, 0));
+        }
+    } finally {
+        steps.return([]);
+    }
+}
+
+/**
+ * The pairs findMatches gives for two trees do not depend on any decision,
+ * so the comparison of a merge (step 1's, in parts) serves the later
+ * recalculations of the same merge (K3.3): a decision on a 10 000-person tree
+ * recalculates its undecided pairs without matching the trees again. Kept per
+ * merge state while it stands over the same two trees of the same size;
+ * handed out as copies (a pair's differences take answers).
+ */
+const matchMemo = new WeakMap<MergeState, { existing: StromData; incoming: StromData; size: string; matches: PersonMatch[] }>();
+
+function treesSize(existingData: StromData, incomingData: StromData): string {
+    const n = (d: StromData): string => `${Object.keys(d.persons).length}/${Object.keys(d.partnerships).length}`;
+    return `${n(existingData)}|${n(incomingData)}`;
+}
+
+function copyMatch(m: PersonMatch): PersonMatch {
+    return { ...m, reasons: [...m.reasons], conflicts: m.conflicts.map(c => ({ ...c })) };
+}
+
+/** The pairs of the merge's two trees, from its comparison when it stands over the same trees. */
+function matchesOf(state: MergeState): PersonMatch[] {
+    const memo = matchMemo.get(state);
+    if (memo && memo.existing === state.existingData && memo.incoming === state.incomingData
+        && memo.size === treesSize(state.existingData, state.incomingData)) {
+        return memo.matches.map(copyMatch);
+    }
+    const found = findMatches(state.existingData, state.incomingData);
+    rememberMatches(state, found);
+    return found;
+}
+
+function rememberMatches(state: MergeState, found: readonly PersonMatch[]): void {
+    matchMemo.set(state, {
+        existing: state.existingData, incoming: state.incomingData,
+        size: treesSize(state.existingData, state.incomingData), matches: found.map(copyMatch),
+    });
+}
+
+/** findMatches as steps: a step after each incoming person of the two scoring passes (the work of a pass runs in its caller's match pass). */
+function* findMatchesSteps(
+    existingData: StromData,
+    incomingData: StromData,
+    progress: MatchProgress
+): Generator<void, PersonMatch[], void> {
     const matches: PersonMatch[] = [];
     const usedExisting = new Set<PersonId>();
     const usedIncoming = new Set<PersonId>();
 
+    // Phase 0: the people an earlier merge of the same source brought or
+    // joined are those people again (K1.5), whatever their details score.
+    matches.push(...matchMergedBefore(existingData, incomingData, usedExisting, usedIncoming));
+
     // Phase 1: Find direct matches (high confidence first)
-    const directMatches = findDirectMatches(existingData, incomingData, usedExisting, usedIncoming);
+    const directMatches = yield* findDirectMatches(existingData, incomingData, usedExisting, usedIncoming, progress);
     matches.push(...directMatches);
 
     // Phase 2: Propagate from confirmed matches (partner/family suggestions).
@@ -364,6 +735,20 @@ export function findMatches(
         seeds = propagatedMatches;
     }
 
+    // Phase 2a: a person the name scores leave out (no surname, no dates — a
+    // tree loaded before files' ids were kept has nothing else to pair by)
+    // is the one of the same name related the same way to a matched person.
+    const sameNameBlocked = new Set<PersonId>();
+    let sameNameSeeds = matches;
+    for (let round = 0; round < maxRounds; round++) {
+        const found = matchSameNamedRelatives(
+            existingData, incomingData, sameNameSeeds, usedExisting, usedIncoming, sameNameBlocked, matches
+        );
+        if (found.length === 0) break;
+        matches.push(...found);
+        sameNameSeeds = found;
+    }
+
     // Phase 2b: persons whose given name is unknown ('?' or empty) have no
     // name to match by. One is proposed through a matched relative instead —
     // always for review, and it seeds only further persons of unknown name.
@@ -371,16 +756,34 @@ export function findMatches(
     let unknownSeeds = matches;
     for (let round = 0; round < maxRounds; round++) {
         const found = matchUnknownNamedRelatives(
-            existingData, incomingData, unknownSeeds, usedExisting, usedIncoming, unknownBlocked
+            existingData, incomingData, unknownSeeds, usedExisting, usedIncoming, unknownBlocked, matches
         );
         if (found.length === 0) break;
         matches.push(...found);
         unknownSeeds = found;
     }
 
+    // Phase 2c: the "?" a file's family of one named parent got for the other
+    // parent pairs with the "?" of that very family record in the tree.
+    matches.push(...matchFamilyRecordStandIns(existingData, incomingData, matches, usedExisting, usedIncoming));
+
+    // Phase 2d (spec 134 K10.6): the partner of a joined person whose shared
+    // children are joined too is the tree's partner of those children, even
+    // under another surname (birth × after marriage) — offered, never joined
+    // by this alone. A weaker pair without that evidence gives way (its
+    // persons are free again for Phase 3); a pair found here seeds the
+    // propagation again.
+    const joined = new Map<PersonId, PersonId>();
+    for (const m of matches) if (m.score >= AUTO_CONFIRM_SCORE) joined.set(m.incomingId, m.existingId);
+    let familySeeds = applySharedChildrenSpouses(existingData, incomingData, joined, matches, usedExisting, usedIncoming, mayGiveWay);
+    for (let round = 0; round < maxRounds && familySeeds.length; round++) {
+        familySeeds = propagateFromMatches(existingData, incomingData, familySeeds, usedExisting, usedIncoming);
+        matches.push(...familySeeds);
+    }
+
     // Phase 3: Find remaining matches with lower threshold
-    const remainingMatches = findRemainingMatches(
-        existingData, incomingData, usedExisting, usedIncoming
+    const remainingMatches = yield* findRemainingMatches(
+        existingData, incomingData, usedExisting, usedIncoming, progress
     );
     matches.push(...remainingMatches);
 
@@ -396,25 +799,185 @@ export function findMatches(
 }
 
 /**
- * Phase 1: Find direct matches using multiple strategies
+ * A family record of a file names one parent; the import stands a "?" in for
+ * the other (no ids: the file has no record of it). Merging the same file
+ * again, that "?" is the "?" the tree has in the same family record (same
+ * program, same xref) of the person the named parent merged into.
  */
-function findDirectMatches(
+function matchFamilyRecordStandIns(
     existingData: StromData,
     incomingData: StromData,
+    matches: readonly PersonMatch[],
     usedExisting: Set<PersonId>,
     usedIncoming: Set<PersonId>
 ): PersonMatch[] {
+    const target = new Map<PersonId, PersonId>();
+    for (const m of matches) if (m.score >= AUTO_CONFIRM_SCORE) target.set(m.incomingId, m.existingId);
+    const standIn = (p: Person | undefined): p is Person => !!p?.isPlaceholder && !p.originalIds?.length;
+    const found: PersonMatch[] = [];
+    for (const incomingUnion of Object.values(incomingData.partnerships)) {
+        if (!incomingUnion.originalIds?.length) continue;
+        for (const [named, other] of [[incomingUnion.person1Id, incomingUnion.person2Id], [incomingUnion.person2Id, incomingUnion.person1Id]]) {
+            const incoming = incomingData.persons[other];
+            const existingNamed = target.get(named);
+            if (!existingNamed || !standIn(incoming) || usedIncoming.has(incoming.id)) continue;
+            const existingUnion = (existingData.persons[existingNamed]?.partnerships ?? [])
+                .map(id => existingData.partnerships[id])
+                .find(u => !!u && sameFileRecord(u, incomingUnion, existingData, incomingData));
+            if (!existingUnion) continue;
+            const existingOther = existingUnion.person1Id === existingNamed ? existingUnion.person2Id : existingUnion.person1Id;
+            const existing = existingData.persons[existingOther];
+            if (!standIn(existing) || usedExisting.has(existing.id) || !gendersCompatible(existing.gender, incoming.gender)) continue;
+            found.push({
+                existingId: existing.id,
+                incomingId: incoming.id,
+                confidence: scoreToConfidence(ID_MATCH_SCORE),
+                reasons: ['id'],
+                score: ID_MATCH_SCORE,
+                existingPerson: existing,
+                incomingPerson: incoming,
+                conflicts: detectConflicts(existing, incoming)
+            });
+            usedExisting.add(existing.id);
+            usedIncoming.add(incoming.id);
+        }
+    }
+    return found;
+}
+
+/**
+ * Phase 1: Find direct matches using multiple strategies
+ */
+/** A person an earlier merge of the same source brought or joined (Phase 0). */
+const MERGED_BEFORE_SCORE = 100;
+
+/**
+ * Phase 0 (spec 134 K1.5, K0.7): the people an earlier merge of the same
+ * source brought into the tree or joined with its people. The tree's merge
+ * records name the source's id of each (MergeRecord.joined, .from; an added
+ * person without an entry kept its id): the incoming person of that id is
+ * the tree's person again — a name alone, or a pair added as new after
+ * step 2, would otherwise be offered to decide once more, and adding it as
+ * new would duplicate it. A file read again gives its people new ids: there
+ * the record's people pair by the record of the file they came from
+ * (program + xref) when the file is the same (its import's SHA-256 is the
+ * record's fingerprint). Only while both persons are there (an undone merge,
+ * a person removed since: no pair), the sex and the "?" agree; the latest
+ * merge first, each person pairs once.
+ */
+function matchMergedBefore(
+    existingData: StromData,
+    incomingData: StromData,
+    usedExisting: Set<PersonId>,
+    usedIncoming: Set<PersonId>,
+): PersonMatch[] {
+    const records = (existingData.merges ?? []).filter(r => r.state !== 'undone')
+        .sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
+    if (records.length === 0) return [];
+    const out: PersonMatch[] = [];
+    const pair = (treeId: PersonId, incomingId: PersonId): void => {
+        if (usedExisting.has(treeId) || usedIncoming.has(incomingId)) return;
+        const existing = existingData.persons[treeId];
+        const incoming = incomingData.persons[incomingId];
+        if (!existing || !incoming || !!existing.isPlaceholder !== !!incoming.isPlaceholder) return;
+        if (!gendersCompatible(existing.gender, incoming.gender)) return;
+        out.push({
+            existingId: treeId,
+            incomingId,
+            confidence: scoreToConfidence(MERGED_BEFORE_SCORE),
+            reasons: ['merged_before'],
+            score: MERGED_BEFORE_SCORE,
+            existingPerson: existing,
+            incomingPerson: incoming,
+            conflicts: detectConflicts(existing, incoming),
+        });
+        usedExisting.add(treeId);
+        usedIncoming.add(incomingId);
+    };
+    const shas = new Set((incomingData.imports ?? []).map(r => r.sha).filter((sha): sha is string => !!sha));
+    let incomingKeys: Array<[PersonId, Set<string>]> | null = null;
+    for (const record of records) {
+        for (const [treeId, sourceId] of record.joined) pair(treeId, sourceId);
+        for (const treeId of record.added) pair(treeId, (record.from?.[treeId] ?? treeId) as PersonId);
+        if (!record.source.fingerprint || !shas.has(record.source.fingerprint)) continue;
+        const byKey = new Map<string, PersonId>();
+        for (const treeId of [...record.added, ...record.joined.map(([id]) => id)]) {
+            const person = existingData.persons[treeId];
+            if (!person || usedExisting.has(treeId)) continue;
+            for (const key of fileRecordKeys(person, existingData)) if (!byKey.has(key)) byKey.set(key, treeId);
+        }
+        if (byKey.size === 0) continue;
+        incomingKeys ??= Object.values(incomingData.persons).map(p => [p.id, fileRecordKeys(p, incomingData)]);
+        for (const [incomingId, keys] of incomingKeys) {
+            if (usedIncoming.has(incomingId)) continue;
+            for (const key of keys) {
+                const treeId = byKey.get(key);
+                if (treeId && !usedExisting.has(treeId)) { pair(treeId, incomingId); break; }
+            }
+        }
+    }
+    return out;
+}
+
+function* findDirectMatches(
+    existingData: StromData,
+    incomingData: StromData,
+    usedExisting: Set<PersonId>,
+    usedIncoming: Set<PersonId>,
+    progress: MatchProgress
+): Generator<void, PersonMatch[], void> {
     const matches: PersonMatch[] = [];
 
+    // A strong id both files give a person decides first: a name match of
+    // another incoming person must not take the existing person it names.
+    // A nameless record of the file (a MyHeritage spouse known by its ids alone,
+    // read as a "?") pairs only with such a record of the same id: the same
+    // file merged again, its couples then are the same couples (P-c, spec 066).
+    // Only the tree's persons sharing a strong id with the record can pass the
+    // id check below: the index finds them, in the tree's order.
+    // An id more persons of the tree have pairs none of them here (only offered below).
+    // Persons of the file sharing an id: the first in the file's order the
+    // id confirms takes the person, the others cannot take it again.
+    const { persons: existingPersons, index: idIndex } = strongIdsOf(existingData);
+    const incomingPersons = Object.values(incomingData.persons);
+    for (const incoming of incomingPersons) {
+        if (!incoming.originalIds?.length) continue;
+        if (usedIncoming.has(incoming.id)) continue;
+        if (idNamesSeveral(incoming, existingData, incomingData)) continue;
+        for (const at of idIndex.sharing(incoming, incomingData)) {
+            const existing = existingPersons[at];
+            if (!!existing.isPlaceholder !== !!incoming.isPlaceholder || usedExisting.has(existing.id)) continue;
+            if (!gendersCompatible(existing.gender, incoming.gender)) continue;
+            if (!idEvidence(existing, incoming, existingData, incomingData).same) continue;
+            // (No name to compare for a nameless one: its strong id is all the file says of it.)
+            if (!incoming.isPlaceholder && !calculateMatchScore(existing, incoming, existingData, incomingData).idConfirmed) continue;
+            matches.push({
+                existingId: existing.id,
+                incomingId: incoming.id,
+                confidence: scoreToConfidence(ID_MATCH_SCORE),
+                reasons: ['id'],
+                score: ID_MATCH_SCORE,
+                existingPerson: existing,
+                incomingPerson: incoming,
+                conflicts: detectConflicts(existing, incoming)
+            });
+            usedExisting.add(existing.id);
+            usedIncoming.add(incoming.id);
+            break;
+        }
+    }
+
     // Process each incoming person
-    for (const incoming of Object.values(incomingData.persons)) {
+    for (const incoming of incomingPersons) {
         if (incoming.isPlaceholder) continue;
+        progress.done++;
+        yield;
         if (usedIncoming.has(incoming.id)) continue;
 
         const candidates: MatchCandidate[] = [];
 
         // Find potential candidates
-        for (const existing of Object.values(existingData.persons)) {
+        for (const existing of existingPersons) {
             if (existing.isPlaceholder) continue;
             if (usedExisting.has(existing.id)) continue;
 
@@ -499,7 +1062,7 @@ function propagateFromMatches(
 
                 // Add bonus for being partner of matched person
                 const partnerBonus = 20;
-                const totalScore = Math.min(baseResult.score + partnerBonus, 100);
+                const totalScore = withBonus(baseResult, partnerBonus);
 
                 // Accept with lower threshold due to relationship context
                 if (totalScore >= 30 || baseResult.score >= 25) {
@@ -546,7 +1109,7 @@ function propagateFromMatches(
 
                 // Add bonus for being child of matched person
                 const childBonus = 15;
-                const totalScore = Math.min(baseResult.score + childBonus, 100);
+                const totalScore = withBonus(baseResult, childBonus);
 
                 if (totalScore >= 30 || baseResult.score >= 25) {
                     const confidence = scoreToConfidence(totalScore);
@@ -595,7 +1158,7 @@ function propagateFromMatches(
 
                 // Add bonus for being parent of matched person
                 const parentBonus = 15;
-                const totalScore = Math.min(baseResult.score + parentBonus, 100);
+                const totalScore = withBonus(baseResult, parentBonus);
 
                 if (totalScore >= 30 || baseResult.score >= 25) {
                     const confidence = scoreToConfidence(totalScore);
@@ -627,16 +1190,304 @@ function propagateFromMatches(
     return propagated;
 }
 
+/**
+ * The least score of a partner offered through shared joined children
+ * (spec 134 K10.6): 'medium', in Maybe the same; never above the
+ * auto-confirm bar (a person decides).
+ */
+const SHARED_CHILDREN_SPOUSE_SCORE = 60;
+/** What shared joined children add to the pair's own score. */
+const SHARED_CHILDREN_BONUS = 20;
+
+/** A pair of a weaker kind than shared joined children: it gives way to them (Phase 2d). */
+function mayGiveWay(m: PersonMatch): boolean {
+    return m.score < AUTO_CONFIRM_SCORE && !m.reasons.includes('id') && !m.reasons.includes('merged_before')
+        && !m.reasons.includes('partner_shared_children') && !m.reasons.includes('manual');
+}
+
+/**
+ * The surname one of a couple carries is the other's (Modřínová of a
+ * Modřín): the surname after marriage, whatever field holds it.
+ */
+function surnameOfPartner(person: Person, partner: Person, data: StromData): boolean {
+    const own = [person.lastName, person.marriedSurname ?? ''].filter(Boolean);
+    return !!partner.lastName && own.some(s => sameSurnameIn(s, partner.lastName, data) || normalizeName(s) === normalizeName(partner.lastName));
+}
+
+/** A tree's person and an import's person a K10.6 pairing proposes, with the number of shared joined children. */
+interface SharedChildrenSpouse {
+    existing: Person;
+    incoming: Person;
+    children: number;
+}
+
+/**
+ * The partners the shared children of joined persons name (spec 134 K10.6).
+ * For every joined person of the import, each of their children that is
+ * joined to a child of the joined counterpart names the child's other parent
+ * on both sides: the import's parent and the tree's. An import's person
+ * named so is proposed with the tree's person the most such children name
+ * (a tie between two of the tree: none), when neither is joined already,
+ * neither is a "?", their sex may be the same and their given names agree
+ * (one of the given names the same, or one given name the start of the
+ * other: an initial or a short form). A given name agreeing only as a start
+ * also needs the surnames to agree: alike, or one of them the surname of the
+ * person's partner there (the surname after marriage against the birth one).
+ * A person of the tree proposed for two of the import: the one with more
+ * children, a tie: none. Only the partners of joined persons are visited.
+ */
+function sharedChildrenSpouses(
+    existingData: StromData,
+    incomingData: StromData,
+    joined: ReadonlyMap<PersonId, PersonId>
+): SharedChildrenSpouse[] {
+    const joinedTargets = new Set(joined.values());
+    const named = new Map<PersonId, Map<PersonId, number>>();
+    /** The import's partner of each proposed person, for the surname check (one joined parent the pair shares). */
+    const partnersOf = new Map<string, [Person, Person]>();
+    for (const [incomingId, existingId] of joined) {
+        const incomingParent = incomingData.persons[incomingId];
+        const existingParent = existingData.persons[existingId];
+        if (!incomingParent || !existingParent) continue;
+        for (const childId of incomingParent.childIds) {
+            const existingChildId = joined.get(childId);
+            const child = incomingData.persons[childId];
+            const existingChild = existingChildId ? existingData.persons[existingChildId] : undefined;
+            if (!child || !existingChild || !existingChild.parentIds.includes(existingParent.id)) continue;
+            const incomingOthers = child.parentIds.filter(id => id !== incomingId);
+            const existingOthers = existingChild.parentIds.filter(id => id !== existingParent.id);
+            if (incomingOthers.length !== 1 || existingOthers.length !== 1) continue;
+            const [incomingOther] = incomingOthers;
+            const [existingOther] = existingOthers;
+            if (joined.has(incomingOther) || joinedTargets.has(existingOther)) continue;
+            let counts = named.get(incomingOther);
+            if (!counts) named.set(incomingOther, counts = new Map());
+            counts.set(existingOther, (counts.get(existingOther) ?? 0) + 1);
+            partnersOf.set(`${incomingOther}\u0000${existingOther}`, [incomingParent, existingParent]);
+        }
+    }
+    const proposals: SharedChildrenSpouse[] = [];
+    for (const [incomingId, counts] of named) {
+        let best: PersonId | null = null;
+        let bestCount = 0;
+        let tie = false;
+        for (const [existingId, n] of counts) {
+            if (n > bestCount) { best = existingId; bestCount = n; tie = false; }
+            else if (n === bestCount) tie = true;
+        }
+        if (!best || tie) continue;
+        const incoming = incomingData.persons[incomingId];
+        const existing = existingData.persons[best];
+        if (!incoming || !existing || incoming.isPlaceholder || existing.isPlaceholder) continue;
+        if (!gendersCompatible(existing.gender, incoming.gender)) continue;
+        const given = firstNamesMatch(existing.firstName, incoming.firstName);
+        if (!given.exact && !given.firstWord && !given.anyWord) {
+            if (!given.prefix) continue;
+            const [incomingPartner, existingPartner] = partnersOf.get(`${incomingId}\u0000${best}`)!;
+            const surnamesAgree = bestLastNameMatch(existing, incoming, existingData, incomingData).similar
+                || surnameOfPartner(existing, existingPartner, existingData)
+                || surnameOfPartner(incoming, incomingPartner, incomingData);
+            if (!surnamesAgree) continue;
+        }
+        proposals.push({ existing, incoming, children: bestCount });
+    }
+    // One person of the tree for one person of the import.
+    const byExisting = new Map<PersonId, SharedChildrenSpouse[]>();
+    for (const p of proposals) {
+        const list = byExisting.get(p.existing.id);
+        if (list) list.push(p); else byExisting.set(p.existing.id, [p]);
+    }
+    const out: SharedChildrenSpouse[] = [];
+    for (const list of byExisting.values()) {
+        list.sort((a, b) => b.children - a.children);
+        if (list.length > 1 && list[0].children === list[1].children) continue;
+        out.push(list[0]);
+    }
+    return out;
+}
+
+/**
+ * Phase 2d (spec 134 K10.6): the pairs sharedChildrenSpouses proposes, put
+ * into `matches`. A pair already there gets the reason in front and at least
+ * the offer's score (below the auto-confirm bar). Otherwise a pair of either
+ * person that `mayGiveWay` lets go leaves `matches` (its other person is free
+ * again); a pair it does not let go keeps the proposal out. Returns the new
+ * pairs.
+ */
+function applySharedChildrenSpouses(
+    existingData: StromData,
+    incomingData: StromData,
+    joined: ReadonlyMap<PersonId, PersonId>,
+    matches: PersonMatch[],
+    usedExisting: Set<PersonId>,
+    usedIncoming: Set<PersonId>,
+    giveWay: (m: PersonMatch) => boolean
+): PersonMatch[] {
+    const proposals = sharedChildrenSpouses(existingData, incomingData, joined);
+    if (proposals.length === 0) return [];
+    const added: PersonMatch[] = [];
+    for (const { existing, incoming } of proposals) {
+        const ofIncoming = matches.find(m => m.incomingId === incoming.id);
+        const ofExisting = matches.find(m => m.existingId === existing.id);
+        if (ofIncoming && ofIncoming === ofExisting) {
+            if (ofIncoming.score >= AUTO_CONFIRM_SCORE || !giveWay(ofIncoming)) continue;
+            ofIncoming.reasons = ['partner_shared_children', ...ofIncoming.reasons.filter(r => r !== 'partner_of_matched')];
+            ofIncoming.score = Math.min(Math.max(ofIncoming.score, SHARED_CHILDREN_SPOUSE_SCORE), offerOnlyCap());
+            ofIncoming.confidence = scoreToConfidence(ofIncoming.score);
+            continue;
+        }
+        if ((ofIncoming && !giveWay(ofIncoming)) || (ofExisting && !giveWay(ofExisting))) continue;
+        if (!ofIncoming && usedIncoming.has(incoming.id)) continue;
+        if (!ofExisting && usedExisting.has(existing.id)) continue;
+        for (const m of [ofIncoming, ofExisting]) {
+            if (!m) continue;
+            matches.splice(matches.indexOf(m), 1);
+            usedIncoming.delete(m.incomingId);
+            usedExisting.delete(m.existingId);
+        }
+        const base = calculateMatchScore(existing, incoming, existingData, incomingData);
+        const score = Math.min(Math.max(base.score + SHARED_CHILDREN_BONUS, SHARED_CHILDREN_SPOUSE_SCORE), offerOnlyCap());
+        const match: PersonMatch = {
+            existingId: existing.id,
+            incomingId: incoming.id,
+            confidence: scoreToConfidence(score),
+            reasons: ['partner_shared_children', ...base.reasons.filter(r => r !== 'partner_of_matched')],
+            score,
+            existingPerson: existing,
+            incomingPerson: incoming,
+            conflicts: detectConflicts(existing, incoming)
+        };
+        matches.push(match);
+        added.push(match);
+        usedExisting.add(existing.id);
+        usedIncoming.add(incoming.id);
+    }
+    return added;
+}
+
+/**
+ * The score of a match found through a relative of a person of the same name
+ * whom the name scores left out: for review (below the auto-confirm bar),
+ * above a match of unknown given name.
+ */
+const SAME_NAME_RELATIVE_SCORE = 50;
+
+/**
+ * Phase 2a: a person the name scores leave out — a given name alone ("Henry",
+ * no surname) and no dates, so a tree loaded before files' ids were kept
+ * (3.25.0) has nothing to pair the same file's record with — is the person in
+ * the tree of the same given name and surname (both empty too) who stands in
+ * the same relation (partner, child, parent, a sibling through a parent of
+ * no name, or an in-law through a spouse or child of no name) to the matched
+ * counterpart of a matched relative, when that relative has exactly one such
+ * person on each side. Their sex may not differ, their birth and death dates may not
+ * conflict, and every matched relative of the incoming person must be the
+ * same relative of the tree's person. Anything ambiguous on any path (two
+ * sons of one name, two seeds proposing different persons, one tree person
+ * proposed for two) leaves the person unmatched; `blocked` remembers that
+ * across rounds. Always 'medium', for review; a match found here seeds this
+ * phase again.
+ */
+function matchSameNamedRelatives(
+    existingData: StromData,
+    incomingData: StromData,
+    seeds: PersonMatch[],
+    usedExisting: Set<PersonId>,
+    usedIncoming: Set<PersonId>,
+    blocked: Set<PersonId>,
+    matched: readonly PersonMatch[] = seeds
+): PersonMatch[] {
+    const matchedTo = new Map<PersonId, PersonId>(matched.map(m => [m.incomingId, m.existingId] as const));
+    const nameKey = (p: Person): string | null => {
+        const first = normalizeName(p.firstName);
+        return first ? `${first}|${normalizeName(p.lastName)}` : null;
+    };
+    const candidate = (p: Person, used: Set<PersonId>): boolean => !p.isPlaceholder && !used.has(p.id) && nameKey(p) !== null;
+    const compatible = (existing: Person, incoming: Person): boolean =>
+        gendersCompatible(existing.gender, incoming.gender)
+        && compareEventDates(existing.birthDate, incoming.birthDate) !== 'conflict'
+        && compareEventDates(existing.deathDate, incoming.deathDate) !== 'conflict';
+    /** Every matched relative of the incoming person is the tree person's relative of the same kind. */
+    const consistent = (existing: Person, incoming: Person): boolean => UNKNOWN_NAME_RELATIONS.every(({ relatives }) => {
+        const theirs = new Set(relatives(existing, existingData).map(p => p.id));
+        return relatives(incoming, incomingData).every(r => {
+            const to = matchedTo.get(r.id);
+            return to === undefined || theirs.has(to);
+        });
+    });
+
+    const proposals = new Map<PersonId, { existing: Person; incoming: Person; reason: MatchReason }>();
+    for (const seed of seeds) {
+        for (const relation of UNKNOWN_NAME_RELATIONS) {
+            const incomingRelatives = relation.relatives(seed.incomingPerson, incomingData).filter(p => candidate(p, usedIncoming));
+            if (incomingRelatives.length === 0) continue;
+            const existingRelatives = relation.relatives(seed.existingPerson, existingData).filter(p => candidate(p, usedExisting));
+            for (const incoming of incomingRelatives) {
+                if (blocked.has(incoming.id)) continue;
+                const key = nameKey(incoming);
+                const twins = incomingRelatives.filter(p => nameKey(p) === key);
+                const named = existingRelatives.filter(p => nameKey(p) === key);
+                const existing = named.length === 1 && twins.length === 1 ? named[0] : undefined;
+                const earlier = proposals.get(incoming.id);
+                if (!existing || !compatible(existing, incoming) || !consistent(existing, incoming)
+                    || (earlier && earlier.existing.id !== existing.id)) {
+                    // No one of that name here: other seeds may still find the person.
+                    if (named.length === 0 && twins.length === 1 && !earlier) continue;
+                    blocked.add(incoming.id);
+                    proposals.delete(incoming.id);
+                    continue;
+                }
+                if (!earlier) proposals.set(incoming.id, { existing, incoming, reason: relation.reason });
+            }
+        }
+    }
+
+    const proposedFor = new Map<PersonId, number>();
+    for (const { existing } of proposals.values()) proposedFor.set(existing.id, (proposedFor.get(existing.id) ?? 0) + 1);
+    const found: PersonMatch[] = [];
+    for (const { existing, incoming, reason } of proposals.values()) {
+        if (proposedFor.get(existing.id)! > 1) {
+            blocked.add(incoming.id);
+            continue;
+        }
+        found.push({
+            existingId: existing.id,
+            incomingId: incoming.id,
+            confidence: 'medium',
+            reasons: ['name_similarity_relationships', reason],
+            score: SAME_NAME_RELATIVE_SCORE,
+            existingPerson: existing,
+            incomingPerson: incoming,
+            conflicts: detectConflicts(existing, incoming)
+        });
+        usedExisting.add(existing.id);
+        usedIncoming.add(incoming.id);
+    }
+    return found;
+}
+
 /** A person whose given name is unknown: '?', empty or punctuation only. */
 function hasUnknownGivenName(person: Person): boolean {
     return normalizeName(person.firstName) === '';
 }
 
 /**
- * The score of a match found through a relative of a person of unknown given
- * name: below the auto-confirm bar, so the wizard always asks for a look.
+ * Two records the file knows by the surname alone (a MyHeritage spouse
+ * written `/Novák/`): their names agree as far as they go, so a strong id
+ * they share can confirm them (the same file merged again).
  */
-const UNKNOWN_NAME_MATCH_SCORE = AUTO_CONFIRM_SCORE - 5;
+function sameSurnameOnly(existing: Person, incoming: Person, surnameSimilarity: number): boolean {
+    return hasUnknownGivenName(existing) && hasUnknownGivenName(incoming)
+        && normalizeName(existing.lastName) !== '' && surnameSimilarity >= 0.95;
+}
+
+/**
+ * The score of a match found through a relative of a person of unknown given
+ * name: below the auto-confirm bar, so the wizard always asks for a look, and
+ * below the 50 a name match with its context usually reaches, so it sorts
+ * after those.
+ */
+const UNKNOWN_NAME_MATCH_SCORE = 45;
 
 /** The relations a person of unknown given name is paired through. */
 const UNKNOWN_NAME_RELATIONS: Array<{
@@ -646,17 +1497,26 @@ const UNKNOWN_NAME_RELATIONS: Array<{
     { relatives: getPartners, reason: 'partner_of_matched' },
     { relatives: getChildren, reason: 'child_of_matched' },
     { relatives: getParents, reason: 'parent_of_matched' },
+    { relatives: getSiblingsThroughStandIns, reason: 'sibling_of_matched' },
+    { relatives: getInLawsThroughStandIns, reason: 'in_law_of_matched' },
 ];
 
 /**
  * Phase 2b: a person of unknown given name ("1 NAME /Nováková/" — MyHeritage
  * writes a wife known only by her surname this way) is the person in the tree
- * who stands in the same relation (partner, child or parent) to the matched
- * counterpart of a matched relative, when there is exactly one such person in
+ * who stands in the same relation (partner, child, parent, a sibling through
+ * a parent of no name, or an in-law through a spouse or child of no name) to
+ * the matched counterpart of a matched relative, when there is exactly one such person in
  * the tree of the same sex and surname (birth or after marriage) with an
  * unknown given name, no conflicting dates, and exactly one such person on the
  * incoming side too. Anything ambiguous on any path, or a tree person already
  * taken, leaves the person unmatched (`blocked` remembers that across rounds).
+ *
+ * Siblings nothing tells apart (`1 NAME /Legge/` four times in one family,
+ * nothing else): as many in the tree as in the file, each of them the same
+ * as each on the other side, pair by their place among the parent's children
+ * when their matched parents are the same (the same file merged again, or
+ * one more of its program). Without that, they stay unmatched.
  *
  * Such a match is always 'medium' with a score below AUTO_CONFIRM_SCORE: a
  * surname alone never confirms itself. Every match found by name or by
@@ -671,9 +1531,31 @@ function matchUnknownNamedRelatives(
     seeds: PersonMatch[],
     usedExisting: Set<PersonId>,
     usedIncoming: Set<PersonId>,
-    blocked: Set<PersonId>
+    blocked: Set<PersonId>,
+    matched: readonly PersonMatch[] = seeds
 ): PersonMatch[] {
     const proposals = new Map<PersonId, { existing: Person; incoming: Person; reason: MatchReason }>();
+    const matchedTo = new Map<PersonId, PersonId>(matched.map(m => [m.incomingId, m.existingId] as const));
+    /** The incoming child's parents (but a "?") are the existing child's, through the matches so far. */
+    const sameParents = (existing: Person, incoming: Person): boolean => {
+        const named = (ids: readonly PersonId[], data: StromData): PersonId[] =>
+            ids.filter(id => !!data.persons[id] && !data.persons[id].isPlaceholder);
+        const theirs = named(existing.parentIds, existingData);
+        const ours = named(incoming.parentIds, incomingData);
+        return ours.length > 0 && ours.length === theirs.length && ours.every(id => theirs.includes(matchedTo.get(id) as PersonId));
+    };
+    /**
+     * The existing sibling an incoming one is by place among the parent's children, when
+     * `candidates` (≥ 2) and the incoming ones like them are as many, none told apart.
+     */
+    const byPlace = (incoming: Person, candidates: Person[], incomingRelatives: Person[]): Person | undefined => {
+        if (candidates.length < 2) return undefined;
+        const twins = incomingRelatives.filter(i => samePerson(candidates[0], i));
+        if (twins.length !== candidates.length || !twins.includes(incoming)) return undefined;
+        if (!twins.every(t => candidates.every(c => samePerson(c, t)))) return undefined;
+        if (!twins.every((t, k) => sameParents(candidates[k], t))) return undefined;
+        return candidates[twins.indexOf(incoming)];
+    };
 
     const samePerson = (existing: Person, incoming: Person): boolean =>
         existing.gender === incoming.gender
@@ -692,11 +1574,12 @@ function matchUnknownNamedRelatives(
             for (const incoming of incomingRelatives) {
                 if (usedIncoming.has(incoming.id) || blocked.has(incoming.id)) continue;
                 const candidates = existingRelatives.filter(e => samePerson(e, incoming));
-                const existing = candidates.length === 1 ? candidates[0] : undefined;
+                const placed = relation.reason === 'child_of_matched' ? byPlace(incoming, candidates, incomingRelatives) : undefined;
+                const existing = placed ?? (candidates.length === 1 ? candidates[0] : undefined);
                 const earlier = proposals.get(incoming.id);
                 if (!existing
                     || usedExisting.has(existing.id)
-                    || incomingRelatives.filter(i => samePerson(existing, i)).length !== 1
+                    || (!placed && incomingRelatives.filter(i => samePerson(existing, i)).length !== 1)
                     || (earlier && earlier.existing.id !== existing.id)) {
                     blocked.add(incoming.id);
                     proposals.delete(incoming.id);
@@ -738,21 +1621,25 @@ function matchUnknownNamedRelatives(
 /**
  * Phase 3: Find remaining matches with more relaxed criteria
  */
-function findRemainingMatches(
+function* findRemainingMatches(
     existingData: StromData,
     incomingData: StromData,
     usedExisting: Set<PersonId>,
-    usedIncoming: Set<PersonId>
-): PersonMatch[] {
+    usedIncoming: Set<PersonId>,
+    progress: MatchProgress
+): Generator<void, PersonMatch[], void> {
     const matches: PersonMatch[] = [];
+    const existingPersons = Object.values(existingData.persons);
 
     for (const incoming of Object.values(incomingData.persons)) {
         if (incoming.isPlaceholder) continue;
+        progress.done++;
         if (usedIncoming.has(incoming.id)) continue;
+        yield;
 
         const candidates: MatchCandidate[] = [];
 
-        for (const existing of Object.values(existingData.persons)) {
+        for (const existing of existingPersons) {
             if (existing.isPlaceholder) continue;
             if (usedExisting.has(existing.id)) continue;
 
@@ -813,13 +1700,21 @@ function calculateMatchScore(
     incoming: Person,
     existingData: StromData,
     incomingData: StromData
-): { score: number; reasons: MatchReason[] } {
+): ScoreResult {
     let score = 0;
     const reasons: MatchReason[] = [];
 
+    // The ids the loaded files gave both records. A shared strong id is the
+    // same person only when the names are alike, the sex is not a man and a
+    // woman, the birth years (when both are known) are at most 3 apart and
+    // no global id (_FSFTID, AFN, EXID) differs; otherwise it is a candidate
+    // to look at. A global id that differs keeps a name match below the
+    // auto-confirm bar.
+    const ids = idEvidence(existing, incoming, existingData, incomingData);
+
     // Gender must match
     if (!gendersCompatible(existing.gender, incoming.gender)) {
-        return { score: 0, reasons: [] };
+        return ids.same ? idCandidate(0, []) : { score: 0, reasons: [] };
     }
 
     // Analyze first names (handles middle names, multi-part names)
@@ -835,10 +1730,13 @@ function calculateMatchScore(
     // Full name similarity for traditional matching
     const fullNameSimilarity = (firstNameSimilarity + lastNameMatch.similarity) / 2;
 
-    // Calculate name score with improved strategies
-    if (fullNameSimilarity >= 0.95) {
+    // Calculate name score with improved strategies. A reason names only
+    // what both records give (134 N3): an exact name is "exact name" until
+    // the birth dates say more below.
+    const exactName = fullNameSimilarity >= 0.95;
+    if (exactName) {
         score += 40;
-        reasons.push('exact_name_gender_birthdate');
+        reasons.push('exact_name');
     } else if (fullNameSimilarity >= 0.85) {
         score += 32;
     } else if (fullNameSimilarity >= 0.7) {
@@ -874,9 +1772,9 @@ function calculateMatchScore(
     } else if (firstNameMatch.prefix && lastNameMatch.similar) {
         // Prefix match on first name + similar last name
         score += 12;
-    } else {
+    } else if (!(ids.same && sameSurnameOnly(existing, incoming, lastNameMatch.similarity))) {
         // Names too different
-        return { score: 0, reasons: [] };
+        return ids.same ? idCandidate(0, []) : { score: 0, reasons: [] };
     }
 
     // Birth date matching
@@ -887,15 +1785,18 @@ function calculateMatchScore(
         // different people with the same name are vanishingly rare. Promote
         // straight to the high-confidence band (name 40 + date 35 = 75 would
         // otherwise land in 'medium' and demand a manual look every time).
-        if (fullNameSimilarity >= 0.95 && existing.birthDate!.length >= 10) {
+        if (exactName && existing.birthDate!.length >= 10) {
             score = Math.max(score, 85);
         }
-        if (!reasons.includes('exact_name_gender_birthdate')) {
-            reasons.push('exact_name_gender_birthdate');
-        }
+        // Both give the birth date (a year alone: the birth year) — with an
+        // exact name, "exact name and birth date".
+        const fullDate = parseFlexDate(existing.birthDate)?.day !== undefined;
+        if (exactName) reasons[reasons.indexOf('exact_name')] = fullDate ? 'exact_name_gender_birthdate' : 'name_gender_birthyear';
+        else reasons.push('name_gender_birthyear');
     } else if (yearsMatch(existing.birthDate, incoming.birthDate)) {
         score += 22;
-        reasons.push('name_gender_birthyear');
+        if (exactName) reasons[reasons.indexOf('exact_name')] = 'name_gender_birthyear';
+        else reasons.push('name_gender_birthyear');
     } else if (yearsClose(existing.birthDate, incoming.birthDate, 2)) {
         // Birth year within 2 years - could be uncertainty in records
         score += 12;
@@ -935,11 +1836,31 @@ function calculateMatchScore(
         }
     }
 
+    // The same xref or RIN in files of one program: only on top of a name
+    // match (the names passed above), never on its own.
+    if (ids.weak) {
+        score += WEAK_ID_BONUS;
+        reasons.unshift('id');
+    }
+
     // Ensure we have at least one reason
     if (score >= 30 && reasons.length === 0) {
         reasons.push('name_similarity_relationships');
     }
 
+    if (ids.same) {
+        const y1 = birthOrBaptismYear(existing);
+        const y2 = birthOrBaptismYear(incoming);
+        const yearsAgree = y1 === null || y2 === null || Math.abs(y1 - y2) <= ID_MAX_YEAR_GAP;
+        if (yearsAgree && !ids.globalDiffers && !idNamesSeveral(incoming, existingData, incomingData)) {
+            return { score: ID_MATCH_SCORE, reasons: ['id'], idConfirmed: true };
+        }
+        return idCandidate(score, reasons);
+    }
+    if (ids.globalDiffers) {
+        const cap = offerOnlyCap();
+        return { score: Math.min(score, cap), reasons, cap };
+    }
     return { score: Math.min(score, 100), reasons };
 }
 
@@ -1154,8 +2075,8 @@ function calculatePartnerMatchScore(
  * Detect conflicting fields between two persons
  */
 /**
- * Suggest which side of a conflict is objectively MORE INFORMATIVE, so the
- * default resolution is not a blind keep-existing:
+ * Suggest which side of a conflict is objectively MORE INFORMATIVE — a hint
+ * the conflict dialog shows, never the default (the default keeps existing):
  * - dates: same year, but one side has more precision (day > month > year) or
  *   no ~/</> qualifier — prefer it; contradicting components stay for a human;
  * - names/places: one normalized value contains the other ("Praha" vs
@@ -1225,14 +2146,18 @@ export function detectConflicts(existing: Person, incoming: Person): FieldConfli
         if (field === 'gender' && (existingValue === 'unknown' || incomingValue === 'unknown')) continue;
 
         // Conflict if both have values and they differ
-        if (existingValue && incomingValue && existingValue !== incomingValue) {
+        // A portrait the same picture in either form (the tree's pooled reference, the file's data URL) is no difference.
+        const differs = field === 'photo' ? !sameImageSync(existingValue, incomingValue) : existingValue !== incomingValue;
+        if (existingValue && incomingValue && differs) {
+            // The suggestion is a hint only: an undecided difference keeps the
+            // existing value (spec 134 K0.3).
             const suggestion = suggestResolution(field, existingValue, incomingValue);
             conflicts.push({
                 field,
                 existingValue,
                 incomingValue,
-                resolution: suggestion.resolution,
-                ...(suggestion.reason ? { suggestedReason: suggestion.reason } : {})
+                resolution: 'keep_existing',
+                ...(suggestion.reason ? { suggestedReason: suggestion.reason, suggested: suggestion.resolution } : {})
             });
         }
         // Not a conflict if only one has value (can be merged)
@@ -1334,14 +2259,14 @@ export function quickMatch(p1: Person, p2: Person, data1?: StromData, data2?: St
     // The same rule/group answer full matching uses (Fíšek/Fíšková is one
     // family), so cross-tree suggestions agree with the merge matcher.
     const rulesSay = (data?: StromData): boolean =>
-        !!data && sameSurname(p1.lastName, p2.lastName, data);
+        !!data && sameSurnameIn(p1.lastName, p2.lastName, data);
     const lastNameSim = rulesSay(data1) || rulesSay(data2)
         ? 1.0
         : lastNamesSimilar(p1.lastName, p2.lastName).similarity; // OGT-040: with the variant dictionary
     const nameSim = (firstNameSim + lastNameSim) / 2;
 
     // Names too different - no match
-    if (nameSim < 0.7) return NO_QUICK_MATCH;
+    if (nameSim < QUICK_NAME_MIN) return NO_QUICK_MATCH;
 
     const birth = compareEventDates(p1.birthDate, p2.birthDate);
     const death = compareEventDates(p1.deathDate, p2.deathDate);
@@ -1380,6 +2305,75 @@ export function quickMatch(p1: Person, p2: Person, data1?: StromData, data2?: St
     return { score: Math.min(score, 100), reasons };
 }
 
+/** The least name similarity ((first + last) / 2) quickMatch takes. */
+const QUICK_NAME_MIN = 0.7;
+
+/**
+ * Whether two persons of these first names (both normalized, normalizeName)
+ * can pass quickMatch's name test at all: even with the surnames the same
+ * (similarity 1) the first names must carry the rest. Exact, never a guess:
+ * the test is the very expression quickMatch computes, with the surname's
+ * part at its most (floating-point addition is monotone, so a smaller part
+ * never gives more), and the similarity (1 - distance / longer length)
+ * falls as the edit distance grows, so it is the same as the distance
+ * staying within the largest one that still passes — which a distance
+ * computation may stop at as soon as it is exceeded. Lets cross-tree
+ * matching skip whole groups of people by their first name.
+ */
+export function firstNameMayQuickMatch(normalizedA: string, normalizedB: string): boolean {
+    if (matchPass) return memo2(matchPass.firstNameBound, normalizedA, normalizedB, () => firstNameMayQuickMatchNow(normalizedA, normalizedB));
+    return firstNameMayQuickMatchNow(normalizedA, normalizedB);
+}
+
+function firstNameMayQuickMatchNow(normalizedA: string, normalizedB: string): boolean {
+    const passes = (firstSim: number): boolean => (firstSim + 1.0) / 2 >= QUICK_NAME_MIN;
+    // As normalizedSimilarity: no name is 0, the same name 1.
+    if (normalizedA.length === 0 || normalizedB.length === 0) return passes(0);
+    if (normalizedA === normalizedB) return passes(1);
+    const maxLength = Math.max(normalizedA.length, normalizedB.length);
+    // The largest distance whose similarity, computed as normalizedSimilarity does, still passes.
+    let allowed = 0;
+    while (allowed < maxLength && passes(1 - (allowed + 1) / maxLength)) allowed++;
+    if (!passes(1 - allowed / maxLength)) return false;
+    // The distance is at least the difference of the lengths.
+    if (Math.abs(normalizedA.length - normalizedB.length) > allowed) return false;
+    return levenshteinWithin(normalizedA, normalizedB, allowed);
+}
+
+/** Two rows of levenshteinWithin's matrix, kept between calls. */
+let withinRows = new Int32Array(64);
+
+/**
+ * levenshteinDistance(a, b) <= limit, the same matrix row by row, stopping
+ * once a whole row exceeds the limit (the distance is at least a row's least
+ * value: every edit path crosses each row and no step costs less than 0).
+ */
+function levenshteinWithin(a: string, b: string, limit: number): boolean {
+    const width = a.length + 1;
+    if (withinRows.length < 2 * width) withinRows = new Int32Array(2 * width);
+    const rows = withinRows;
+    let previous = 0;
+    let current = width;
+    for (let j = 0; j < width; j++) rows[j] = j;
+    for (let i = 1; i <= b.length; i++) {
+        rows[current] = i;
+        let least = i;
+        const ch = b.charCodeAt(i - 1);
+        for (let j = 1; j < width; j++) {
+            const value = ch === a.charCodeAt(j - 1)
+                ? rows[previous + j - 1]
+                : Math.min(rows[previous + j - 1], rows[current + j - 1], rows[previous + j]) + 1;
+            rows[current + j] = value;
+            if (value < least) least = value;
+        }
+        if (least > limit) return false;
+        const done = previous;
+        previous = current;
+        current = done;
+    }
+    return rows[previous + width - 1] <= limit;
+}
+
 /** The score part of quickMatch (0-100, threshold 50+ = match). */
 export function quickMatchScore(p1: Person, p2: Person, data1?: StromData, data2?: StromData): number {
     return quickMatch(p1, p2, data1, data2).score;
@@ -1388,13 +2382,16 @@ export function quickMatchScore(p1: Person, p2: Person, data1?: StromData, data2
 // ==================== MERGE STATE HELPERS ====================
 
 /**
- * Create initial merge state from data
+ * Create initial merge state from data. With `match: false` nobody is
+ * compared yet (the guide's step 1, spec 134 §3): the comparison runs when
+ * it is asked for (`rebaseMergeState` over the chosen target).
  */
 export function createMergeState(
     existingData: StromData,
-    incomingData: StromData
+    incomingData: StromData,
+    opts: { match?: boolean } = {},
 ): MergeState {
-    const matches = findMatches(existingData, incomingData);
+    const matches = opts.match === false ? [] : findMatches(existingData, incomingData);
 
     // Find unmatched persons
     const matchedExisting = new Set(matches.map(m => m.existingId));
@@ -1442,20 +2439,10 @@ export function calculateMergeStats(state: MergeState): MergeStats {
         if (decision.type === 'skip') skipped++;
     }
 
-    // Truthful "will add N new persons" count. updateOnly adds nothing; per-match
-    // skip and manual matches never add. An unmatched person with no decision is
-    // added as new; a rejected match ("not the same person") is added as new.
-    let willAdd = 0;
-    if (!state.updateOnly) {
-        for (const id of state.unmatchedIncoming) {
-            const decision = state.decisions.get(id);
-            // A rejected match lands here after reanalyzeMatches: still added.
-            if (!decision || decision.type === 'reject') willAdd++;
-        }
-        for (const match of state.matches) {
-            if (state.decisions.get(match.incomingId)?.type === 'reject') willAdd++;
-        }
-    }
+    // Truthful "will add N new persons" count: exactly whom the executor adds
+    // (updateOnly adds nothing; skip and manual matches never add; a rejected
+    // match and an undecided one below the auto-confirm score are added).
+    const willAdd = incomingAddedAsNew(state).length;
 
     return {
         total: Object.keys(state.incomingData.persons).length,
@@ -1478,7 +2465,7 @@ export function calculateMergeStats(state: MergeState): MergeStats {
 export function updateMatchDecision(
     state: MergeState,
     incomingId: PersonId,
-    decision: 'confirm' | 'reject' | 'skip' | { type: 'manual_match'; targetId: PersonId }
+    decision: 'confirm' | 'reject' | 'skip' | Extract<MatchDecision, { type: 'manual_match' }>
 ): void {
     if (typeof decision === 'string') {
         state.decisions.set(incomingId, { type: decision });
@@ -1512,7 +2499,9 @@ export function updateConflictResolution(
  * Re-analyze matches after user changes
  * Preserves manual matches and propagates from them
  */
-export function reanalyzeMatches(state: MergeState): void {
+export function reanalyzeMatches(state: MergeState, found?: readonly PersonMatch[]): void {
+    // The pairs of a comparison just made (findMatchesAsync over these trees): kept for the merge's recalculations.
+    if (found) rememberMatches(state, found);
     // Get rejected and confirmed matches
     const rejectedIncoming = new Set<PersonId>();
     const manualMatches: PersonMatch[] = [];
@@ -1562,7 +2551,7 @@ export function reanalyzeMatches(state: MergeState): void {
     }
 
     // Find new automatic matches
-    const autoMatches = findMatches(state.existingData, state.incomingData)
+    const autoMatches = matchesOf(state)
         .filter(m => !rejectedIncoming.has(m.incomingId))
         .filter(m => !usedExisting.has(m.existingId))
         .filter(m => !usedIncoming.has(m.incomingId));
@@ -1580,6 +2569,20 @@ export function reanalyzeMatches(state: MergeState): void {
         }
     }
 
+    // A partner of persons joined now (confirmed, picked by hand or joined
+    // by the comparison) through shared joined children (spec 134 K10.6):
+    // an undecided pair gives way as in the comparison; a decided one and a
+    // person told "not the same" stay as they are.
+    const joinedNow = new Map<PersonId, PersonId>();
+    for (const m of uniqueMatches) {
+        const decided = state.decisions.get(m.incomingId)?.type;
+        if (decided === 'manual_match' || decided === 'confirm' || m.score >= AUTO_CONFIRM_SCORE) joinedNow.set(m.incomingId, m.existingId);
+    }
+    const takenExisting = new Set(uniqueMatches.map(m => m.existingId));
+    const takenIncoming = new Set([...uniqueMatches.map(m => m.incomingId), ...rejectedIncoming]);
+    applySharedChildrenSpouses(state.existingData, state.incomingData, joinedNow, uniqueMatches, takenExisting, takenIncoming,
+        m => !state.decisions.has(m.incomingId) && mayGiveWay(m));
+
     // Update state
     state.matches = uniqueMatches;
 
@@ -1591,6 +2594,248 @@ export function reanalyzeMatches(state: MergeState): void {
         .filter(id => !matchedIncoming.has(id as PersonId))
         .filter(id => !state.incomingData.persons[id as PersonId].isPlaceholder)
         .map(id => id as PersonId);
+}
+
+/**
+ * The merge over the target tree as it is now (spec 134 K0.6: a saved merge
+ * resumed after the tree changed). The matching runs again over `target`;
+ * the answers stay where their people still exist: not the same / leave out
+ * always, a match confirmed or picked by hand when its person of the tree is
+ * still there, an answered difference when both values are still the same.
+ * The given state is not changed.
+ */
+export function rebaseMergeState(state: MergeState, target: StromData, targetOf?: MergeTarget, found?: readonly PersonMatch[]): MergeState {
+    const decisions = new Map<PersonId, MatchDecision>();
+    const confirmed: PersonMatch[] = [];
+    for (const [incomingId, decision] of state.decisions) {
+        if (!state.incomingData.persons[incomingId]) continue;
+        if (decision.type === 'manual_match' && !target.persons[decision.targetId]) continue;
+        if (decision.type === 'confirm') {
+            const match = state.matches.find(m => m.incomingId === incomingId);
+            const existing = match ? target.persons[match.existingId] : undefined;
+            if (!match || !existing) continue;
+            confirmed.push({ ...match, existingPerson: existing, conflicts: detectConflicts(existing, match.incomingPerson) });
+        }
+        decisions.set(incomingId, decision);
+    }
+    const rebased: MergeState = {
+        ...state,
+        existingData: target,
+        matches: confirmed,
+        decisions,
+        conflictResolutions: new Map(),
+        partnershipResolutions: new Map(state.partnershipResolutions ?? []),
+        ...(targetOf ? { target: targetOf } : {}),
+    };
+    reanalyzeMatches(rebased, found);
+    const matched = new Set(rebased.matches.map(m => m.existingId));
+    rebased.unmatchedExisting = (Object.keys(target.persons) as PersonId[]).filter(id => !matched.has(id));
+    // An answered difference keeps its answer while both of its values are the same.
+    for (const match of rebased.matches) {
+        const answered = state.conflictResolutions.get(match.incomingId);
+        if (!answered) continue;
+        let kept = false;
+        for (const conflict of match.conflicts) {
+            const was = answered.find(c => c.field === conflict.field
+                && c.existingValue === conflict.existingValue && c.incomingValue === conflict.incomingValue);
+            if (!was) continue;
+            conflict.resolution = was.resolution;
+            if (was.resolvedValue !== undefined) conflict.resolvedValue = was.resolvedValue;
+            kept = true;
+        }
+        if (kept) rebased.conflictResolutions.set(match.incomingId, match.conflicts);
+    }
+    return rebased;
+}
+
+// ==================== WHO IS WHO (spec 134 §4) ====================
+
+/**
+ * After a decision, the undecided pairs again (spec 134 K3.3) over
+ * reanalyzeMatches: a decided person never changes — its pair stays as it
+ * was (a person left out or told "not the same" keeps the pair it was
+ * offered). `changed` = the undecided incoming persons whose offer changed
+ * (another person of the tree, another score, an offer gained or lost).
+ */
+export function recalcUndecided(state: MergeState, decidedId: PersonId): { changed: PersonId[] } {
+    const offerOf = (m: PersonMatch | undefined): string => m ? `${m.existingId}\u0000${m.score}` : '';
+    const before = new Map(state.matches.map(m => [m.incomingId, m] as const));
+    reanalyzeMatches(state);
+    const again = new Map(state.matches.map(m => [m.incomingId, m] as const));
+    // Decided persons keep their pairs as they were; the person just decided
+    // with a person of the tree picked by hand ("Another person…", another
+    // candidate) gets that pair.
+    const decidedPairs: PersonMatch[] = [];
+    for (const [id, d] of state.decisions) {
+        let was = before.get(id);
+        if (id === decidedId && d.type === 'manual_match' && was?.existingId !== d.targetId) was = again.get(id) ?? was;
+        if (was) decidedPairs.push(was);
+    }
+    const undecided = state.matches.filter(m => !state.decisions.has(m.incomingId));
+    state.matches = [...decidedPairs, ...undecided];
+    const matched = new Set(state.matches.map(m => m.incomingId));
+    state.unmatchedIncoming = (Object.keys(state.incomingData.persons) as PersonId[])
+        .filter(id => !matched.has(id) && !state.incomingData.persons[id].isPlaceholder);
+    const after = new Map(state.matches.map(m => [m.incomingId, m] as const));
+    const changed: PersonId[] = [];
+    for (const id of new Set([...before.keys(), ...after.keys()])) {
+        if (id === decidedId || state.decisions.has(id)) continue;
+        if (offerOf(before.get(id)) !== offerOf(after.get(id))) changed.push(id);
+    }
+    return { changed };
+}
+
+/** Why a candidate is not offered first (spec 134 K3.3): another generation, or a death before a child's birth. */
+export interface TimeConflict {
+    reason: 'generation' | 'deathBeforeChild';
+}
+
+/** Birth years further apart than this are more than one generation. */
+const GENERATION_GAP_YEARS = 50;
+
+/** The generation of `to` minus that of `from` in one tree (parents −1, children +1), within a few steps; null when not related so. */
+function generationOffset(data: StromData, from: PersonId, to: PersonId, maxSteps = 8): number | null {
+    if (from === to) return 0;
+    const seen = new Map<PersonId, number>([[from, 0]]);
+    let frontier: PersonId[] = [from];
+    for (let step = 0; step < maxSteps && frontier.length; step++) {
+        const next: PersonId[] = [];
+        for (const id of frontier) {
+            const p = data.persons[id];
+            if (!p) continue;
+            const gen = seen.get(id)!;
+            const around: Array<[PersonId, number]> = [
+                ...p.parentIds.map(x => [x, gen - 1] as [PersonId, number]),
+                ...p.childIds.map(x => [x, gen + 1] as [PersonId, number]),
+                ...p.partnerships.map(u => data.partnerships[u]).filter(u => !!u)
+                    .map(u => [u.person1Id === id ? u.person2Id : u.person1Id, gen] as [PersonId, number]),
+            ];
+            for (const [other, g] of around) {
+                if (seen.has(other)) continue;
+                if (other === to) return g;
+                seen.set(other, g);
+                next.push(other);
+            }
+        }
+        frontier = next;
+    }
+    return null;
+}
+
+/**
+ * Whether the tree's person `existing` cannot be the import's `incoming` by
+ * time (spec 134 K3.3): more than a generation apart (by the relatives the
+ * import's person has that are already joined, or by birth years more than
+ * 50 years apart), or one of them died before a child of the other was born
+ * while the other's own record has that parent alive then.
+ * Null when nothing speaks against it.
+ */
+export function timeConflict(existing: Person, incoming: Person, state: MergeState): TimeConflict | null {
+    const tree = state.existingData;
+    const file = state.incomingData;
+    // A joined relative says in which generation of the tree the person is.
+    const relatives: Array<[PersonId, number]> = [
+        ...incoming.parentIds.map(id => [id, 1] as [PersonId, number]),
+        ...incoming.childIds.map(id => [id, -1] as [PersonId, number]),
+        ...incoming.partnerships.map(u => file.partnerships[u]).filter(u => !!u)
+            .map(u => [u.person1Id === incoming.id ? u.person2Id : u.person1Id, 0] as [PersonId, number]),
+    ];
+    for (const [relId, expected] of relatives) {
+        const at = existingTargetOf(state, relId);
+        if (!at || at === existing.id) continue;
+        const off = generationOffset(tree, at, existing.id);
+        if (off !== null && Math.abs(off - expected) > 1) return { reason: 'generation' };
+    }
+    const born = [birthOrBaptismYear(existing), birthOrBaptismYear(incoming)];
+    if (born[0] !== null && born[1] !== null && Math.abs(born[0] - born[1]) > GENERATION_GAP_YEARS) return { reason: 'generation' };
+    // Died before a child of the other was born (a father up to a year
+    // before). Only a contradiction between the two counts: when the
+    // child's own parent died as early in its own file (or the tree already
+    // has that child under this person), the records agree with each other.
+    const late = (died: number | null, born: number | null): boolean => died !== null && born !== null && born > died + 1;
+    const diedBeforeChild = (person: Person, other: Person, data: StromData, skip: (child: PersonId) => boolean): boolean => {
+        const died = yearOf(person.deathDate);
+        if (died === null) return false;
+        const otherDied = yearOf(other.deathDate);
+        return other.childIds.some(id => {
+            const child = data.persons[id];
+            const childBorn = child ? birthOrBaptismYear(child) : null;
+            return late(died, childBorn) && !late(otherDied, childBorn) && !skip(id);
+        });
+    };
+    const knownChild = (id: PersonId): boolean => {
+        const at = existingTargetOf(state, id);
+        return !!at && existing.childIds.includes(at);
+    };
+    if (diedBeforeChild(existing, incoming, file, knownChild) || diedBeforeChild(incoming, existing, tree, () => false)) {
+        return { reason: 'deathBeforeChild' };
+    }
+    return null;
+}
+
+/** A person of the tree offered for an incoming person (spec 134 §4, rámec 4b). */
+export interface MatchCandidateInfo {
+    existingId: PersonId;
+    score: number;
+    reasons: MatchReason[];
+    /** How many of the incoming person's relatives are joined with this candidate's relatives of the same kind. */
+    relativesJoined: number;
+    /** Set when the candidate is not offered first: another period. */
+    timeConflict: TimeConflict | null;
+}
+
+/**
+ * The tree's persons that could be the incoming person, best first, at most
+ * `max`: a candidate whose relatives are joined with the import person's
+ * relatives comes first, one that does not fit the time (timeConflict) never
+ * comes first, otherwise by score. Persons of the tree another incoming
+ * person is joined with are not offered.
+ */
+export function candidatesFor(incomingId: PersonId, state: MergeState, max = 3): MatchCandidateInfo[] {
+    const incoming = state.incomingData.persons[incomingId];
+    if (!incoming) return [];
+    const tree = state.existingData;
+    const file = state.incomingData;
+    const taken = new Set<PersonId>();
+    for (const m of state.matches) {
+        if (m.incomingId === incomingId) continue;
+        const at = existingTargetOf(state, m.incomingId);
+        if (at) taken.add(at);
+    }
+    for (const [id, d] of state.decisions) if (id !== incomingId && d.type === 'manual_match') taken.add(d.targetId);
+    // The incoming person's relatives where they are joined in the tree, by kind.
+    const joined = (ids: readonly PersonId[]): Set<PersonId> =>
+        new Set(ids.map(id => existingTargetOf(state, id)).filter((id): id is PersonId => !!id));
+    const partnersOf = (p: Person, data: StromData): PersonId[] => p.partnerships.map(u => data.partnerships[u]).filter(u => !!u)
+        .map(u => u.person1Id === p.id ? u.person2Id : u.person1Id);
+    const parentsIn = joined(incoming.parentIds);
+    const childrenIn = joined(incoming.childIds);
+    const partnersIn = joined(partnersOf(incoming, file));
+    const out: MatchCandidateInfo[] = [];
+    inMatchPass([tree, file], () => {
+        for (const existing of Object.values(tree.persons)) {
+            if (existing.isPlaceholder !== incoming.isPlaceholder && (existing.isPlaceholder || incoming.isPlaceholder)) continue;
+            if (taken.has(existing.id)) continue;
+            const result = calculateMatchScore(existing, incoming, tree, file);
+            const current = state.matches.find(m => m.incomingId === incomingId && m.existingId === existing.id);
+            if (result.score < 35 && !current) continue;
+            const relativesJoined = existing.parentIds.filter(id => parentsIn.has(id)).length
+                + existing.childIds.filter(id => childrenIn.has(id)).length
+                + partnersOf(existing, tree).filter(id => partnersIn.has(id)).length;
+            out.push({
+                existingId: existing.id,
+                score: current ? Math.max(current.score, result.score) : result.score,
+                reasons: current?.reasons ?? result.reasons,
+                relativesJoined,
+                timeConflict: timeConflict(existing, incoming, state),
+            });
+        }
+    });
+    out.sort((a, b) => (a.timeConflict ? 1 : 0) - (b.timeConflict ? 1 : 0)
+        || (b.relativesJoined > 0 ? 1 : 0) - (a.relativesJoined > 0 ? 1 : 0)
+        || b.score - a.score
+        || b.relativesJoined - a.relativesJoined);
+    return out.slice(0, Math.max(0, max));
 }
 
 // ==================== DUPLICATE SUGGESTIONS ====================
@@ -1641,11 +2886,13 @@ export function findSimilarPersons(
     };
 
     const results: SimilarPersonResult[] = [];
-    for (const person of Object.values(data.persons)) {
-        if (person.id === excludeId || person.isPlaceholder) continue;
-        const { score } = calculateMatchScore(person, incoming, data, data);
-        if (score >= SIMILAR_PERSON_THRESHOLD) results.push({ person, score });
-    }
+    inMatchPass([data], () => {
+        for (const person of Object.values(data.persons)) {
+            if (person.id === excludeId || person.isPlaceholder) continue;
+            const { score } = calculateMatchScore(person, incoming, data, data);
+            if (score >= SIMILAR_PERSON_THRESHOLD) results.push({ person, score });
+        }
+    });
     results.sort((a, b) => b.score - a.score);
     return results;
 }

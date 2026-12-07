@@ -15,7 +15,7 @@ import { sanitizeSyncReply, researchSchemeUrl } from '../research-link.js';
 import { researchAutoState, patchResearchAutoState } from '../research-device.js';
 import { heldConflicts } from '../research-sync.js';
 import {
-    canDecideInApp, conflictDecideMode, conflictFactDecidable, conflictSides, decideReply, decideRequestBody,
+    canDecideInApp, conflictDecideMode, conflictFromEdit, conflictFactDecidable, conflictSides, decideReply, decideRequestBody,
     postBridgeDecide, CONFLICT_DECIDE_FEATURE, DecideResult,
 } from '../research-decide.js';
 import { Person, ResearchConflict, StromData } from '../types.js';
@@ -58,6 +58,14 @@ function memoryStorage(): Storage {
         setItem: (k: string, v: string) => { store.set(k, String(v)); },
     };
 }
+
+describe('where a conflict comes from', () => {
+    it('an edit in the app (a side is the user\'s, or decidable by a side), else sources that disagree', () => {
+        expect(conflictFromEdit({ values: [{ value: '1865', side: 'user' }, { value: '1866', side: 'research' }] })).toBe(true);
+        expect(conflictFromEdit({ take: true, values: [{ value: '1865' }, { value: '1866' }] })).toBe(true);
+        expect(conflictFromEdit({ values: [{ value: '1865', sourceIds: ['S0001'] }, { value: '1866', sourceIds: ['S0002'] }] })).toBe(false);
+    });
+});
 
 describe('the research file: what makes a conflict decidable by a side', () => {
     it('reads _STROM_TAKE, each value\'s side and the raw sex of the fixture', () => {
@@ -370,6 +378,21 @@ describe('postBridgeDecide: the shared request and its answers', () => {
         expect((calls[0].init.headers as Record<string, string>)['Content-Type']).toMatch(/^text\/plain/);
         expect(JSON.parse(calls[0].init.body as string)).toEqual({ do: 'decide', take: 'user' });
         expect(r).toEqual({ ok: true, decided: 'X0007', take: 'user', head: 'a'.repeat(40), written: 'E0102 BIRT 1852', person: 'P0012' });
+    });
+
+    it('a device of the home network (spec 094 §2.7): <base>/device/conflict/<X> with {take, reasoning}; 409 conflict.gone reads as decided elsewhere', async () => {
+        answer(200, { decided: 'X0007', take: 'research', head: 'a'.repeat(40) });
+        const r = await postBridgeDecide(BASE, 'conflict', 'X0007', { do: 'decide', take: 'research', note: 'Matrika' }, { device: true });
+        expect(calls[0].url).toMatch(/^http:\/\/127\.0\.0\.1:47321\/tok123\/device\/conflict\/X0007\?app=/);
+        expect(JSON.parse(calls[0].init.body as string)).toEqual({ take: 'research', reasoning: 'Matrika' });
+        expect(r).toMatchObject({ ok: true, decided: 'X0007', take: 'research' });
+        answer(409, { code: 'conflict.gone' });
+        expect(await postBridgeDecide(BASE, 'conflict', 'X0007', { do: 'decide', take: 'user' }, { device: true }))
+            .toMatchObject({ ok: false, code: 'conflict.decided', status: 409 });
+        answer(200, { decided: 'H0031', variant: 'B', head: 'a'.repeat(40) });
+        await postBridgeDecide(BASE, 'hypothesis', 'H0031', { do: 'decide', variant: 'B' }, { device: true });
+        expect(calls[0].url).toMatch(/\/tok123\/device\/hypothesis\/H0031\?app=/);
+        expect(JSON.parse(calls[0].init.body as string)).toEqual({ variant: 'B' });
     });
 
     it('200 of a couple\'s conflict: the family', async () => {

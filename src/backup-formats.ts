@@ -13,6 +13,8 @@
 
 import { StromData, AuditLog } from './types.js';
 import { EncryptedData, isEncrypted } from './crypto.js';
+import { isShowcaseFile } from './showcase-format.js';
+import { readHtmlImages, restoreImages } from './embedded-images.js';
 
 export interface BackupTreeEntry {
     name: string;
@@ -29,6 +31,8 @@ export type BackupTrees = Record<string, BackupTreeEntry>;
 export function isMultiTreeBackup(value: unknown): value is BackupTrees {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
     if (isEncrypted(value)) return false;
+    // A showcase file (spec 143) opens as a sample tree, never as trees to restore.
+    if (isShowcaseFile(value)) return false;
     const obj = value as Record<string, unknown>;
     // A single tree has top-level persons; a backup never does.
     if ('persons' in obj) return false;
@@ -112,6 +116,12 @@ export interface EmbeddedHtmlContent {
 export function readEmbeddedHtml(html: string): EmbeddedHtmlContent {
     const env = readWindowAssignment(html, 'STROM_EMBEDDED_DATA');
     const all = readWindowAssignment(html, 'STROM_ALL_TREES');
+    // A large file's images, outside its data script (embedded-images.ts), put back.
+    const images = readHtmlImages(html);
+    if (images.length) {
+        restoreImages(env, images);
+        restoreImages(all, images);
+    }
     const envelope = env && typeof env === 'object' && !Array.isArray(env)
         ? env as EmbeddedHtmlContent['envelope']
         : null;

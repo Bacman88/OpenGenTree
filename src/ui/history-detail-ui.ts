@@ -27,8 +27,9 @@ import type { StromData, PersonId } from '../types.js';
 import { HISTORY_MANAGE_DIALOG_ID } from './history-ui.js';
 import { historyEventDescHtml } from './history-card-ui.js';
 import { historyKindSvg } from '../history-symbols.js';
-import type { Drawn } from './history-manage-ui.js';
+import { rowBusyAttrs, rowDotsInner, type Drawn } from './history-manage-ui.js';
 import { uiModule } from './module.js';
+import type { ToastWorkEnd } from './toast.js';
 
 /** Persons shown in "who sees it" before "n more ›". */
 const WHO_FIRST = 6;
@@ -207,7 +208,7 @@ export const historyDetailMethods = uiModule({
         const facets = detailFacets(all, f, by, d.names);
         const hiddenN = all.filter(r => r.hide !== 'none').length;
         const chip = (k: string, label: string, n: number | null, on: boolean): string =>
-            `<button type="button" class="hd-chip" data-hd="facet" data-by="${by}" data-k="${esc(k)}" aria-pressed="${on}" data-hfocus="f:${esc(k)}"`
+            `<button type="button" class="hd-chip sel-opt" data-hd="facet" data-by="${by}" data-k="${esc(k)}" aria-pressed="${on}" data-hfocus="f:${esc(k)}"`
             + `${kindChip(by, k) ? ` title="${esc(label)}"` : ''}>`
             + `${kindChip(by, k) ? historyKindSvg(k as HistoryEvent['kind'], 12) : ''}${esc(label)}${n === null ? '' : ` <span class="hd-chip-n">${n}</span>`}</button>`;
         const chips = facets.length > 1 || chosen.length
@@ -236,7 +237,7 @@ export const historyDetailMethods = uiModule({
         const periodOn = f.from !== undefined || f.to !== undefined;
         const periodLabel = periodOn ? (f.from !== undefined && f.to !== undefined ? `${f.from}–${f.to}` : f.from !== undefined ? `${f.from}–` : `–${f.to}`) : '';
         const mchip = (id: string, label: string, on: boolean, extra = ''): string =>
-            `<button type="button" class="hd-mchip${on ? ' is-on' : ''}" data-hd="${id}" data-hfocus="m:${id}"${extra}>${esc(label)}</button>`;
+            `<button type="button" class="hd-mchip sel-opt${on ? ' is-on' : ''}" data-hd="${id}" data-hfocus="m:${id}"${extra}>${esc(label)}</button>`;
         const narrow = mem.searchOpen
             ? `<div class="hd-mfilters is-search">${search.replace('data-hfocus="q"', 'data-hfocus="mq"')}`
                 + `<button type="button" class="hd-mclose" data-hd="searchClose" aria-label="${esc(strings.buttons.close)}">×</button></div>`
@@ -301,7 +302,7 @@ export const historyDetailMethods = uiModule({
             + `<span class="hd-mark hd-kind" title="${esc(h.kinds[ev.kind] ?? h.kinds.other)}">${historyKindSvg(ev.kind, 14)}</span>`
             + `<span class="pm-lifeline-desc">${desc}</span>`
             + (menu ? `<button type="button" class="pm-lifeline-hmore" data-hd="menu" data-ev="${id}" aria-haspopup="menu" aria-expanded="false"`
-                + ` aria-label="${esc(h.more)}" data-hfocus="more:${id}"${mem.busy.has(ev.id) ? ' disabled' : ''}>⋯</button>` : '')
+                + ` aria-label="${esc(h.more)}" data-hfocus="more:${id}"${rowBusyAttrs(mem.busy.has(ev.id))}>${rowDotsInner(mem.busy.has(ev.id))}</button>` : '')
             + '</div>';
     },
 
@@ -331,6 +332,8 @@ export const historyDetailMethods = uiModule({
         const t = e.target as HTMLElement;
         const btn = t.closest<HTMLElement>('[data-hd]');
         if (!btn || !el.contains(btn) || btn.tagName === 'INPUT' || btn.tagName === 'SELECT') return;
+        // An event's write on its way (B206): its "⋯" waits (drawn locked with its spinner, focus kept).
+        if (btn.getAttribute('aria-busy') === 'true') return;
         const key = el.dataset.key ?? '';
         const f = filterOf(key);
         const evId = btn.dataset.ev ?? '';
@@ -439,7 +442,7 @@ export const historyDetailMethods = uiModule({
             const chosen = by === 'kinds' ? f.kinds : f.places;
             const facets = detailFacets(all, f, by, dd.names);
             const chip = (attrs: string, label: string, on: boolean, n: number | null = null, kind = ''): string =>
-                `<button type="button" class="hd-chip" ${attrs} aria-pressed="${on}"${kind ? ` title="${esc(label)}"` : ''}>`
+                `<button type="button" class="hd-chip sel-opt" ${attrs} aria-pressed="${on}"${kind ? ` title="${esc(label)}"` : ''}>`
                 + `${kind ? historyKindSvg(kind as HistoryEvent['kind'], 14) : ''}${esc(label)}${n === null ? '' : ` <span class="hd-chip-n">${n}</span>`}</button>`;
             const centuries = detailCenturies(all);
             const isCentury = (c: number) => f.from === c * 100 && f.to === c * 100 + 99;
@@ -752,9 +755,9 @@ export const historyDetailMethods = uiModule({
     },
 
     /** `POST /history/delete` (or its restore); errors by §3.7. */
-    async historyDetailWriteDelete(evId: string, local: boolean, restore: boolean): Promise<void> {
+    async historyDetailWriteDelete(evId: string, local: boolean, restore: boolean, opts: { inToast?: boolean } = {}): Promise<ToastWorkEnd | undefined> {
         const d = this.historyManageDrawn();
-        if (!d?.base || mem.busy.has(evId)) return;
+        if (!d?.base || mem.busy.has(evId)) return undefined;
         const h = strings.history;
         mem.busy.add(evId);
         mem.notes.delete(evId);
@@ -763,18 +766,39 @@ export const historyDetailMethods = uiModule({
         const r = await postBridgeDelete(d.base, restore ? { event: evId, do: 'restore' } : { event: evId }, d.features);
         mem.busy.delete(evId);
         if (!r.ok) {
+            if (opts.inToast) {
+                const text = this.historyDetailRefusedText(r);
+                if (r.code === 'gone') void this.readBridgeHistory(d.rid);
+                this.renderHistoryManage();
+                return { ok: false, text, whole: true, retry: r.code !== 'gone' };
+            }
             this.historyDetailRefused(d.rid, evId, r);
-            return;
+            return undefined;
         }
         if (restore) mem.gone.delete(evId); else mem.gone.add(evId);
         this.historyManageWritten(d.rid, before, r);
+        if (restore && opts.inToast) {
+            this.renderHistoryManage();
+            return { ok: true, text: h.toastRestored };
+        }
         if (restore) this.showToast(h.toastRestored, 4000);
         else {
             this.showToast(local ? h.toastDeletedLocal : h.toastDeleted, 6000, {
-                action: { label: h.undo, run: () => { void this.historyDetailWriteDelete(evId, local, true); } },
+                // Undo works in the toast (B207): "Undoing…", then its end there.
+                action: { label: h.undo, run: () => this.historyDetailWriteDelete(evId, local, true, { inToast: true }), work: { label: strings.busy.reverting } },
             });
         }
         this.renderHistoryManage();
+        return undefined;
+    },
+
+    /** A refusal's words in a toast's Undo (its row is gone: nothing under it). */
+    historyDetailRefusedText(r: HistoryWriteRefusal): string {
+        const h = strings.history;
+        if (r.code === 'busy') return h.errBusy;
+        if (r.code === 'retracted') return h.errRetracted;
+        if (r.code === 'gone') return h.errGone;
+        return r.reason || (r.held ? this.researchWriteHeldText(r.held, false).toast : strings.live.waitingWrite.writeFailed);
     },
 
     /** A refused delete (§3.7): busy and retracted under the row, gone a toast and a fresh read, the rest the bridge's sentence. */

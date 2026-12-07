@@ -3,27 +3,32 @@
  * §3). The ⋯ actions menu's flyout (desktop), More → "Tree: {name}" (the
  * sheet) and the tree manager's ⋯ (its menu, its sheet on touch) all render
  * it, so the actions and their order never drift apart:
- *   Overview · [Export… — manager] · Research · Tree settings (with the
- *   person card timeline's default, K4.5) ·
- *   "Change structure ⌄" (collapsed) · Manage · [Manage trees… — not manager]
+ *   Overview · Research · Tree settings (with the person card timeline's
+ *   default, K4.5) · Change structure… · Manage · [Manage trees… — not manager]
+ * The tree manager's sheet (touch) starts with Change structure… · Export…
+ * (spec 139 §10.2); its desktop row menu has neither (they are buttons in the
+ * row, §8).
  * A tree that is not open gets the list without the rows that need the open
  * tree; a read-only tree (locked, followed live, locked data) only the rows
  * that read it (overview, quality, history) and Unlock when it is locked.
  */
 
 import { researchOpenMark, researchOpenSrHtml } from './research-open-mark.js';
-import { researchLinkMark } from '../research-link.js';
-import { TreeId, LAST_FOCUSED } from '../types.js';
+import { researchLinkMark, researchDeviceAllows } from '../research-link.js';
+import { TreeId } from '../types.js';
+import { LAST_FOCUSED } from '../model-values.js';
 import { TreeManager } from '../tree-manager.js';
 import { AuditLogManager } from '../audit-log.js';
 import { DataManager } from '../data.js';
+import { hasNumberedHouse } from '../houses.js';
 import { countFamilies } from '../ged-exporter.js';
 import { strings, getCurrentLanguage } from '../strings.js';
 import { formatFileSize, formatRelativeDateTime } from '../format.js';
 import { uiModule } from './module.js';
 import { shownNameOrEmpty } from '../person-name.js';
-import { onComputer } from './research-ui.js';
+import { researchReachable } from './research-ui.js';
 import { SettingsManager } from '../settings.js';
+import { inDeviceMode } from './device-mode-ui.js';
 
 /** The tree's default of the person card timeline, as its settings row says it (K4.5). */
 function lifelineDefaultsSummary(treeId: TreeId): string {
@@ -64,22 +69,22 @@ export interface TreeActionRow {
     hint?: string;
     /** Opens the research: its mark at the row's end. */
     research?: boolean;
-    /** A secondary shortcut drawn muted (the overview's "Data quality" under "Tree overview"). */
-    quiet?: boolean;
+    /** Leads to a dialog of its own steps: "›" at its end in the sheet (Change structure…). */
+    next?: boolean;
 }
 
-export type TreeActionGroupKey = 'overview' | 'outputs' | 'research' | 'settings' | 'structure' | 'manage' | 'trees';
+export type TreeActionGroupKey = 'sample' | 'overview' | 'research' | 'settings' | 'structure' | 'manage' | 'delete' | 'trees';
 
 export interface TreeActionGroup {
     key: TreeActionGroupKey;
     /** A heading over the rows (Research, Tree settings); without one a divider separates the group. */
     header?: string;
-    /**
-     * The rows fold under one row of this label ("Change structure ⌄"),
-     * opened in place; closed again whenever the menu or sheet opens anew.
-     */
-    collapsedLabel?: string;
     rows: TreeActionRow[];
+}
+
+export interface TreeActionGroupsOptions {
+    /** The tree manager's desktop row menu (openTreeRowMenu): Change structure… and Export… are buttons in the row. */
+    inRow?: boolean;
 }
 
 /**
@@ -87,17 +92,21 @@ export interface TreeActionGroup {
  * Export… and Send changes are one level up in Actions / More (the Research
  * menu sends), so the list carries them in the tree manager only, where they
  * act on any tree; "Manage trees…" closes the list everywhere but there.
+ * The manager's desktop row menu has neither Change structure… nor Export…
+ * (buttons in its row); its sheet on touch has both first (spec 139 §1.1).
  */
-function sourceRows(source: TreeActionSource): { export: boolean; researchSend: boolean; manageTrees: boolean } {
+function sourceRows(source: TreeActionSource, opts: TreeActionGroupsOptions = {}): {
+    export: boolean; structure: boolean; structureFirst: boolean; researchSend: boolean; manageTrees: boolean;
+} {
+    const manager = source === 'manager';
     return {
-        export: source === 'manager',
-        researchSend: source === 'manager',
-        manageTrees: source !== 'manager',
+        export: manager && !opts.inRow,
+        structure: !(manager && opts.inRow),
+        structureFirst: manager,
+        researchSend: manager,
+        manageTrees: !manager,
     };
 }
-
-/** Id of the "Change structure" group in a rendered list (aria-controls of its row). */
-export const TREE_STRUCTURE_GROUP_SUFFIX = 'structure-group';
 
 /**
  * Strom Research runs in a terminal on a computer: phones and tablets (a
@@ -118,52 +127,23 @@ export function treeActionsAsSheet(): boolean {
     try { return window.matchMedia?.('(max-width: 1024px) and (pointer: coarse)').matches ?? false; } catch { return false; }
 }
 
-/**
- * The row that folds a group ("Change structure ⌄"): a menu item that says
- * whether its group is open and which group it controls.
- */
-export function collapsedToggle(label: string, groupId: string, className: string, labelClass: string, tag: 'button' | 'div' = 'button'): HTMLElement {
-    const toggle = document.createElement(tag);
-    if (toggle instanceof HTMLButtonElement) toggle.type = 'button';
-    else toggle.tabIndex = -1;
-    toggle.className = className;
-    toggle.dataset.action = 'structure';
-    toggle.setAttribute('role', 'menuitem');
-    toggle.setAttribute('aria-expanded', 'false');
-    toggle.setAttribute('aria-controls', groupId);
-    const text = document.createElement('span');
-    text.className = labelClass;
-    text.textContent = label;
-    const chevron = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    chevron.setAttribute('class', 'tree-actions-structure-chevron');
-    chevron.setAttribute('viewBox', '0 0 24 24');
-    chevron.setAttribute('width', '14');
-    chevron.setAttribute('height', '14');
-    chevron.setAttribute('aria-hidden', 'true');
-    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-    path.setAttribute('d', 'M6 9l6 6 6-6');
-    path.setAttribute('fill', 'none');
-    path.setAttribute('stroke', 'currentColor');
-    path.setAttribute('stroke-width', '2');
-    path.setAttribute('stroke-linecap', 'round');
-    path.setAttribute('stroke-linejoin', 'round');
-    chevron.appendChild(path);
-    toggle.append(text, chevron);
-    return toggle;
-}
-
 export const treeActionsMethods = uiModule({
     /** The tree's action groups; empty groups are left out. */
-    async treeActionGroups(treeId: TreeId, source: TreeActionSource): Promise<TreeActionGroup[]> {
+    async treeActionGroups(treeId: TreeId, source: TreeActionSource, opts: TreeActionGroupsOptions = {}): Promise<TreeActionGroup[]> {
         const tree = TreeManager.getTreeMetadata(treeId);
         if (!tree) return [];
         const s = strings.treeManager;
         const g = strings.treeActions.group;
         const isActive = treeId === TreeManager.getActiveTreeId();
-        const by = sourceRows(source);
+        const by = sourceRows(source, opts);
+        // A device of the home network: the tree belongs to the computer's research — no
+        // deleting it, no browser backups, no managing trees here (spec 094 §3).
+        const device = inDeviceMode();
         // The tree manager's dialogs return to it on close.
         const parent = source === 'manager' ? 'tree-manager-modal' : undefined;
         const id = tree.id;
+        // Only the research's owner has research actions: a copy is a tree without research (spec 139 K5.1).
+        const owner = TreeManager.canSendToResearch(id);
         // Read-only: a locked tree, the open tree followed live or locked data
         // (menu 1020 §10), a tree a newer app saved — only what reads the
         // tree, and Unlock when locked.
@@ -185,27 +165,55 @@ export const treeActionsMethods = uiModule({
             + (treeData?.defaultView === 'last' ? ` \u00b7 ${s.defaultViewLastSummary}` : '');
         const auditOffered = isActive && (AuditLogManager.isEnabled() || await AuditLogManager.hasEntries(id));
         const editable = !readOnly;
+        // Merge history… (spec 134 §9): a tree with a merge in its record; a locked tree too (it says why no undo).
+        const merged = !!(DataManager.getDataFor(id) ?? treeData)?.merges?.length;
 
+        // Change structure… (spec 139 §1): one row opening the dialog, which decides what each option can do.
+        // A tree followed live has it too: following stops only writing into this tree (§2.4, K5.7).
+        const structurable = editable || (live && tree.isLocked !== true && !DataManager.isReadOnly() && !TreeManager.isTreeNewer(id));
+        const structureRows: TreeActionRow[] = structurable && by.structure
+            ? [{ key: 'structure', label: strings.structure.menuItem, editOnly: true, next: true,
+                run: () => this.showStructureDialog(id, { source, parent }) }] : [];
+        const exportRows: TreeActionRow[] = by.export
+            ? [{ key: 'export', label: s.export, run: () => this.showExportDialogFromManager(id) }] : [];
+
+        // Houses… only for a tree with a numbered house (spec 030 §1); a read-only tree has it too (followed live,
+        // locked, a preview: the window shows read-only, 1127), the only row of its Settings group then.
+        const housesRows: TreeActionRow[] = isActive && hasNumberedHouse(DataManager.getData())
+            ? [{ key: 'houses', label: strings.houses.menu, run: () => this.showHousesWindow({ parent }) }] : [];
+
+        // A newer version of a sample tree known here (spec 143 §2): its update first, in Manage trees only.
+        const newerSample = source === 'manager' && editable && tree.sample ? this.showcaseNewerVersion(id) : null;
         const groups: TreeActionGroup[] = [
+            ...(newerSample ? [{ key: 'sample' as const, rows: [{ key: 'sampleUpdate', label: strings.sample.updateMenu(newerSample), editOnly: true,
+                run: () => void this.updateShowcase(id) }] }] : []),
+            ...(by.structureFirst ? [{ key: 'structure' as const, rows: [...structureRows, ...exportRows] }] : []),
             { key: 'overview', rows: [
                 { key: 'overview', label: strings.treeOverview.menu, run: () => void this.showTreeOverview(id, { parent }) },
+                // The Statistics (spec 138 §10.1): read only, so any tree; a plain close comes back to the manager.
+                { key: 'stats', label: strings.treeStats.menu, run: () => void this.showTreeStats(id, { parent }) },
                 {
-                    key: 'overview-quality', label: strings.treeOverview.menuQuality, quiet: true,
+                    // A shortcut to the overview's quality section, drawn like its neighbours (T43).
+                    key: 'overview-quality', label: strings.treeOverview.menuQuality,
                     run: () => void this.showTreeOverview(id, { section: 'quality', scroll: true, parent }),
                 },
-                ...(editable ? [{ key: 'snapshots', label: strings.snapshots.menu, editOnly: true, run: () => void this.showSnapshotsDialog(id, parent) }] : []),
+                ...(editable && !device ? [{ key: 'snapshots', label: strings.snapshots.menu, editOnly: true, run: () => void this.showSnapshotsDialog(id, parent) }] : []),
+                ...(merged ? [{ key: 'mergeHistory', label: strings.mergeWizard.menuHistory, run: () => void this.showMergeHistory(id, parent) }] : []),
                 ...(auditOffered ? [{ key: 'audit', label: strings.auditLog.viewLog, run: () => this.showAuditLogDialog(id, parent) }] : []),
             ] },
-            { key: 'outputs', rows: by.export
-                ? [{ key: 'export', label: s.export, run: () => this.showExportDialogFromManager(id) }] : [] },
-            { key: 'research', header: g.research, rows: editable ? [
-                ...(by.researchSend && tree.research && researchRunsHere()
+            { key: 'research', header: g.research, rows: [
+                // The open tree's research overview, followed or not, read-only too, where no Research menu has it
+                // (a phone, a tablet; spec 057 §7.1, §6b).
+                ...(isActive && owner && this.canOpenResearchOverview() && !this.researchMenuShown()
+                    ? [{ key: 'researchOverview', label: strings.live.overviewTitle, run: () => this.openResearchOverview() }] : []),
+                // A copy is a tree without research: nothing to send, no research settings (spec 139 K5.1, K5.2).
+                ...(!editable ? [] : by.researchSend && owner && tree.research && researchRunsHere()
                     // Through the bridge with no mark; without it, the send link opens the research's terminal.
                     ? [{ key: 'researchSend', label: strings.research.sendMenu, editOnly: true,
                         research: !this.researchSyncCapable(tree.research.id) && this.researchLinkAvailable('send') && researchLinkMark('send') !== 'none',
                         run: () => void this.researchSendTree(id) }] : []),
-                ...this.treeResearchRow(id, isActive),
-            ] : [] },
+                ...(editable ? this.treeResearchRow(id, isActive) : []),
+            ] },
             { key: 'settings', header: g.settings, rows: editable ? [
                 { key: 'rename', label: s.rename, editOnly: true, run: () => this.showRenameTreeDialog(id, parent) },
                 // The narrow flyout may cut the label and the value: the tooltip says both.
@@ -214,28 +222,21 @@ export const treeActionsMethods = uiModule({
                 { key: 'lifeline', label: s.lifelineDefaults, value: lifelineDefaultsSummary(id), editOnly: true, run: () => this.showLifelineDefaultsDialog(id, parent) },
                 ...(isActive ? [
                     { key: 'places', label: strings.map.placesMenu, editOnly: true, run: () => this.showPlacesManager(undefined, parent) },
+                    ...housesRows,
                     { key: 'surnames', label: strings.surnames.menu, editOnly: true, run: () => this.showSurnamesDialog(parent) },
                 ] : []),
-            ] : [] },
-            { key: 'structure', collapsedLabel: strings.treeActions.structure, rows: editable ? [
-                ...(isActive ? [
-                    { key: 'makeTree', label: strings.menu.makeTree, editOnly: true, run: () => this.makeTreeFromCurrentView() },
-                    { key: 'mergeView', label: strings.menu.mergeViewInto, editOnly: true, run: () => this.mergeViewInto() },
-                    { key: 'splitFamilies', label: strings.menu.splitFamilies, hint: strings.menu.splitFamiliesHint, editOnly: true,
-                        run: () => source === 'manager' ? void this.showSplitFamiliesPickerDialog(id, parent) : this.showSplitFamiliesDialog() },
-                    { key: 'split', label: strings.split.menu, hint: strings.split.menuHint, editOnly: true, run: () => void this.showSplitDialog(id, parent) },
-                ] : []),
-                { key: 'mergeInto', label: s.mergeInto, editOnly: true, run: () => this.showMergeTreesDialog(id, parent) },
-                { key: 'duplicate', label: s.duplicate, editOnly: true, run: () => this.duplicateTree(id, parent) },
-            ] : [] },
+            ] : housesRows },
+            ...(by.structureFirst ? [] : [{ key: 'structure' as const, rows: structureRows }]),
             { key: 'manage', rows: editable ? [
                 { key: 'visibility', label: tree.isHidden ? s.showTree : s.hideTree, editOnly: true, run: () => void this.toggleTreeVisibility(id) },
                 { key: 'lock', label: strings.lock.lockTree, editOnly: true, run: () => this.toggleTreeLock(id) },
-                { key: 'delete', label: s.delete, danger: true, editOnly: true, run: () => void this.confirmDeleteTree(id, parent) },
             ] : tree.isLocked
                 ? [{ key: 'lock', label: strings.lock.unlockTree, editOnly: true, run: () => this.toggleTreeLock(id) }]
                 : [] },
-            { key: 'trees', rows: by.manageTrees
+            // Delete tree… last of the tree's own rows, apart behind a line (spec 139 §8.2).
+            { key: 'delete', rows: editable && !device
+                ? [{ key: 'delete', label: s.delete, danger: true, editOnly: true, run: () => void this.confirmDeleteTree(id, parent) }] : [] },
+            { key: 'trees', rows: by.manageTrees && !device
                 ? [{ key: 'manageTrees', label: s.manage, run: () => this.showTreeManagerDialog() }] : [] },
         ];
         return groups.filter(group => group.rows.length > 0);
@@ -250,12 +251,22 @@ export const treeActionsMethods = uiModule({
     treeResearchRow(id: TreeId, isActive: boolean): TreeActionRow[] {
         const tree = TreeManager.getTreeMetadata(id);
         if (!tree) return [];
+        // A copy of a research tree: a tree without research, its tie only a mark of where it came from. Its
+        // research is turned on through the dialog (a new research of its own, spec 139 §11.4, K5.4) — never
+        // quietly the original's; where the research does not run here, nothing.
+        if (!TreeManager.canSendToResearch(id) && TreeManager.researchCopyOrigin(id)) {
+            return this.copyResearchAvailable(tree)
+                ? [{ key: 'researchCopy', label: strings.structure.turnOnResearch, editOnly: true, research: researchLinkMark('new') !== 'none', run: () => this.showCopyResearchDialog(id) }]
+                : [];
+        }
+        if (tree.research && !TreeManager.canSendToResearch(id)) return [];
         if (tree.research) {
-            if (this.researchTranscriptsCapable(tree.research.id)) {
+            // Not on a device of the home network (spec 094 §6): the tree's settings in the research are the computer's.
+            if (this.researchTranscriptsCapable(tree.research.id) && researchDeviceAllows('tree-settings')) {
                 return [{ key: 'researchSettings', label: strings.sync.treeSettings, run: () => void this.showResearchTreeSettings(id) }];
             }
             // A phone or tablet: where its research is (the explanation dialog says so).
-            return isActive && !onComputer() && this.researchMenuItemVisible()
+            return isActive && !researchReachable() && this.researchMenuItemVisible()
                 ? [{ key: 'researchInfo', label: strings.research.menuItem, run: () => this.showResearchInfoDialog() }] : [];
         }
         if (this.researchAdoptAvailable(tree)) {
@@ -284,6 +295,8 @@ export const treeActionsMethods = uiModule({
             .filter(group => group.rows.length > 0);
         const isActive = treeId === TreeManager.getActiveTreeId();
         const t = strings.treeActions;
+        // A copy of a research tree says so, never "linked to research" (spec 139 K5.2).
+        const copy = TreeManager.researchCopyOrigin(treeId);
 
         this.noteBottomSheetTrigger();
         this.hideBottomSheet();
@@ -325,7 +338,8 @@ export const treeActionsMethods = uiModule({
             formatFileSize(tree.sizeBytes, lang),
             isActive
                 ? t.edited(formatRelativeDateTime(new Date(tree.lastModifiedAt).getTime(), lang))
-                : (tree.research ? t.researchLinked : t.researchNone),
+                : (copy ? '' : tree.research ? t.researchLinked : t.researchNone),
+            copy ? strings.research.copyOf(copy.name) : '',
         ].filter(Boolean);
         for (const fact of facts) {
             const span = document.createElement('span');
@@ -342,7 +356,7 @@ export const treeActionsMethods = uiModule({
         const rowButton = (row: TreeActionRow): HTMLButtonElement => {
             const btn = document.createElement('button');
             btn.type = 'button';
-            btn.className = 'bottom-sheet-item tree-actions-row' + (row.danger ? ' danger' : '') + (row.quiet ? ' is-quiet' : '');
+            btn.className = 'bottom-sheet-item tree-actions-row' + (row.danger ? ' danger' : '');
             btn.dataset.action = row.key;
             const label = document.createElement('span');
             label.className = 'bottom-sheet-label';
@@ -365,11 +379,11 @@ export const treeActionsMethods = uiModule({
                 });
             } else {
                 btn.setAttribute('role', 'menuitem');
-                if (row.value !== undefined || row.key === 'defaultPerson') {
+                if (row.value !== undefined || row.key === 'defaultPerson' || row.next) {
                     const value = document.createElement('span');
                     value.className = 'tree-actions-value';
                     value.textContent = row.value ?? '';
-                    btn.appendChild(value);
+                    if (row.value !== undefined || row.key === 'defaultPerson') btn.appendChild(value);
                     const chevron = document.createElement('span');
                     chevron.className = 'tree-actions-chevron';
                     chevron.setAttribute('aria-hidden', 'true');
@@ -396,27 +410,7 @@ export const treeActionsMethods = uiModule({
                 divider.setAttribute('role', 'separator');
                 list.appendChild(divider);
             }
-            if (!group.collapsedLabel) {
-                for (const row of group.rows) list.appendChild(rowButton(row));
-                return;
-            }
-            // "Change structure ⌄": the rows open in place under their row.
-            const groupId = `tree-actions-sheet-${TREE_STRUCTURE_GROUP_SUFFIX}`;
-            const toggle = collapsedToggle(group.collapsedLabel, groupId, 'bottom-sheet-item tree-actions-row tree-actions-structure-toggle', 'bottom-sheet-label');
-            const box = document.createElement('div');
-            box.id = groupId;
-            box.className = 'tree-actions-structure';
-            box.setAttribute('role', 'group');
-            box.setAttribute('aria-label', group.collapsedLabel);
-            box.hidden = true;
-            for (const row of group.rows) box.appendChild(rowButton(row));
-            toggle.addEventListener('click', () => {
-                const open = box.hidden;
-                box.hidden = !open;
-                toggle.setAttribute('aria-expanded', String(open));
-                if (open) box.querySelector<HTMLElement>('.tree-actions-row')?.focus({ preventScroll: true });
-            });
-            list.append(toggle, box);
+            for (const row of group.rows) list.appendChild(rowButton(row));
         });
         if (!isActive && !readOnly) {
             const note = document.createElement('p');

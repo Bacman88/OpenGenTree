@@ -16,6 +16,7 @@
 import { PlaceGeo } from './types.js';
 import { KnownStreets } from './streets.js';
 import { placeKey, townOfPlace } from './places.js';
+import { placeGeoHash } from './place-records.js';
 
 export const GEOCODER_NAME = 'OpenStreetMap Nominatim';
 export const GEOCODER_URL = 'https://nominatim.openstreetmap.org/search';
@@ -31,6 +32,15 @@ export const GEOCODER_CONTACT = 'milan@stromapp.info';
 
 /** Nominatim's usage policy: one request per second, absolute maximum. */
 export const REQUEST_INTERVAL_MS = 1100;
+
+/** One request waits this long for the service (§10.3): then it is "no answer in time", not "not found". */
+export const GEOCODE_TIMEOUT_MS = 10_000;
+
+/**
+ * Why a lookup got no answer (§10.3), told apart from "not found": the network (the service not reached or
+ * failing), no answer within GEOCODE_TIMEOUT_MS, or the service's request limit (429, 403 of its policy).
+ */
+export type GeocodeFailure = 'network' | 'timeout' | 'limit';
 
 /** Shape of the fields we read from a Nominatim (jsonv2) result. */
 interface NominatimHit {
@@ -200,6 +210,39 @@ export function placesCentroid(places: Readonly<Record<string, PlaceGeo>> | unde
     };
 }
 
+/**
+ * Placed by hand or answered "Keep" (while it stays where it was kept): a
+ * location a person decided on.
+ */
+export function isPersonsGeo(geo: PlaceGeo): boolean {
+    return geo.origin === 'hand' || (!!geo.keptAt && geo.keptAt === placeGeoHash(geo));
+}
+
+/** With at least this many locations a person decided on, those alone make the tree's centre (treeCenter). */
+export const PERSONS_CENTER_MIN = 3;
+
+function median(values: number[]): number {
+    const s = [...values].sort((x, y) => x - y);
+    const m = s.length >> 1;
+    return s.length % 2 ? s[m]! : (s[m - 1]! + s[m]!) / 2;
+}
+
+/**
+ * The centre that decides between towns of the same name in a lookup run:
+ * the median (each axis) of the locations a person decided on (isPersonsGeo)
+ * when there are PERSONS_CENTER_MIN of them, else of all the tree's located
+ * places together with `extra` (the places the run found without a doubt).
+ * A median, not a mean: a branch that emigrated overseas would drag a mean
+ * across the ocean. Null when there is no point at all.
+ */
+export function treeCenter(places: Readonly<Record<string, PlaceGeo>> | undefined, extra: readonly LatLon[] = []): LatLon | null {
+    const all = Object.values(places ?? {}).filter(g => Number.isFinite(g?.lat) && Number.isFinite(g?.lon));
+    const persons = all.filter(isPersonsGeo);
+    const points: LatLon[] = persons.length >= PERSONS_CENTER_MIN ? persons : [...all, ...extra];
+    if (points.length === 0) return null;
+    return { lat: median(points.map(p => p.lat)), lon: median(points.map(p => p.lon)) };
+}
+
 /** Squared distance on a flat map scaled by latitude — enough to pick the nearest of a few towns. */
 function distance2(a: LatLon, b: LatLon): number {
     const dLat = a.lat - b.lat;
@@ -228,6 +271,10 @@ export interface GeocodeOptions {
     fetchFn?: typeof fetch;
     /** Injected in tests to avoid real waiting. */
     waitFn?: (ms: number) => Promise<void>;
+    /** A request got no answer (not a stop by `signal`): a run stops there, its places not counted as not found. */
+    onFailure?: (kind: GeocodeFailure) => void;
+    /** Per request; GEOCODE_TIMEOUT_MS without it. */
+    timeoutMs?: number;
 }
 
 /** geocodePlaces' second step: a place with a house that was not found is looked up by its town. */
@@ -240,6 +287,13 @@ export interface TownFallbackOptions {
 
 export interface GeocodePlacesOptions extends GeocodeOptions {
     /**
+     * The tree's located places: of several towns named as a place is written
+     * (sameNamedTowns), the one nearest to their centre (treeCenter, with the
+     * places the run found without a doubt) is taken, decided once the run's
+     * requests are done. Absent: the first hit, as without it.
+     */
+    treePlaces?: Readonly<Record<string, PlaceGeo>>;
+    /**
      * When set: a place not found under its full name that holds a house
      * (townOfPlace: a recognised house, or a number alone after a town whose
      * numbers are no parts of it) is looked up by its town — each town once a
@@ -250,19 +304,84 @@ export interface GeocodePlacesOptions extends GeocodeOptions {
 
 const defaultWait = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 
-/** Look one place up. Network and parse failures both mean "no coordinates". */
-export async function geocodePlace(place: string, options: GeocodeOptions = {}): Promise<PlaceGeo | null> {
+/**
+ * Of a place's lookup answer: the settlements named exactly as the place is
+ * written (placeKey of the hit's name, else of its label's first part) — the
+ * towns of the same name ("Lhota" in five districts). Empty for a place with
+ * more to it than a name ("Lhota u Kolína", "Lhota 16").
+ */
+export function sameNamedTowns(body: unknown, place: string): PlaceGeo[] {
+    const key = placeKey(place);
+    if (!key) return [];
+    return parseGeocodeCandidateDetails(body)
+        .filter(c => c.settlement && placeKey(c.place?.name ?? hitLabelParts(c.geo.label).name) === key)
+        .map(c => c.geo);
+}
+
+/**
+ * Of a place's lookup answer: with several towns of the place's name and a
+ * centre to compare with, the town nearest to it, with how many there were
+ * (`townChoices`); otherwise the first hit, as the geocoder ranks them.
+ */
+export function pickPlaceHit(body: unknown, place: string, center?: LatLon | null): PlaceGeo | null {
+    const towns = center ? sameNamedTowns(body, place) : [];
+    if (towns.length < 2) return parseGeocodeResponse(body);
+    return { ...nearestTo(towns, center)!, townChoices: towns.length };
+}
+
+/** One request's end: the answer's body (null: not a JSON answer), or why there was none. */
+type Asked = { ok: true; body: unknown } | { ok: false; kind: GeocodeFailure | 'stopped' };
+
+/**
+ * One request to the geocoder, at most `timeoutMs` (GEOCODE_TIMEOUT_MS) long. A failure is reported through
+ * `onFailure` (a stop by `signal` is not one).
+ */
+async function askGeocoder(url: string, options: GeocodeOptions): Promise<Asked> {
     const doFetch = options.fetchFn ?? fetch;
+    const own = new AbortController();
+    let late = false;
+    const timer = setTimeout(() => { late = true; own.abort(); }, options.timeoutMs ?? GEOCODE_TIMEOUT_MS);
+    const stop = (): void => own.abort();
+    if (options.signal?.aborted) own.abort(); else options.signal?.addEventListener('abort', stop, { once: true });
+    const failed = (kind: GeocodeFailure): Asked => {
+        options.onFailure?.(kind);
+        return { ok: false, kind };
+    };
     try {
-        const response = await doFetch(buildGeocodeUrl(place), {
-            headers: { Accept: 'application/json' },
-            signal: options.signal,
-        });
-        if (!response.ok) return null;
-        return parseGeocodeResponse(await response.json());
+        const response = await doFetch(url, { headers: { Accept: 'application/json' }, signal: own.signal });
+        // Nominatim's usage policy: too many requests (429), or blocked for the rate (403).
+        if (response.status === 429 || response.status === 403) return failed('limit');
+        if (!response.ok) return failed('network');
+        try {
+            return { ok: true, body: await response.json() };
+        } catch {
+            if (late) return failed('timeout');
+            return options.signal?.aborted ? { ok: false, kind: 'stopped' } : { ok: true, body: null };
+        }
     } catch {
-        return null;  // offline, blocked, rate-limited — all just "unknown"
+        if (late) return failed('timeout');
+        if (options.signal?.aborted) return { ok: false, kind: 'stopped' };
+        return failed('network');
+    } finally {
+        clearTimeout(timer);
+        options.signal?.removeEventListener('abort', stop);
     }
+}
+
+/** One request for a place (CANDIDATE_LIMIT hits). */
+function lookUpPlace(place: string, options: GeocodeOptions): Promise<Asked> {
+    return askGeocoder(buildGeocodeUrl(place, CANDIDATE_LIMIT), options);
+}
+
+const bodyOf = (a: Asked): unknown => a.ok ? a.body : null;
+
+/**
+ * Look one place up (one request). Of several towns of its name, the one
+ * nearest to `center` (pickPlaceHit). Network and parse failures both mean
+ * "no coordinates".
+ */
+export async function geocodePlace(place: string, options: GeocodeOptions & { center?: LatLon | null } = {}): Promise<PlaceGeo | null> {
+    return pickPlaceHit(bodyOf(await lookUpPlace(place, options)), place, options.center);
 }
 
 /**
@@ -272,17 +391,7 @@ export async function geocodePlace(place: string, options: GeocodeOptions = {}):
  * are, under the place the family actually wrote.
  */
 export async function geocodeCandidates(query: string, options: GeocodeOptions = {}): Promise<PlaceGeo[]> {
-    const doFetch = options.fetchFn ?? fetch;
-    try {
-        const response = await doFetch(buildGeocodeUrl(query, CANDIDATE_LIMIT), {
-            headers: { Accept: 'application/json' },
-            signal: options.signal,
-        });
-        if (!response.ok) return [];
-        return parseGeocodeCandidates(await response.json());
-    } catch {
-        return [];
-    }
+    return parseGeocodeCandidates(bodyOf(await askGeocoder(buildGeocodeUrl(query, CANDIDATE_LIMIT), options)));
 }
 
 /**
@@ -290,17 +399,7 @@ export async function geocodeCandidates(query: string, options: GeocodeOptions =
  * so a settlement picked for a place with a house can be stored "by the town".
  */
 export async function searchPlaceCandidates(query: string, options: GeocodeOptions = {}): Promise<GeocodeCandidate[]> {
-    const doFetch = options.fetchFn ?? fetch;
-    try {
-        const response = await doFetch(buildGeocodeUrl(query, CANDIDATE_LIMIT, true), {
-            headers: { Accept: 'application/json' },
-            signal: options.signal,
-        });
-        if (!response.ok) return [];
-        return parseGeocodeCandidateDetails(await response.json());
-    } catch {
-        return [];
-    }
+    return parseGeocodeCandidateDetails(bodyOf(await askGeocoder(buildGeocodeUrl(query, CANDIDATE_LIMIT, true), options)));
 }
 
 /**
@@ -322,17 +421,7 @@ export function pickTownHit(body: unknown, town: string, centroid?: LatLon | nul
  * mean null, as everywhere here.
  */
 export async function geocodeTown(town: string, options: GeocodeOptions & { centroid?: LatLon | null } = {}): Promise<PlaceGeo | null> {
-    const doFetch = options.fetchFn ?? fetch;
-    try {
-        const response = await doFetch(buildGeocodeUrl(town, CANDIDATE_LIMIT), {
-            headers: { Accept: 'application/json' },
-            signal: options.signal,
-        });
-        if (!response.ok) return null;
-        return pickTownHit(await response.json(), town, options.centroid);
-    } catch {
-        return null;
-    }
+    return pickTownHit(bodyOf(await askGeocoder(buildGeocodeUrl(town, CANDIDATE_LIMIT), options)), town, options.centroid);
 }
 
 /**
@@ -340,7 +429,10 @@ export async function geocodeTown(town: string, options: GeocodeOptions & { cent
  * requested name (null = not found) so callers can report what is still missing.
  * Aborting stops the queue and returns what was found so far.
  */
-export async function geocodePlaces(places: string[], options: GeocodePlacesOptions = {}): Promise<Map<string, PlaceGeo | null>> {
+export async function geocodePlaces(places: string[], given: GeocodePlacesOptions = {}): Promise<Map<string, PlaceGeo | null>> {
+    // A request without an answer stops the run (§10.3): the places from it on are not "not found".
+    let failed = false;
+    const options: GeocodePlacesOptions = { ...given, onFailure: kind => { failed = true; given.onFailure?.(kind); } };
     const wait = options.waitFn ?? defaultWait;
     const found = new Map<string, PlaceGeo | null>();
     const fallback = options.townFallback;
@@ -357,10 +449,25 @@ export async function geocodePlaces(places: string[], options: GeocodePlacesOpti
         return true;
     };
 
+    // Places with several towns of their name wait for the end of the run, so the
+    // places found meanwhile without a doubt count towards the centre too.
+    const doubtful: { place: string; body: unknown }[] = [];
+    const sure: LatLon[] = [];
+
     for (let i = 0; i < places.length; i++) {
         if (!await turn()) break;
         const place = places[i];
-        let geo = await geocodePlace(place, options);
+        const asked = await lookUpPlace(place, options);
+        if (!asked.ok) break;
+        const body = asked.body;
+        if (options.treePlaces && sameNamedTowns(body, place).length > 1) {
+            doubtful.push({ place, body });
+            found.set(place, parseGeocodeResponse(body));
+            options.onProgress?.(i + 1, places.length, place);
+            continue;
+        }
+        let geo = parseGeocodeResponse(body);
+        if (geo) sure.push(geo);
         if (!geo && fallback) {
             const parsed = townOfPlace(place, fallback.known);
             const key = parsed ? placeKey(parsed.town) : '';
@@ -371,7 +478,9 @@ export async function geocodePlaces(places: string[], options: GeocodePlacesOpti
                         options.onProgress?.(i + 1, places.length, place);
                         break;
                     }
-                    towns.set(key, await geocodeTown(parsed.town, { ...options, centroid: fallback.centroid }));
+                    const town = await geocodeTown(parsed.town, { ...options, centroid: fallback.centroid });
+                    if (failed || options.signal?.aborted) break;
+                    towns.set(key, town);
                 }
                 const town = towns.get(key);
                 if (town) geo = { ...town, byTown: parsed.town };
@@ -379,6 +488,10 @@ export async function geocodePlaces(places: string[], options: GeocodePlacesOpti
         }
         found.set(place, geo);
         options.onProgress?.(i + 1, places.length, place);
+    }
+    if (doubtful.length) {
+        const center = treeCenter(options.treePlaces, sure);
+        for (const d of doubtful) found.set(d.place, pickPlaceHit(d.body, d.place, center));
     }
     return found;
 }
@@ -395,9 +508,12 @@ export interface FormCandidate {
  * between them, the same spot found twice kept once (under the first form).
  * `onForm` after every form, with what is found so far.
  */
-export async function searchPlaceForms(forms: readonly string[], options: GeocodeOptions & {
+export async function searchPlaceForms(forms: readonly string[], given: GeocodeOptions & {
     onForm?: (found: readonly FormCandidate[], asked: number) => void;
 } = {}): Promise<FormCandidate[]> {
+    // A form without an answer stops the search (§10.3); what the forms before found stays.
+    let failed = false;
+    const options = { ...given, onFailure: (kind: GeocodeFailure) => { failed = true; given.onFailure?.(kind); } };
     const wait = options.waitFn ?? defaultWait;
     const found: FormCandidate[] = [];
     const seen = new Set<string>();
@@ -405,7 +521,9 @@ export async function searchPlaceForms(forms: readonly string[], options: Geocod
         if (options.signal?.aborted) break;
         if (i > 0) await wait(REQUEST_INTERVAL_MS);
         if (options.signal?.aborted) break;
-        for (const c of await searchPlaceCandidates(forms[i]!, options)) {
+        const got = await searchPlaceCandidates(forms[i]!, options);
+        if (failed || options.signal?.aborted) break;
+        for (const c of got) {
             const spot = `${c.geo.lat.toFixed(4)},${c.geo.lon.toFixed(4)}`;
             if (seen.has(spot)) continue;
             seen.add(spot);

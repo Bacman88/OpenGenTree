@@ -79,6 +79,8 @@ export const readHistoryMethods = uiModule({
                 whenText(item.at),
                 person,
                 item.entries > 0 || item.state === 'done' ? t.historyEntries(item.entries) : '',
+                // Read with another agent than the research's own (spec 059).
+                this.readOtherAgents(item),
             ].filter(Boolean);
             const tags = [
                 `<span class="read-pill ${stateTone(item)}" data-tag="state">${esc(t.historyState[item.state] ?? item.state)}</span>`,
@@ -122,7 +124,7 @@ export const readHistoryMethods = uiModule({
             if (el?.closest('[data-history-close]')) { this.closeReadHistoryDialog(); return; }
             const row = el?.closest<HTMLElement>('.read-history-row');
             const item = row ? items.find(i => i.id === row.dataset.read) : undefined;
-            if (item) this.showReadDocumentDialog({ readId: item.id, read: item });
+            if (item && row) this.showReadDocumentDialog({ readId: item.id, read: item, el: row });
         });
         normalizeModal(overlay.querySelector('.modal') as HTMLElement);
         overlay.querySelector<HTMLElement>('.read-history-row, .buttons .primary')?.focus();

@@ -8,13 +8,14 @@ Nowy kod OpenGenTree żyje w osobnych miejscach (`src/ogt/`, `scripts/ogt/`, `do
 | `src/pwa.ts` | import `isOgtHost`; w `appModeFor` domeny OpenGenTree zwracają `'server'` | OGT-009 |
 | `package.json` | skrypt `build:public` | OGT-009 |
 | `package.json` | skrypt `deploy:joton` (build + publikacja do `public_html`) | OGT-010 |
-| `src/main.ts` | import `./ogt/index.js` — wszystkie dodatki OpenGenTree ładowane przy starcie (`src/ogt/index.ts`: marka, formularz osoby) | OGT-011, OGT-041 |
+| `src/main.ts` | import `./ogt/index.js` (od 3.36.0 `APP_VERSION` jest w `src/version.ts`, nie w `types.ts`) — wszystkie dodatki OpenGenTree ładowane przy starcie (`src/ogt/index.ts`: marka, formularz osoby) | OGT-011, OGT-041 |
 | `src/given-names.ts` | polskie formy w grupach imion, nowe grupy śląskie, `ł` jako `l`, eksport `givenNameKey` | OGT-040 |
 | `src/merge/matching.ts` | `givenNameSimilarity` (grupy imion + słownik); imiona porównywane przez klucz grupy; nazwiska (`lastNamesSimilar`, rodzice, partnerzy, `quickMatch`) i miejsce urodzenia przez słownik wariantów — linie oznaczone `OGT-040` | OGT-040 |
-| `src/person-picker.ts` | `filterAndSort` liczy wyniki w jednym przebiegu `withSurnameRules` (jak `search-filter.ts`); bez tego wyszukiwanie osoby było kwadratowe względem wielkości drzewa — kilka sekund na klawisz przy ~6 700 osobach. Do zgłoszenia upstream. | OGT-060 |
+| ~~`src/person-picker.ts`~~ | ~~`filterAndSort` w jednym przebiegu `withSurnameRules`~~ — od Strom 3.36.0 poprawione w upstreamie tak samo; łatka usunięta przy scaleniu | ~~OGT-060~~ |
 | `src/name-search.ts` | `searchableSurnames` dodaje nazwiska mężów i ojca (`derivedSurnames` z `src/ogt/search-names.ts`) | OGT-061 |
 | `src/person-name.ts` | `setShownSurnameFallback`: osoba bez nazwiska i bez nazwiska po ślubie wyświetla nazwisko podane przez OpenGenTree (ostatni mąż, `src/ogt/married-name.ts`); bez ustawionego hooka zachowanie Stroma bez zmian | OGT-061 |
-| `src/person-picker.ts` | lista wyników: dopisek „po mężu / z domu / żona / córka” (`personContextLine`), gdy Strom nie pokazuje własnego | OGT-061 |
+| `src/person-picker.ts` | lista wyników: dopisek „po mężu / z domu / mąż / ojciec” (`personContextLine`) — od 3.36.0 w `matchHtml`, jako zapas, gdy Strom nie pokazuje własnego dopisku ani trafienia z wyszukiwania pełnotekstowego | OGT-061 |
+| `src/windows/window-title.ts` | `appTitleName` zwraca `BRAND_NAME` („OpenGenTree”, „OpenGenTree Beta”) zamiast „Strom” — Strom 3.36 ustawia tytuł okna sam, przy każdej zmianie drzewa; oczekiwania w `src/windows/__tests__/window-title.test.ts` i `section-window.test.ts` zmienione na „OpenGenTree” | OGT-070 |
 | `.gitignore` | `/public/` (katalog generowany) | OGT-009 |
 | `.github/workflows/deploy.yml` | **usunięty**: publikował na GitLab autora i tworzył jego wydania; zastępuje go `.github/workflows/ci.yml` (sprawdzenia bez publikacji) | OGT-009 |
 

@@ -24,6 +24,20 @@ field for it, but only if it arrives under a tag the importer knows.
 
 - **UTF-8, declared.** `1 CHAR UTF-8` in the header. Accented names survive
   everywhere, including in exported file names.
+- **Other encodings** are read too (`decodeGedcomBytes` in `src/ged-parser.ts`,
+  tests in `src/__tests__/gedcom-encoding.test.ts`): a byte order mark wins;
+  otherwise `CHAR` decides — `ANSEL`, `UNICODE`/`UTF-16`, `CP1250`/`WINDOWS-1250`,
+  `CP1252`/`WINDOWS-1252`/`ISO-8859-1`, `ISO-8859-2`. `ANSI` means the Windows
+  code page of the computer that wrote the file: valid UTF-8 stays UTF-8,
+  otherwise the words of the file decide between Windows-1250 (Central Europe:
+  č ř ě ł ż) and Windows-1252 (Western Europe). A file without `CHAR`, or with
+  `CHAR UTF-8` that is not valid UTF-8, is guessed the same way. When the
+  encoding was guessed or is a single-byte one and the file has non-ASCII
+  text, the import summary shows a sample of names and a menu to read the
+  file in another encoding.
+  ANSEL reads the LDS extensions of the GEDCOM table too (0xBE empty box,
+  0xBF black box, 0xCD midline e, 0xCE midline o) and MARC-21's eszett and
+  euro sign (0xC7, 0xC8).
 - **255 bytes per physical line**, counted in *bytes*, not characters. Czech or
   German text reaches that limit at roughly 130 characters. Split with `CONC`
   and `CONT` (below).
@@ -78,7 +92,8 @@ space is a value some readers will trim, silently gluing two words together.
 2 CONT Oba poddaní panství Novohradského.
 ```
 
-Continuations are read under `NOTE`, `TEXT`, `TITL` and the other text
+Continuations are read under `NOTE` (a participant's `NOTE` under `ASSO` /
+`_WITN` too), `TEXT`, `TITL` and the other text
 structures, and also under the values that can run long: `NAME`, `PLAC`,
 `PAGE`, `WWW`, `_WITN`, `REFN`, `TYPE`, `SOUR` (inline) and `_QUESTION`.
 Strom's own export splits exactly those, so no physical line it writes is
@@ -145,6 +160,14 @@ send to a research carries it the same way:
 1 NAME Mařenka Dvořáková
 ```
 
+A married name with given names of its own (`1 NAME Jana Kateřina
+/Nováková/` with `2 TYPE married` beside `1 NAME Jana /Dvořáková/`) keeps
+them: the name shows them whenever it shows the married surname, and every
+export writes that `NAME` as it came, with its `TYPE married` and Strom's
+`_STROM_PRIMARY` mark. Editing the person's given name in the app drops
+them (the married name then takes the edited one). The titles of a married
+`NAME` (`NPFX`, `NSFX`) are not kept, nor `NICK` and `NOTE` under any `NAME`.
+
 Search finds the person under the married surname too (and under its other
 forms); the name shown is still the birth surname.
 
@@ -176,6 +199,13 @@ follow the word — `po válce` ("after the war") stays text. Such a date keeps
 its meaning, so it gets no "Date as written" line; it is written back with the
 GEDCOM keyword. A year after a word Strom does not know (`Nejspíš 1919`) is
 taken as an estimate (about 1919) and keeps the "Date as written" line.
+
+A date GEDCOM allows but the date field cannot hold — a dual year
+(`1815/1816`), a day without a year (`10 JAN`), another calendar — keeps what
+can be read and the line in the fact's note. "Back to {program}" writes the
+date as the file wrote it under its own event while that line is unchanged,
+also when it is the event's only date (a birth, death, wedding or divorce
+with nothing else does not vanish).
 
 ### What hangs under BIRT, DEAT and MARR
 
@@ -220,7 +250,9 @@ Detail the register gives about a fact beyond its date and place is read under
   `STILLBORN`, `CHILD`, and a bare number as years. It is stored in words of the
   UI language ("61 let") and the app compares it with the age the dates give.
   Written back the standard way when it can be read (`54 let` → `54y`,
-  `kojenec` → `INFANT`), as written otherwise.
+  `kojenec` → `INFANT`), as written otherwise. More than 999 days or weeks
+  (`1y 30m 1100d`, what GEDCOM 7's `100w 400d` becomes) is still an age and
+  goes back as `AGE 1y 30m 1100d`.
 - `CAUS` — the cause, as written (on any event; the app offers it for a death).
 - `ADDR` — the house or address **on the `ADDR` line itself**, with `CONT`
   lines. `ADR1`, `CITY` and the other address parts are not read: `CITY`
@@ -229,14 +261,20 @@ Detail the register gives about a fact beyond its date and place is read under
   `2 PLAC Vavřinec 13` — or every house becomes a place and a pin of its own.
 - `2 HUSB` / `2 WIFE` with a `3 AGE` under `MARR` — each partner's age at the
   wedding; `ADDR` under `MARR` — the house of the wedding (usually the bride's).
-- `PLAC` under `DIV` — the place of the divorce.
+- `PLAC` under `DIV` — the place of the divorce; a `NOTE` under `DIV` (with
+  `CONT`) becomes a "Divorce: …" line of the family's note and goes back under
+  the `DIV` in "Back to {program}".
 - A date in another calendar (`@#DJULIAN@`, `@#DHEBREW@`, `@#DFRENCH R@`) keeps
   its numbers as the date and adds a line saying which calendar they are in.
   Convert to Gregorian yourself if you want the date field to be exact.
 
 A detail the model has no field for — the cause of a birth, the age at a
 divorce, a second marriage of the same couple giving its own house — becomes
-one labelled line in the note of that fact, so nothing is lost. On export the
+one labelled line in the note of that fact, so nothing is lost. An `AGE` under
+`BIRT` in a file Strom wrote (the research's or the app's own) is the
+exception: it is kept without being shown and written back as `2 AGE` under
+`BIRT`, so a note made of it never comes back to the research as something
+new. On export the
 fields come back as the same tags (`AGE`, `CAUS`, `ADDR`, `HUSB`/`WIFE` >
 `AGE`, `DIV` > `PLAC`), never as a `NOTE`.
 
@@ -249,6 +287,10 @@ or case. Any other role — `Informant`, `Midwife`, "porodní bába" — is kept
 the role *other* with the file's own word at the start of the participant's
 note, and exported as `RELA Present` with that note.
 
+The participant's `NOTE` may continue on `CONC` / `CONT` lines. A `SOUR` under
+a participant is not read: the app keeps citations of the fact, not of one
+person at it, so cite the event itself. It is listed among the skipped tags.
+
 ## Events
 
 Emit each fact under its own standard tag. All of these are read, with their
@@ -259,6 +301,10 @@ Emit each fact under its own standard tag. All of these are read, with their
 
 Aliases fold in without a type of their own: `CHR` and `CHRA` are a christening,
 `GRAD` is where schooling ended.
+
+A `2 TYPE` under `CENS` (`2 TYPE Census of Bohemia`) names the kind of census.
+It becomes the first line of the event's note and goes back as `2 TYPE` while
+the note still begins with it — for a person's census and a couple's alike.
 
 Military service has no GEDCOM 5.5.1 tag. Strom writes it as
 `1 EVEN` / `2 TYPE Military service` (the label in the app's language) and
@@ -324,6 +370,20 @@ not its label, and is kept in the event's note:
   either one is enough. The same `CHIL` twice counts once, and a second `FAM`
   of the same two people is read as the same union (children, citations,
   witnesses and missing dates join the first).
+- A couple divorced in one family record and married again in another (one
+  record per wedding, as some programs write it) reads as married, the divorce
+  and the new wedding said in the note as for `MARR` / `DIV` / `MARR` in one
+  family. The second record is kept with its weddings, divorces, ids and
+  `_UPD`, so "Back to {program}" writes it again with its own date beside the
+  first, both partners keeping both `FAMS`; the import summary counts such
+  joined records. Its children, note, citations and other events go to the
+  one union and come back in that second record: its `CHIL` (the child's
+  `FAMC` naming it), its notes, its citations and witnesses under its
+  wedding and its events, not under the first record; a child or a witness
+  both records name goes back to both. A wedding date, place, address or age
+  (or the wedding itself) the first record lacked shows on the couple from
+  the second, and the first record goes back with only its own while the
+  value is unchanged.
 - `HUSB` / `WIFE`: Strom writes the man as `HUSB` and the woman as `WIFE`; a
   person of unknown sex takes the role the other partner leaves free, and two
   of one sex (or two unknown) keep the order of the couple. In the tree a
@@ -335,7 +395,16 @@ not its label, and is kept in the event's note:
   role. A third partner line is left out (counted as a dropped tag).
 - A family with one parent gets a "?" stand-in for the other (of the opposite
   sex; of unknown sex for a parent of unknown sex), and keeps its
-  witnesses, story and everything else. A family naming two or more children
+  witnesses, story and everything else. A family of one spouse and no
+  children of its own is kept as well when it says something (a marriage, an
+  event, a note) or is a record of the file (ids, `_UID`, the research's
+  `_STROM_IMPORT`): it shows as a marriage to an unknown spouse, and its record
+  goes back out with its xref and ids. One that is only the second family of
+  a child hanging elsewhere is kept for that child (see the child of two
+  families under "Back to {program}"), in Strom's own files too (the
+  research's family of one parent marked `_STROM_NO_COUPLE`, an adoptive
+  father beside the birth parents): the child keeps both `FAMC` with its
+  `PEDI`, and no note is made of it. A family naming two or more children
   but no parent at all gets two stand-ins, so the children stay siblings; a
   lone child without parents is left as it is.
 - `PEDI` under a child's `FAMC` marks an adopted, step or foster link.
@@ -385,7 +454,7 @@ event of the couple, with the same parts as a person's event:
 | `MARC` | marriage contract |
 | `MARS` | marriage settlement |
 | `RESI` | the couple's residence |
-| `CENS` | a census of the household |
+| `CENS` | a census of the household (its `TYPE` kept as for a person's census) |
 | `DIVF` | divorce filed |
 | `ANUL` | annulment (the couple's status is not changed by it) |
 | `EVEN` + `TYPE` | anything else, `TYPE` as its name |
@@ -446,14 +515,29 @@ all belong to that entry, and every fact it proves cites it.
 A source given inline, as text instead of a pointer (`1 SOUR Vzpomínky
 babičky`, `2 SOUR Farní kniha`), becomes a source record of its own with that
 text as its title, cited where it stood; the same text twice is one source.
-`ABBR` is the title of a record that has no `TITL`. Any other line directly on
-a source record (`DATA`, …) is reported as unsupported.
+`ABBR` is the title of a record that has no `TITL`. `1 DATA` / `2 EVEN CHR,
+BURI` on a source record (GEDCOM 5.5.1 EVENTS_RECORDED) says which events the
+record records: Strom keeps the tags and writes them back on every export; a
+citation of such a record at a fact of its own event (a baptism entry at a
+birth) comes first among the fact's citations. Another line under that `DATA`
+(the period `3 DATE`, `2 AGNC`) has no field and is reported once as `DATA`.
+Any other line directly on a source record is reported as unsupported.
 
 Cite them from the fact they prove — `2 SOUR @S4@` with `3 PAGE` for the exact
 place in the book, `3 QUAY 0..3` for how good the reading is, and
 `3 DATA` / `4 DATE` for the day the entry was written (a baptism is recorded
 after the birth). A citation on the entry is worth more than a source listed
 once on the person.
+
+A fact's citations are written in one order, the one Strom Research uses: the
+main citation the user chose, the primary record of the event (a record of
+that event, `QUAY 3`, written within 12 months of the fact), the other
+`QUAY 3` citations, the rest by `QUAY`, then by the source's number. A tree of
+a research that orders its citations itself keeps the research's order. The
+main citation carries `3 _STROM_MAIN Y` under its `2 SOUR` (only at a fact with
+two citations or more, never in "Back to {program}"); Strom reads it from any
+file. Under a `1 SOUR` of a person or a family it is not read (that is no
+fact's citation).
 
 The rest of the source record's lines reach the source's note: every `NOTE`
 (separated by a blank line), the publication `PUBL` with its `CONT` / `CONC`
@@ -463,12 +547,28 @@ labelled ("Author: …", "Call number: …").
 Two limits of the model to plan around:
 
 - **`PAGE`, `QUAY` and the entry date belong to the source, not to each
-  citation.** The first citation read decides them. If one book is cited at
-  different pages for different facts, give each entry a source of its own —
-  which is what a source is meant to be anyway.
+  citation.** A source in Strom is one entry: one source record cited at
+  different pages (or with different `QUAY` or `DATA` / `DATE`) becomes one
+  source per page, each with the record's title, author and other lines. A
+  citation without a `PAGE` is a source of its own with no page (a `1 PAGE`
+  on the record itself is its page), never the page of another citation.
+  "Back to {program}" writes such a set as the one record again, with its
+  xref, `AUTH` and own tags once, and each citation's `PAGE`, `QUAY` and
+  `DATA` / `DATE` under the citation; the same holds after a merge and after a
+  round trip through the research. The file for Strom Research does the same
+  for the pages of a research's record (a numbered record, `REFN S…`): each is
+  a citation of that record with its own `PAGE`, never a record of its own.
+  Other exports write a record per source.
+  So the import's "Sources" tile counts the entries (two records cited at 81
+  pages: 81), while the "Back to {program}" summary counts the records that
+  file writes ("2 sources, 81 citations").
 - **The words of the entry go on the source, as `1 TEXT`.** `DATA` / `TEXT`
   under a citation is not read: other programs put machine-made summaries of
-  matched records there, which would flood the notes.
+  matched records there, which would flood the notes. In a file imported from
+  another program it is kept as written (with its `CONC` / `CONT`), and so is
+  the citation's `EVEN` with its `ROLE`: "Back to {program}" writes them under
+  that citation again, with or without a `PAGE`; other exports leave them out.
+  The same page cited with another such text is a source entry of its own.
 
 Strom writes all of the above back on export: `TEXT`, `REFN`, the excerpts as
 `OBJE` (unless the export leaves attachments out) and `DATA` / `DATE` on every
@@ -527,6 +627,22 @@ original's SHA-256, 64 hex characters) and, for a photo taken turned,
 research (`PUT /media/<sha256>` on its bridge), never into the file. A
 malformed hash or orientation is ignored.
 
+A `_DATE` line directly under an `OBJE` (the person's link or a multimedia
+record, as MyHeritage writes it) is the picture's date. It stays with the
+portrait or document the `OBJE` becomes (one line, at most 100 characters),
+is not shown, and only the export "Back to {program}" writes it again, as
+`2 _DATE` under that picture's `OBJE`. A new portrait drops the old one's date.
+
+A person's `1 OBJE` written in place whose `FILE` is a path or an address (no
+picture in the file) is kept as written, its `_DATE` and other lines included,
+while its file is not taken in: "Back to {program}" writes that block back on
+the person. Once the user picks the file for it, the picture is the tree's and
+the kept block goes. A person's or a family's link to a multimedia record
+(`1 OBJE @O1@`) whose file is not in the file is kept the same way: the
+record's lines go under the link as a picture written in place (one level
+deeper), the link's own lines after them, and "Back to {program}" writes that
+block on the person or the family (the record itself is not written).
+
 Strom's export embeds photos and documents this way unless the export dialog's
 content options leave them out — other programs cannot read data URLs, so a
 file meant for them is best exported without.
@@ -553,7 +669,7 @@ these is understood in one place only:
 
 | Under | Tags |
 |---|---|
-| `INDI` | `BLES` `RETI` `CAST` `DSCR` `IDNO` `NCHI` `NMR` `PROP` `SSN` `FACT` `ALIA` |
+| `INDI` | `BLES` `RETI` `CAST` `DSCR` `IDNO` `NCHI` `NMR` `PROP` `SSN` `FACT` `ALIA` `EMAIL` |
 | `FAM` | `NCHI` |
 
 The couple's events (above) are read only **inside the family** too: write the
@@ -567,10 +683,89 @@ Discarded outright is the bookkeeping of the program that wrote the file:
 `ANCI` `DESI` `RFN` `AFN` `RESN` are reported in the import summary, while the
 platform sync ids (`RIN`, `_UID`, `CHAN`, `_UPD` and their kind) are skipped
 without a word — they say nothing about a person and would only be noise.
+(The ids are kept as the record's ids in that file, and `_UPD`, the change
+stamp of a person, family or source record, is kept for the export "Back to
+{program}" like the tags below — never named in the summary.)
 
 **Any other record or fact is reported as an unsupported tag** — anything at
 level 0 or level 1 that this contract does not name. If your file lists tags
 there, they reached Strom and were not understood.
+
+**Another program's own tags are kept, not counted.** When a file from another
+program is imported as such (its program is recorded on the tree), a level-1
+`_XXX` tag on a person, a family or a source record that Strom does not read is
+kept as written, with every line under it, and the import summary lists it as
+kept for the export "Back to {program}". That export writes it back at the end
+of the same record; Strom's own export, the research's and the way back to any
+other program leave it out. A repository record (`REPO`, kept only as the
+source's repository name), a note record (`NOTE`, whose text goes into the
+place that points to it) and a multimedia record (`OBJE`, which becomes the
+person's portrait or document) are not kept as records, so their own level-1
+`_XXX` tags have nowhere to stay and are counted as unsupported (except the
+picture's `_DATE`, see Media).
+
+**"Back to {program}" gives back what the file had.** Besides those tags and
+the record ids, the export to the program the tree came from keeps:
+
+- a person the file names only as a spouse, without a name (`1 NAME //`,
+  `1 SEX U`, only `FAMS` — MyHeritage writes them): Strom shows a `?`, the
+  export writes the record with its xref and ids, so both partners of the
+  family stay (in every export; with the living hidden, without its ids);
+- a family without `MARR`: Strom reads the couple as married, but no export
+  adds a `MARR` the file did not have, unless the wedding gets a date, a
+  place, witnesses or a status in the app, or the couple's status is changed;
+- `EMAIL` under a fact (`1 RESI` / `2 EMAIL`): shown as a line of the fact's
+  note, written back as `2 EMAIL` while that line is there (other exports
+  keep the note line); an `EMAIL` written right under the person (`1 EMAIL`,
+  not GEDCOM 5.5.1) becomes a labelled line of the person's note
+  ("E-mail: …"), as a fact of the table above;
+- a structure that became lines of the record's note — a fact of the table
+  above (`1 NCHI 3` → "Number of children: 3"), a source's `PUBL` (with its
+  `CONT` / `CONC`), and the `NOTE`, `RELI`, `CAUS`, `AGE`, `ADDR` or
+  `HUSB` / `WIFE` lines under `BIRT`, `DEAT` or `MARR` that found no
+  field (a `1 BIRT` holding only a `2 NOTE`, a wedding's `2 NOTE`): written
+  back as the file had it, under the fact Strom writes or as the whole
+  structure, while the note still has those lines unchanged (a line edited in
+  the app stays in the note); other exports keep the note lines;
+- `GIVN` / `SURN` under the name and under the married name (`TYPE
+  married`), made from the name as it is now;
+- a source record's own ids (`RIN`, `_UID`, an `EXID` with its `TYPE`…),
+  back in that record; a source record cited nowhere keeps its xref too;
+- a `TYPE` under a wedding, a birth, a death or a divorce (`2 TYPE civil`),
+  read nowhere, back under that fact as written;
+- a child recorded in two families: Strom hangs it from one (a birth family
+  first) and notes the other ("Also recorded as child of …"); every export
+  writes that second `FAMC` (with its `PEDI`) and the family's `CHIL` instead
+  of the note line, while the line is there and the family exists — a second
+  family of one parent too;
+- a source record cited at several pages: one record with its xref and
+  `AUTH`, a citation per page (see Sources);
+- a person's picture linked by a path or an address and not taken in (see
+  Media).
+
+Merging the same file into the tree again fills what the earlier import did
+not keep: the e-mail lines of a fact and a couple without `MARR` in the file
+(only for the same family record of the same program). People without a name
+pair with each other by the id they have in the file, people known by the
+surname alone (`1 NAME /Novák/`) by that id and the surname, and the `?` a
+family of one named parent stands in for the other parent with the `?` of the
+same family record. A family of one spouse or a second family of one parent
+the tree does not have yet comes in with its `?` and its ids, and the child's
+second family link comes along. A source entry read by an older build (one
+`QUAY` for every page of a source record) takes each page's own `QUAY`, and a
+page cited twice with another `QUAY` or `DATA` / `DATE` keeps each citation
+on its own entry. So "Back to {program}" after such a merge gives the records
+a fresh import gives. Finding the pairs takes seconds on a file of a few
+thousand people (one matching pass works out the tree's surname rules once and
+remembers the names and surname pairs it has compared); the pairs are the
+ones the earlier, slower search found.
+
+The "Back to" file read into Strom again keeps the other program's tags of
+each record that carries `1 _STROM_IMPORT Ix`, for that import, so the next
+"Back to" writes them again — the person's picture links by path or address
+(`1 OBJE` with its `FILE`, `_FILESIZE`, `_PHOTO_RIN`, `_DATE`…) included, never
+a picture of Strom's own (a data URL, `_STROM_*` lines). The second "Back to"
+is the first again, but the export date in the header.
 
 **Lines *below* a fact are not counted.** A subordinate tag this contract does
 not name — say `3 ROLE` under a citation, or `2 PHON` under `RESI` — is skipped

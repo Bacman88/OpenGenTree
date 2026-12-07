@@ -8,20 +8,35 @@
 import { researchActionLabel } from './research-open-mark.js';
 import { researchLinkMark } from '../research-link.js';
 import { DataManager } from '../data.js';
+import { citationMainShown } from '../citation-gates.js';
 import { strings, getCurrentLanguage } from '../strings.js';
 import { PartnershipId, PersonId, Source, Story } from '../types.js';
 import { yearOf } from '../dates.js';
-import { personSourceRows as personSourceRowsOf, PersonSourceRow } from '../person-sources.js';
+import { personSourceRows as personSourceRowsOf, PersonSourceRow, rowQuality } from '../person-sources.js';
 import { storyProseHtml, coupleStories, coupleStoryYears, coupleChipNames } from '../story-text.js';
 import { personInitials } from '../initials.js';
 import { uiModule } from './module.js';
 import { normalizeModal } from './modal-skeleton.js';
 import { storyWithDraft, draftDate } from './story-compare-ui.js';
+import { sourceCodeNamer, storyBasisDetailsHtml, storyBasisShown, storyBasisWords, storyFactText } from '../story-sources.js';
 import { CitationContext, qualityLabel, sourceThumbHtml, hydrateThumbs } from './sources.js';
 import { shownName } from '../person-name.js';
+import { BROWSE_CHANGED_EVENT } from './browse-mode-ui.js';
 
 const SOURCES_ID = 'person-sources-modal';
 const STORY_ID = 'person-story-modal';
+
+/** The open Sources dialog and story reader follow view mode turned on or off (spec 153 §3); installed once. */
+let browseRedrawHooked = false;
+function hookBrowseRedraw(ui: { personSourcesId: PersonId | null; renderPersonSourcesDialog(): void; showPersonStoryDialog(id: PersonId): void }): void {
+    if (browseRedrawHooked || typeof window === 'undefined') return;
+    browseRedrawHooked = true;
+    window.addEventListener(BROWSE_CHANGED_EVENT, () => {
+        if (ui.personSourcesId && document.getElementById(SOURCES_ID)) ui.renderPersonSourcesDialog();
+        const story = document.getElementById(STORY_ID)?.dataset.personId as PersonId | undefined;
+        if (story) ui.showPersonStoryDialog(story);
+    });
+}
 
 /** HTML-escape a user string for safe innerHTML insertion. */
 function esc(text: string): string {
@@ -117,12 +132,14 @@ export const personSourcesMethods = uiModule({
 
     // ==================== SOURCES ====================
 
-    showPersonSourcesDialog(personId: PersonId): void {
+    /** `focusSourceIds`: the sources of one fact (a status tip's "and N more"), marked in the list, the first scrolled into view. */
+    showPersonSourcesDialog(personId: PersonId, focusSourceIds: string[] = []): void {
         // Replace an open one; the stack entry (pushed by the caller) stays.
         document.getElementById(SOURCES_ID)?.remove();
         if (!DataManager.getPerson(personId)) return;
         this.personSourcesId = personId;
         this.personSourcesShown = null;
+        this.personSourcesFocus = focusSourceIds.length > 0 ? new Set(focusSourceIds) : null;
 
         const overlay = document.createElement('div');
         overlay.className = 'modal-overlay active';
@@ -155,10 +172,12 @@ export const personSourcesMethods = uiModule({
             if (url) this.launchResearchLink(url);
         };
         this.renderPersonSourcesDialog();
+        hookBrowseRedraw(this);
         // Reading, not typing: focus the dialog itself, not the first control.
         const box = overlay.querySelector('.modal') as HTMLElement;
         box.setAttribute('tabindex', '-1');
         box.focus({ preventScroll: true });
+        overlay.querySelector('.person-source-row.is-focus')?.scrollIntoView?.({ block: 'nearest' });
     },
 
     closePersonSourcesDialog(): void {
@@ -166,6 +185,7 @@ export const personSourcesMethods = uiModule({
         this.dialogStack = this.dialogStack.filter(d => d !== SOURCES_ID);
         this.personSourcesId = null;
         this.personSourcesShown = null;
+        this.personSourcesFocus = null;
     },
 
     /** (Re)draw the list — also after a citation made from the dialog. */
@@ -183,8 +203,10 @@ export const personSourcesMethods = uiModule({
         }
         const cite = document.getElementById('person-sources-cite');
         if (cite) cite.hidden = !this.canCiteOnPerson(personId);
+        // View mode (spec 153 §3): the list to read, without Find a source; the reliability tags stay (spec 166 K2.7).
+        const browse = DataManager.isBrowse();
         const find = document.getElementById('person-sources-find');
-        if (find) find.hidden = rows.length > 0 || !this.personFindSourceUrl(personId);
+        if (find) find.hidden = browse || rows.length > 0 || !this.personFindSourceUrl(personId);
 
         // Rows new or with a new label since the last draw get a short highlight.
         const before = this.personSourcesShown;
@@ -197,13 +219,28 @@ export const personSourcesMethods = uiModule({
         }
         // An archive has no reading results to give: no link to one.
         const readings = !this.activeResearchAgentless();
+        const mainShown = citationMainShown();
         list.innerHTML = rows.map((r, i) => {
-            const q = qualityLabel(r.source.quality);
-            const labels = r.cites.map(c => c.title
-                ? `<span title="${esc(c.title)}">${esc(c.label)}</span>` : esc(c.label)).join(' · ');
-            const cls = before !== null && !before.has(key(r)) ? 'person-source-row is-new' : 'person-source-row';
+            // One reliability for the row, or each citation its own where they differ (spec 077).
+            const whole = rowQuality(r);
+            const q = whole === null ? '' : qualityLabel(whole);
+            const tag = (quality: number | undefined): string => {
+                const label = qualityLabel(quality);
+                return label ? ` <span class="source-quality-tag">${esc(label)}</span>` : '';
+            };
+            const labels = r.cites.map(c => {
+                // A fact whose main citation this is: ★ after its label (spec 095 R12), where one may be marked (R6).
+                const star = c.main && mainShown
+                    ? `&nbsp;<span class="person-source-main" role="img" aria-label="${esc(strings.sources.mainMark)}">\u2605\uFE0E</span>` : '';
+                const label = (c.title ? `<span title="${esc(c.title)}">${esc(c.label)}</span>` : esc(c.label)) + star;
+                const own = whole === null && !c.story ? tag(c.quality) : '';
+                // A fact and its own reliability wrap as one, never apart on a narrow screen.
+                return own ? `<span class="person-source-cite">${label}${own}</span>` : label;
+            }).join(' · ');
+            const focus = this.personSourcesFocus?.has(r.source.id) ?? false;
+            const cls = `person-source-row${before !== null && !before.has(key(r)) ? ' is-new' : ''}${focus ? ' is-focus' : ''}`;
             const row = `
-                <button type="button" class="${cls}" data-row="${i}">
+                <button type="button" class="${cls}" data-row="${i}"${focus ? ' aria-current="true"' : ''}>
                     ${sourceThumbHtml(r.source, 'picker')}
                     <span class="person-source-text">
                         <span class="person-source-title">${esc(r.source.title)}</span>
@@ -218,7 +255,7 @@ export const personSourcesMethods = uiModule({
         list.querySelectorAll<HTMLElement>('.person-source-row').forEach(btn => {
             btn.addEventListener('click', () => {
                 const r = rows[Number(btn.dataset.row)];
-                if (r) this.showSourceViewer(r.source.id, r.cites[0].ctx);
+                if (r) this.showSourceViewer(r.source.id, r.cites[0].ctx, browse ? { readOnly: true } : {});
             });
         });
         list.querySelectorAll<HTMLElement>('.person-source-reading').forEach(btn => {
@@ -244,25 +281,26 @@ export const personSourcesMethods = uiModule({
         const P = strings.personPage.story;
         const locked = DataManager.isReadOnly() || DataManager.isPersonLocked(personId);
         const editable = !!own && !locked;
+        // View mode (spec 153 §3): the story to read, without approving a draft or a new version's comparison.
+        const browse = DataManager.isBrowse();
         // A couple's story is edited in the research: said only in a tree linked to one.
         const inResearch = !locked && this.activeResearchId() !== null;
         // From two chapters: chips to move between them, the couples' chapters on a tinted surface.
         const many = (own ? 1 : 0) + couples.length >= 2;
         // A research draft can be approved there (the label changes with the next version).
-        const approveUrl = own ? this.storyApproveUrl(personId) : null;
+        const approveUrl = own && !browse ? this.storyApproveUrl(personId) : null;
         // An approved story with a new version waiting: say so and offer the comparison.
-        const waiting = own ? storyWithDraft({ personId }) : null;
+        const waiting = own && !browse ? storyWithDraft({ personId }) : null;
         const nvBanner = (story: Story, attrs: string): string =>
             `<div class="story-nv-banner"><span>${esc(s.nvReader(draftDate(story)))}</span><button type="button" class="story-nv-compare" ${attrs}>${esc(s.compare)}</button></div>`;
-        const extraHtml = (story: Story): string => {
-            const facts = (story.facts ?? []).filter(f => f.trim());
-            if (!facts.length && !story.note) return '';
-            return `<div class="story-reader-extra">
-                ${facts.length > 0 ? `<div class="menu-section-header">${esc(s.facts)}</div>
-                    <ul class="story-reader-facts">${facts.map(f => `<li>${esc(f)}</li>`).join('')}</ul>` : ''}
-                ${story.note ? `<p class="story-reader-note">${esc(story.note)}</p>` : ''}
-            </div>`;
-        };
+        // The research's bare source codes ("[S0164]") read as the sources' titles.
+        const catalog = DataManager.getData().sources;
+        const named = sourceCodeNamer(catalog);
+        // What the text is based on: one section folded under each story (the sources once, the facts readable, the caveat).
+        const lang = getCurrentLanguage();
+        const basisWords = storyBasisWords(strings);
+        const extraHtml = (story: Story): string => storyBasisDetailsHtml(
+            storyBasisShown(catalog, story, f => storyFactText(f, strings, lang)), basisWords, { cls: 'story-basis' });
         const stateTag = (story: Story, nv: boolean): string => nv
             ? ` <span class="story-nv-tag">${esc(s.nvBadge)}</span>`
             : story.status === 'draft' ? ` <span class="story-draft-tag">${esc(s.statusDraft)}</span>` : '';
@@ -284,7 +322,7 @@ export const personSourcesMethods = uiModule({
             ownHtml = `<section class="story-reader-own story-reader-ch" id="person-story-ch-own">
                     ${headText || actions ? `<div class="story-ch-head"><div class="story-ch-headtext">${headText}</div>${actions ? `<div class="story-ch-actions">${actions}</div>` : ''}</div>` : ''}
                     ${waiting ? nvBanner(waiting, 'id="person-story-compare"') : ''}
-                    <div class="story-reader-text">${storyProseHtml(own.text, { title: own.title })}</div>
+                    <div class="story-reader-text">${storyProseHtml(named(own.text), { title: own.title })}</div>
                     ${extraHtml(own)}
                 </section>`;
         }
@@ -295,14 +333,14 @@ export const personSourcesMethods = uiModule({
             const real = partner && !partner.isPlaceholder ? partner : undefined;
             const pair = real ? s.couple(self, shownName(real)) : self;
             const label = st.title?.trim() || pair;
-            const nv = storyWithDraft({ partnershipId: u.id });
+            const nv = browse ? null : storyWithDraft({ partnershipId: u.id });
             const chId = `person-story-ch-${u.id.replace(/[^\w-]/g, '_')}`;
             const year = yearOf(u.startDate);
             // "Jan a Rozálie · 1883": both first names in the nominative; the full names when the first names match.
             const [chipA, chipB] = coupleChipNames(person, real, shownName);
             chips.push({ id: chId, label: P.chip(chipA, chipB, year !== null ? String(year) : '') });
             // Approving a couple's draft in the research (spec 027 §5.3): the research finds the family by both partners.
-            const coupleApprove = this.coupleStoryApproveUrl(u.id);
+            const coupleApprove = browse ? null : this.coupleStoryApproveUrl(u.id);
             const mono = many ? `<span class="story-ch-mono" aria-hidden="true"><span>${esc(personInitials(person.firstName, person.lastName) || '?')}</span>`
                 + (real ? `<span>${esc(personInitials(real.firstName, real.lastName) || '?')}</span>` : '') + `</span>` : '';
             return `<section class="story-reader-couple story-reader-ch${many ? ' story-reader-ch--tint' : ''}" id="${chId}" data-partnership-id="${esc(u.id)}">
@@ -317,17 +355,18 @@ export const personSourcesMethods = uiModule({
                         ${coupleApprove ? `<div class="story-ch-actions">${approveBtn(`data-approve-partnership="${esc(u.id)}"`)}</div>` : ''}
                     </div>
                     ${nv ? nvBanner(nv, `data-partnership-id="${esc(u.id)}"`) : ''}
-                    <div class="story-reader-text">${storyProseHtml(st.text, { title: st.title })}</div>
+                    <div class="story-reader-text">${storyProseHtml(named(st.text), { title: st.title })}</div>
                     ${extraHtml(st)}
                 </section>`;
         }).join('');
 
         const chipsHtml = many ? `<nav class="story-chips" aria-label="${esc(P.chipsLabel)}">${chips.map((ch, i) =>
-            `<button type="button" class="story-chip" data-chapter="${ch.id}"${i === 0 ? ' aria-current="true"' : ''}>${esc(ch.label)}</button>`).join('')}</nav>` : '';
+            `<button type="button" class="story-chip sel-opt" data-chapter="${ch.id}"${i === 0 ? ' aria-current="true"' : ''}>${esc(ch.label)}</button>`).join('')}</nav>` : '';
 
         const overlay = document.createElement('div');
         overlay.className = 'modal-overlay active';
         overlay.id = STORY_ID;
+        overlay.dataset.personId = personId;
         overlay.innerHTML = `
             <div class="modal modal--md story-reader${many ? ' story-reader--chapters' : ''}" role="dialog" data-dialog-kind="info" aria-modal="true" aria-labelledby="person-story-heading">
                 <div class="modal-header">
@@ -370,6 +409,7 @@ export const personSourcesMethods = uiModule({
         normalizeModal(overlay.querySelector('.modal') as HTMLElement);
         if (many) wireStoryChips(overlay);
         (overlay.querySelector('#person-story-body') as HTMLElement).focus({ preventScroll: true });
+        hookBrowseRedraw(this);
     },
 
     closePersonStoryDialog(): void {

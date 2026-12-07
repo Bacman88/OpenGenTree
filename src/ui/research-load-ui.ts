@@ -11,11 +11,14 @@
  */
 
 import { strings } from '../strings.js';
-import { StromData, LifeEventType, isGender } from '../types.js';
+import { StromData, LifeEventType } from '../types.js';
+import { isGender } from '../model-values.js';
 import { diffValues, ValueChange } from '../research-changes.js';
 import { formatFlexDate } from '../dates.js';
+import { diffLines } from '../line-diff.js';
 import { uiModule } from './module.js';
 import { normalizeModal } from './modal-skeleton.js';
+import { currentTreeLoad } from './tree-load-progress.js';
 
 const LOAD_ID = 'research-load-modal';
 /** Rows shown before "and N more". */
@@ -62,6 +65,23 @@ function fieldLabel(row: ValueChange): string {
     }
 }
 
+/**
+ * A note both versions have, line by line: kept lines as they are, removed
+ * ones struck through, added or changed ones marked new (the whole old text
+ * struck through read as if everything went, when the research only added a
+ * paragraph). Null: not a note on both sides (its usual "here → there").
+ */
+function noteDiffHtml(row: ValueChange): string | null {
+    if (row.field !== 'notes' || !row.here || !row.there) return null;
+    const lines = diffLines(row.here, row.there).map(part => {
+        const text = esc(part.text);
+        if (part.op === 'del') return `<del class="research-load-line research-load-line--del">${text}</del>`;
+        if (part.op === 'add') return `<ins class="research-load-line research-load-line--add">${text}</ins>`;
+        return `<span class="research-load-line research-load-line--same">${text}</span>`;
+    });
+    return `<div class="research-load-note">${lines.join('')}</div>`;
+}
+
 function valueText(row: ValueChange, value: string): string {
     if (!value) return row.field === 'person' ? '' : '–';
     if (row.field === 'gender') return isGender(value) ? strings.gender[value] : value;
@@ -79,14 +99,20 @@ export const researchLoadMethods = uiModule({
      */
     askResearchLoad(treeName: string, versionDate: string, here: StromData, there: StromData,
         opts: { off?: boolean; notWritten?: number; images?: { label: string; detail: string; checked: boolean };
-            decided?: { intro: string; later: string; rows: (row: ValueChange) => boolean } } = {}): Promise<{ choice: 'load' | 'copy'; images: boolean } | null> {
+            decided?: { intro: string; later: string; rows: (row: ValueChange) => boolean };
+            hypotheses?: ReadonlyArray<{ personName: string; text: string; inApp: boolean }> } = {}): Promise<{ choice: 'load' | 'copy'; images: boolean } | null> {
         document.querySelectorAll(`#${LOAD_ID}`).forEach(el => el.remove());
+        // The load's progress toast goes while it is asked, and comes back after Load (waiting buttons §2.3).
+        currentTreeLoad()?.pause();
         const s = strings.sync;
         const diff = diffValues(here, there);
         const decided = opts.decided;
         // The decided values first, the rest in their order.
         if (decided) diff.rows = [...diff.rows.filter(r => decided.rows(r)), ...diff.rows.filter(r => !decided.rows(r))];
-        const people = new Set(diff.rows.map(r => r.personId)).size;
+        // The people of the value rows and of the hypotheses' rows (spec 074 DEV §5), each once.
+        const rowNames = new Set(diff.rows.map(r => r.name));
+        const people = new Set(diff.rows.map(r => r.personId)).size
+            + new Set((opts.hypotheses ?? []).map(h => h.personName).filter(n => !rowNames.has(n))).size;
         const row = (r: ValueChange, first: boolean): string => {
             const here = valueText(r, r.here);
             const there = r.field === 'person' ? s.fieldPersonGone : valueText(r, r.there);
@@ -95,15 +121,24 @@ export const researchLoadMethods = uiModule({
                 + `<td class="research-load-field">${esc(fieldLabel(r))}${decided?.rows(r)
                     ? ` <span class="research-load-conflict research-load-decided">${esc(s.conflictDecidedTag)}</span>`
                     : r.conflict ? ` <span class="research-load-conflict">${esc(s.conflictTag)}</span>` : ''}</td>`
-                + `<td class="research-load-change"><span class="research-load-here">${esc(here)}</span> <span aria-hidden="true">→</span> <span class="research-load-there">${esc(there)}</span></td>`
+                + `<td class="research-load-change">${noteDiffHtml(r)
+                    ?? `<span class="research-load-here">${esc(here)}</span> <span aria-hidden="true">→</span> <span class="research-load-there">${esc(there)}</span>`}</td>`
                 + '</tr>';
         };
-        const rows = diff.rows.map((r, i) => row(r, i === 0 || diff.rows[i - 1].personId !== r.personId || diff.rows[i - 1].name !== r.name));
+        // A hypothesis decided (spec 074 DEV §5): its row first, "in the app" for one decided here.
+        const hypoRows = (opts.hypotheses ?? []).map((h, i) => `<tr class="research-load-hypo${i === 0 ? ' is-first' : ''}">`
+            + `<td class="research-load-who">${esc(h.personName)}</td>`
+            + `<td class="research-load-field" colspan="2">${esc(h.text)}${h.inApp ? ` <span class="research-load-inapp">${esc(strings.research.hypoInApp)}</span>` : ''}</td>`
+            + '</tr>');
+        const rows = [...hypoRows, ...diff.rows.map((r, i) => row(r, i === 0 || diff.rows[i - 1].personId !== r.personId || diff.rows[i - 1].name !== r.name))];
         const more = Math.max(0, rows.length - ROWS_SHOWN);
         // After a decision: Later or Load, never a copy.
         const overwrite = !decided && (!!opts.off || (opts.notWritten ?? 0) > 0);
         const warn = [opts.off ? s.offOverwrite : '', (opts.notWritten ?? 0) > 0 ? s.loadOverNotWritten(opts.notWritten!) : ''].filter(Boolean);
         const added = diff.addedPersons + diff.addedFacts > 0 ? s.loadAdded(diff.addedPersons, diff.addedFacts) : '';
+        // A number only added to sources' places: a sentence each, not a row at every citation (not counted as changes).
+        const numbers = [diff.numbersAdded.image ? s.loadImageNumbers(diff.numbersAdded.image) : '',
+            diff.numbersAdded.folio ? s.loadFolioNumbers(diff.numbersAdded.folio) : ''].filter(Boolean);
         const overlay = document.createElement('div');
         overlay.className = 'modal-overlay active';
         overlay.id = LOAD_ID;
@@ -127,6 +162,7 @@ export const researchLoadMethods = uiModule({
                     </div>
                     ${more ? `<button type="button" class="link-button research-load-more" id="research-load-more" aria-expanded="false" data-more-label="${esc(s.loadMore(more))}">${esc(s.loadMore(more))}</button>` : ''}`
                     : `<p class="research-load-nothing">${esc(s.nothingOverwritten)}</p>`}
+                    ${numbers.map(n => `<p class="research-load-numbers">${esc(n)}</p>`).join('')}
                     ${added ? `<p class="research-load-added">${esc(added)}</p>` : ''}
                     ${opts.images ? `
                     <label class="research-load-images"><input type="checkbox" id="research-load-images"${opts.images.checked ? ' checked' : ''}>
@@ -155,6 +191,7 @@ export const researchLoadMethods = uiModule({
             const finish = (choice: 'load' | 'copy' | null): void => {
                 const images = overlay.querySelector<HTMLInputElement>('#research-load-images')?.checked ?? false;
                 this.closeResearchLoad();
+                if (choice) currentTreeLoad()?.resume();
                 resolve(choice ? { choice, images } : null);
             };
             this.researchLoadResolve = () => finish(null);

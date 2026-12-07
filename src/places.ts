@@ -19,7 +19,8 @@
  * the house field (splitPlaceHouses).
  */
 
-import { StromData, PersonId, PlaceGeo, LifeEventType, CoupleEventType } from './types.js';
+import { StromData, Person, PersonId, PlaceGeo, LifeEvent, LifeEventType, CoupleEvent, CoupleEventType } from './types.js';
+import type { SharedEventIndex } from './shared-events.js';
 import {
     bareNumber, foldText, houseWith, isNumberTok, KnownStreets, nameOf, numberedTown, splitStreet, streetOfHouse, tokens,
 } from './streets.js';
@@ -67,6 +68,32 @@ export interface PlaceUsage {
      * without a house (or one with no house field, the divorce).
      */
     houses: Map<PersonId, Map<string, Set<MapKind>>>;
+    /**
+     * The shared events here (spec 085 §2f), only when collected with the
+     * tree's index of shared events: each one row of the map's bubble however
+     * many persons it has. Only events of at least two persons here; a copy
+     * whose other persons are not here (out of scope, another place) counts
+     * as its person's own fact (`solo`).
+     */
+    shares?: PlaceShare[];
+    /**
+     * With `shares`: each person's facts here that are not one of them, by
+     * house as `houses` — the bubble's person rows. A person whose only fact
+     * here is a shared event has none.
+     */
+    solo?: Map<PersonId, Map<string, Set<MapKind>>>;
+}
+
+/** A shared event at a place: one row of the map's bubble (spec 085 §2f). */
+export interface PlaceShare {
+    shareId: string;
+    /** The house of its copies here as written ('' none). */
+    house: string;
+    kind: MapKind;
+    /** The first copy here (its type, label and date). */
+    event: LifeEvent;
+    /** Its persons here, in the order of its "Shared with". */
+    personIds: PersonId[];
 }
 
 /**
@@ -74,7 +101,7 @@ export interface PlaceUsage {
  * kind and the people it belongs to (a couple's fact belongs to both
  * partners). The setters write into the data walked — callers walk a copy.
  */
-interface PlaceFact {
+export interface PlaceFact {
     place: string | undefined;
     /** The fact's house field; undefined when empty or when it has none. */
     house: string | undefined;
@@ -83,6 +110,16 @@ interface PlaceFact {
     date: string | undefined;
     kind: MapKind;
     persons: PersonId[];
+    /** A person's own event (not a couple's): the event itself. */
+    event?: LifeEvent;
+    /** A couple's own event (not the wedding or the divorce): the event itself. */
+    coupleEvent?: CoupleEvent;
+    /**
+     * Which field this is, stable while the tree keeps it: `birth:<person>`,
+     * `death:<person>`, `event:<event id>`, `wedding:<union>`, `divorce:<union>`,
+     * `coupleEvent:<event id>`.
+     */
+    ref: string;
     setPlace(value: string | undefined): void;
     setHouse(value: string | undefined): void;
 }
@@ -99,18 +136,18 @@ export function forEachPlaceFact(data: StromData, visit: (fact: PlaceFact) => vo
         const who = [person.id];
         visit({
             place: person.birthPlace, house: person.birthAddress, hasHouseField: true, date: person.birthDate,
-            kind: 'birth', persons: who,
+            kind: 'birth', persons: who, ref: `birth:${person.id}`,
             setPlace: v => { person.birthPlace = v; }, setHouse: v => { person.birthAddress = v; },
         });
         visit({
             place: person.deathPlace, house: person.deathAddress, hasHouseField: true, date: person.deathDate,
-            kind: 'death', persons: who,
+            kind: 'death', persons: who, ref: `death:${person.id}`,
             setPlace: v => { person.deathPlace = v; }, setHouse: v => { person.deathAddress = v; },
         });
         for (const ev of person.events ?? []) {
             visit({
                 place: ev.place, house: ev.address, hasHouseField: true, date: ev.date,
-                kind: lifeEventKind(ev.type), persons: who,
+                kind: lifeEventKind(ev.type), persons: who, event: ev, ref: `event:${ev.id}`,
                 setPlace: v => { ev.place = v; }, setHouse: v => { ev.address = v; },
             });
         }
@@ -119,19 +156,19 @@ export function forEachPlaceFact(data: StromData, visit: (fact: PlaceFact) => vo
         const couple = [union.person1Id, union.person2Id];
         visit({
             place: union.startPlace, house: union.address, hasHouseField: true, date: union.startDate,
-            kind: 'wedding', persons: couple,
+            kind: 'wedding', persons: couple, ref: `wedding:${union.id}`,
             setPlace: v => { union.startPlace = v; }, setHouse: v => { union.address = v; },
         });
         // The divorce has no house field of its own (union.address is the wedding's).
         visit({
             place: union.endPlace, house: undefined, hasHouseField: false, date: union.endDate,
-            kind: 'event', persons: couple,
+            kind: 'event', persons: couple, ref: `divorce:${union.id}`,
             setPlace: v => { union.endPlace = v; }, setHouse: none,
         });
         for (const ev of union.events ?? []) {
             visit({
                 place: ev.place, house: ev.address, hasHouseField: true, date: ev.date,
-                kind: coupleEventKind(ev.type), persons: couple,
+                kind: coupleEventKind(ev.type), persons: couple, coupleEvent: ev, ref: `coupleEvent:${ev.id}`,
                 setPlace: v => { ev.place = v; }, setHouse: v => { ev.address = v; },
             });
         }
@@ -160,10 +197,23 @@ export function placeKey(raw: string): string {
  * fields. Without `kinds` every fact counts.
  */
 export function collectPlaces(
-    data: StromData, personFilter?: ReadonlySet<PersonId>, kinds?: ReadonlySet<MapKind>,
+    data: StromData, personFilter?: ReadonlySet<PersonId>, kinds?: ReadonlySet<MapKind>, shared?: SharedEventIndex,
 ): Map<string, PlaceUsage> {
     const out = new Map<string, PlaceUsage>();
     const kept = (id: PersonId): boolean => !personFilter || personFilter.has(id);
+    // With the index (the map, spec 085 §2f): a copy of a shared event is gathered
+    // by its share; the other facts are each person's own (`solo`).
+    const shareRows = new Map<PlaceUsage, Map<string, PlaceShare>>();
+    // Who is already in an entry's personIds: a lookup, not includes() (that was
+    // quadratic in a village's people — 40 s of the first render at 100 000, spec 160).
+    const listed = new Map<PlaceUsage, Set<PersonId>>();
+    const addKind = (to: Map<PersonId, Map<string, Set<MapKind>>>, id: PersonId, house: string, kind: MapKind): void => {
+        const byHouse = to.get(id) ?? new Map<string, Set<MapKind>>();
+        const hk = byHouse.get(house) ?? new Set<MapKind>();
+        hk.add(kind);
+        byHouse.set(house, hk);
+        to.set(id, byHouse);
+    };
 
     forEachPlaceFact(data, fact => {
         const value = fact.place?.trim();
@@ -182,19 +232,50 @@ export function collectPlaces(
         entry.variants.set(value, (entry.variants.get(value) ?? 0) + 1);
         entry.count++;
         const house = fact.house?.trim() ?? '';
+        let ids = listed.get(entry);
+        if (!ids) { ids = new Set(); listed.set(entry, ids); }
         for (const id of who) {
-            if (!entry.personIds.includes(id)) entry.personIds.push(id);
+            if (!ids.has(id)) { ids.add(id); entry.personIds.push(id); }
             const k = entry.kinds.get(id) ?? new Set<MapKind>();
             k.add(fact.kind);
             entry.kinds.set(id, k);
-            const byHouse = entry.houses.get(id) ?? new Map<string, Set<MapKind>>();
-            const hk = byHouse.get(house) ?? new Set<MapKind>();
-            hk.add(fact.kind);
-            byHouse.set(house, hk);
-            entry.houses.set(id, byHouse);
+            addKind(entry.houses, id, house, fact.kind);
+        }
+        if (shared) {
+            const shareId = fact.event ? shared.shareOf.get(`${who[0]}\u0000${fact.event.id}`) : undefined;
+            if (shareId && fact.event) {
+                const rows = shareRows.get(entry) ?? new Map<string, PlaceShare>();
+                const rowKey = `${shareId}\u0000${houseKey(house)}`;
+                const row = rows.get(rowKey) ?? { shareId, house, kind: fact.kind, event: fact.event, personIds: [] };
+                if (!row.personIds.includes(who[0])) row.personIds.push(who[0]);
+                rows.set(rowKey, row);
+                shareRows.set(entry, rows);
+            } else {
+                entry.solo ??= new Map();
+                for (const id of who) addKind(entry.solo, id, house, fact.kind);
+            }
         }
         out.set(key, entry);
     });
+
+    if (shared) {
+        for (const entry of out.values()) {
+            entry.solo ??= new Map();
+            const shares: PlaceShare[] = [];
+            for (const row of shareRows.get(entry)?.values() ?? []) {
+                // A copy alone here is its person's own fact.
+                if (row.personIds.length < 2) {
+                    addKind(entry.solo, row.personIds[0], row.house, row.kind);
+                    continue;
+                }
+                const order = (shared.shares.get(row.shareId) ?? []).map(c => c.personId);
+                const at = (id: PersonId): number => { const i = order.indexOf(id); return i < 0 ? order.length : i; };
+                row.personIds.sort((a, b) => at(a) - at(b));
+                shares.push(row);
+            }
+            entry.shares = shares;
+        }
+    }
 
     // The display spelling is the one used most (stable tiebreak: alphabetical).
     for (const entry of out.values()) {
@@ -202,6 +283,24 @@ export function collectPlaces(
             .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0][0];
     }
     return out;
+}
+
+/**
+ * Whether a person has a place the map can show (any of its kinds: birth,
+ * death, a wedding or divorce, a person's or a couple's other event) — the
+ * same facts collectPlaces gathers. "No place" of the map's selection and
+ * of the Table's chip (spec 098 §5); a place without coordinates counts.
+ */
+export function personHasMapPlace(person: Person, data: StromData): boolean {
+    const has = (raw: string | undefined): boolean => { const v = raw?.trim(); return !!v && !!placeKey(v); };
+    if (has(person.birthPlace) || has(person.deathPlace)) return true;
+    if ((person.events ?? []).some(ev => has(ev.place))) return true;
+    for (const uid of person.partnerships ?? []) {
+        const union = data.partnerships[uid];
+        if (!union || (union.person1Id !== person.id && union.person2Id !== person.id)) continue;
+        if (has(union.startPlace) || has(union.endPlace) || (union.events ?? []).some(ev => has(ev.place))) return true;
+    }
+    return false;
 }
 
 /** Sorted list for pickers and the places manager: most used first, then alphabetical. */
@@ -406,6 +505,11 @@ export function houseIsStreet(text: string): boolean {
     return houseOrder(text).cls !== 0;
 }
 
+/** Does a house text hold a number ("16", "čp. 4", "Kopřivná 12"), not only words ("mlýn", "Kopřivná")? */
+export function houseHasNumber(text: string): boolean {
+    return houseOrder(text).cls !== 2;
+}
+
 /**
  * The same house however it is written: "16", "čp. 16", "Haus Nr. 16" and
  * "House No. 16" are one house; "Kopřivná 12" and "kopřivná 12" too.
@@ -414,6 +518,18 @@ export function houseKey(text: string): string {
     const o = houseOrder(text);
     if (o.cls === 2) return o.text;
     return o.street ? `${o.street} ${o.rest}` : o.rest;
+}
+
+/**
+ * Two house texts naming the same number: the same `houseKey`, or one written without its street ("2", "čp. 2")
+ * and the other with it ("Jalovcová 2"), the number alike. Two streets ("Jalovcová 2", "Zvonková 2") differ.
+ */
+export function sameHouseNumber(a: string, b: string): boolean {
+    if (houseKey(a) === houseKey(b)) return true;
+    const x = houseOrder(a);
+    const y = houseOrder(b);
+    if (x.cls === 2 || y.cls === 2) return false;
+    return (x.cls === 0 || y.cls === 0) && x.rest === y.rest;
 }
 
 const houseCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
@@ -437,7 +553,7 @@ export function compareHouses(a: string, b: string): number {
 }
 
 /** The house of a fact at a place that holds `house`, beside the fact's own house field. */
-function factHouse(house: string, had: string | undefined): string | undefined {
+export function factHouse(house: string, had: string | undefined): string | undefined {
     const h = had?.trim();
     if (!h) return house;
     // the same house written another way ("16" and "čp. 16"): keep the field as it is
@@ -471,6 +587,10 @@ export interface TownHouse {
     persons: Map<PersonId, Set<MapKind>>;
     /** The tree's places this house comes from (the town's own place for a house field there). */
     placeKeys: string[];
+    /** The bubble's person rows: `persons` without the facts that are `shares` (all of `persons` without an index). */
+    solo: Map<PersonId, Set<MapKind>>;
+    /** The shared events at this house (spec 085 §2f), each one row. */
+    shares: PlaceShare[];
 }
 
 /** A map point of one place, as today. */
@@ -500,12 +620,63 @@ export interface TownPoint {
     houses: TownHouse[];
     /** The people with a fact at the town itself without a house, with those facts' kinds. */
     noHouse: Map<PersonId, Set<MapKind>>;
+    /** `noHouse` as the bubble's person rows (see TownHouse.solo). */
+    noHouseSolo: Map<PersonId, Set<MapKind>>;
+    /** The shared events at the town without a house. */
+    noHouseShares: PlaceShare[];
     /** Distinct people in the point (houses and no house). */
     personCount: number;
     houseCount: number;
+    /** The houses the point itself stands for (its "⌂ N" tag): those without a point of their own (spec 030 §9). */
+    housesHere: number;
 }
 
 export type MapPoint = PlacePoint | TownPoint;
+
+/** Whether a person has a fact at a map point (a town's: at one of its houses or at the town itself). */
+export function mapPointHasPerson(point: MapPoint, personId: string): boolean {
+    if (point.type === 'place') return point.usage.personIds.includes(personId as PersonId);
+    return point.noHouse.has(personId as PersonId) || point.houses.some(h => h.persons.has(personId as PersonId));
+}
+
+/** Everybody with a fact at a map point (a town's: at its houses and at the town itself). */
+export function mapPointPersonIds(point: MapPoint): Set<PersonId> {
+    if (point.type === 'place') return new Set(point.usage.personIds);
+    const out = new Set<PersonId>(point.noHouse.keys());
+    for (const h of point.houses) for (const id of h.persons.keys()) out.add(id);
+    return out;
+}
+
+/** A place's person rows of the bubble: each person with the kinds of their own facts (spec 085 §2f). */
+export function soloPersons(usage: PlaceUsage): Map<PersonId, Set<MapKind>> {
+    if (!usage.solo) return usage.kinds;
+    const out = new Map<PersonId, Set<MapKind>>();
+    for (const id of usage.personIds) {
+        const byHouse = usage.solo.get(id);
+        if (!byHouse) continue;
+        const set = new Set<MapKind>();
+        for (const kinds of byHouse.values()) kinds.forEach(k => set.add(k));
+        out.set(id, set);
+    }
+    return out;
+}
+
+/**
+ * The number on a point's marker: the rows of its bubble (spec 085 §2f) —
+ * a person per own facts there, a shared event once however many persons
+ * it has. A town counts each person and each shared event once over all
+ * its houses. Without shared events: its people, as before.
+ */
+export function mapPointRowCount(point: MapPoint): number {
+    if (point.type === 'place') return soloPersons(point.usage).size + (point.usage.shares?.length ?? 0);
+    const people = new Set<PersonId>(point.noHouseSolo.keys());
+    const shares = new Set<string>(point.noHouseShares.map(r => r.shareId));
+    for (const h of point.houses) {
+        for (const id of h.solo.keys()) people.add(id);
+        for (const r of h.shares) shares.add(r.shareId);
+    }
+    return people.size + shares.size;
+}
 
 /** The prefix of a town point's key and of showPlacesManager's town target. */
 export const TOWN_POINT_PREFIX = 'town:';
@@ -528,9 +699,11 @@ export const TOWN_POINT_PREFIX = 'town:';
  *     own, also when its name holds a house and its facts a house field.
  * A person is listed under every house they have a fact at, and under "no
  * house" for facts at the town without a house. Points keep the input order
- * (a town point where its first place stood).
+ * (a town point where its first place stood). `withPoint`: the ids of
+ * houses drawn as points of their own ("<townKey>|<houseKey>", the Family
+ * houses layer): the town's tag (`housesHere`) counts only the others.
  */
-export function groupTownPoints(places: readonly MappedPlaceInput[], known?: KnownStreets): MapPoint[] {
+export function groupTownPoints(places: readonly MappedPlaceInput[], known?: KnownStreets, withPoint?: ReadonlySet<string>): MapPoint[] {
     interface Member { place: MappedPlaceInput; parsed: PlaceHouse }
     const members = new Map<string, Member[]>();
     const memberOf = new Map<string, string>();
@@ -554,8 +727,14 @@ export function groupTownPoints(places: readonly MappedPlaceInput[], known?: Kno
     const buildTown = (townKey: string): TownPoint => {
         const own = memberOf.has(townKey) ? undefined : byKey.get(townKey);
         const list = members.get(townKey) ?? [];
-        const houses = new Map<string, { texts: Map<string, number>; persons: Map<PersonId, Set<MapKind>>; placeKeys: Set<string> }>();
+        interface HouseAcc {
+            texts: Map<string, number>; persons: Map<PersonId, Set<MapKind>>; placeKeys: Set<string>;
+            solo: Map<PersonId, Set<MapKind>>; shares: PlaceShare[];
+        }
+        const houses = new Map<string, HouseAcc>();
         const noHouse = new Map<PersonId, Set<MapKind>>();
+        const noHouseSolo = new Map<PersonId, Set<MapKind>>();
+        const noHouseShares: PlaceShare[] = [];
         const people = new Set<PersonId>();
         const addKinds = (to: Map<PersonId, Set<MapKind>>, id: PersonId, kinds: ReadonlySet<MapKind>): void => {
             const set = to.get(id) ?? new Set<MapKind>();
@@ -563,14 +742,26 @@ export function groupTownPoints(places: readonly MappedPlaceInput[], known?: Kno
             to.set(id, set);
             people.add(id);
         };
-        const addHouse = (text: string, id: PersonId, kinds: ReadonlySet<MapKind>, from: string): void => {
+        const houseOf = (text: string, from: string): HouseAcc => {
             const key = houseKey(text);
-            const h = houses.get(key) ?? { texts: new Map<string, number>(), persons: new Map(), placeKeys: new Set<string>() };
-            h.texts.set(text, (h.texts.get(text) ?? 0) + 1);
-            addKinds(h.persons, id, kinds);
+            const h = houses.get(key) ?? { texts: new Map<string, number>(), persons: new Map(), placeKeys: new Set<string>(), solo: new Map(), shares: [] };
             h.placeKeys.add(from);
             houses.set(key, h);
+            return h;
         };
+        const addHouse = (text: string, id: PersonId, kinds: ReadonlySet<MapKind>, from: string): void => {
+            const h = houseOf(text, from);
+            h.texts.set(text, (h.texts.get(text) ?? 0) + 1);
+            addKinds(h.persons, id, kinds);
+        };
+        // A shared event's row joins the same one of another place of the town (its persons added).
+        const addShare = (to: PlaceShare[], row: PlaceShare, house: string): void => {
+            const same = to.find(r => r.shareId === row.shareId);
+            if (same) { for (const id of row.personIds) if (!same.personIds.includes(id)) same.personIds.push(id); }
+            else to.push({ ...row, house, personIds: [...row.personIds] });
+        };
+        // The person rows: each person's own facts (all facts without the index).
+        const soloOf = (u: PlaceUsage): Map<PersonId, Map<string, Set<MapKind>>> => u.solo ?? u.houses;
         if (own) {
             for (const [id, byHouse] of own.usage.houses) {
                 for (const [text, kinds] of byHouse) {
@@ -578,10 +769,24 @@ export function groupTownPoints(places: readonly MappedPlaceInput[], known?: Kno
                     else addKinds(noHouse, id, kinds);
                 }
             }
+            for (const [id, byHouse] of soloOf(own.usage)) {
+                for (const [text, kinds] of byHouse) addKinds(text ? houseOf(text, own.key).solo : noHouseSolo, id, kinds);
+            }
+            for (const row of own.usage.shares ?? []) {
+                if (row.house) addShare(houseOf(row.house, own.key).shares, row, row.house);
+                else addShare(noHouseShares, row, '');
+            }
         }
         for (const { place, parsed } of list) {
             for (const [id, byHouse] of place.usage.houses) {
                 for (const [had, kinds] of byHouse) addHouse(factHouse(parsed.house, had) ?? parsed.house, id, kinds, place.key);
+            }
+            for (const [id, byHouse] of soloOf(place.usage)) {
+                for (const [had, kinds] of byHouse) addKinds(houseOf(factHouse(parsed.house, had) ?? parsed.house, place.key).solo, id, kinds);
+            }
+            for (const row of place.usage.shares ?? []) {
+                const house = factHouse(parsed.house, row.house) ?? parsed.house;
+                addShare(houseOf(house, place.key).shares, row, house);
             }
         }
         const most = (m: Map<string, number>): string =>
@@ -589,7 +794,8 @@ export function groupTownPoints(places: readonly MappedPlaceInput[], known?: Kno
         const spellings = new Map<string, number>();
         for (const { place, parsed } of list) spellings.set(parsed.town, (spellings.get(parsed.town) ?? 0) + place.usage.count);
         const houseList: TownHouse[] = [...houses.entries()].map(([key, h]) => ({
-            key, house: most(h.texts), persons: h.persons, placeKeys: [...h.placeKeys],
+            key, house: h.texts.size ? most(h.texts) : h.shares[0]?.house ?? '', persons: h.persons, placeKeys: [...h.placeKeys],
+            solo: h.solo, shares: h.shares,
         })).sort((a, b) => compareHouses(a.house, b.house));
         return {
             type: 'town',
@@ -601,8 +807,11 @@ export function groupTownPoints(places: readonly MappedPlaceInput[], known?: Kno
             placeKeys: [...(own ? [own.key] : []), ...list.map(m => m.place.key)],
             houses: houseList,
             noHouse,
+            noHouseSolo,
+            noHouseShares,
             personCount: people.size,
             houseCount: houseList.length,
+            housesHere: withPoint ? houseList.filter(h => !withPoint.has(`${townKey}|${h.key}`)).length : houseList.length,
         };
     };
 
@@ -645,7 +854,7 @@ export interface TownHousePlace {
  * geocoder did not find "<Town> N" as a place of its own (coordinates without
  * byTown).
  */
-function bareOffers(data: StromData, known: KnownStreets): (u: PlaceUsage, key: string) => boolean {
+export function bareOffers(data: StromData, known: KnownStreets): (u: Pick<PlaceUsage, 'display'>, key: string) => boolean {
     const towns = new Set<string>();
     const parts = new Set<string>();
     const partOf = (first: string): void => {

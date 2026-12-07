@@ -63,6 +63,7 @@ describe('values the research version would overwrite', () => {
         expect(diffValues(here, there)).toEqual({
             rows: [], addedPersons: 0, addedFacts: 1,
             filled: [{ personId: 'a', name: 'Ida Berg', field: 'birthDate', here: '', there: '1825', date: true }],
+            numbersAdded: { image: 0, folio: 0 },
         });
     });
 
@@ -81,7 +82,7 @@ describe('values the research version would overwrite', () => {
             ev('t3', { type: 'occupation', note: 'sedlák' }),
             ev('t4', { type: 'residence', place: 'Voss', date: '1950' }),
         ] })]);
-        expect(diffValues(here, same)).toEqual({ rows: [], addedPersons: 0, addedFacts: 0, filled: [] });
+        expect(diffValues(here, same)).toEqual({ rows: [], addedPersons: 0, addedFacts: 0, filled: [], numbersAdded: { image: 0, folio: 0 } });
         // Changed there: the occupation's value (one of its type each side), the residence's place (same date);
         // the custom one gone; a new one added.
         const there = tree([person('a', 'Ida', { events: [
@@ -97,5 +98,22 @@ describe('values the research version would overwrite', () => {
             ['eventPlace', 'residence', 'Voss', 'Bergen'],
         ]);
         expect(d.addedFacts).toBe(1);
+    });
+
+    it('a note line an earlier import made of the age at the birth is no change where the research has that age (1109)', () => {
+        // Stored before: BIRT > AGE became a line of the note, in the language of the import.
+        const here = tree([person('a', 'Ida', { notes: 'Narození: Věk: 32 let\nKmotr z Voss' })]);
+        const there = tree([person('a', 'Ida', { notes: 'Kmotr z Voss', birthAge: '32 years' })]);
+        expect(diffValues(here, there).rows).toEqual([]);
+        // Another age, or text the research does not have, is still a change.
+        const other = tree([person('a', 'Ida', { notes: 'Kmotr z Voss', birthAge: '33 years' })]);
+        expect(diffValues(here, other).rows.map(r => r.field)).toEqual(['notes']);
+        const more = tree([person('a', 'Ida', { notes: 'Birth: Age: 32 years\nKmotr z Voss\nVlastní řádek' })]);
+        expect(diffValues(more, there).rows).toEqual([
+            { personId: 'a', name: 'Ida Berg', field: 'notes', here: 'Birth: Age: 32 years\nKmotr z Voss\nVlastní řádek', there: 'Kmotr z Voss' },
+        ]);
+        // Without the age there, the line is the user's note.
+        const noAge = tree([person('a', 'Ida', { notes: 'Kmotr z Voss' })]);
+        expect(diffValues(here, noAge).rows.map(r => r.field)).toEqual(['notes']);
     });
 });

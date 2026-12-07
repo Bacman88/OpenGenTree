@@ -17,7 +17,7 @@ async function sampleTree(page: Page, density = 'normal', fields?: unknown): Pro
     await seedSetting(page, 'cardDensity', density);
     if (fields) await seedSetting(page, 'cardFields', fields);
     await openApp(page);
-    await page.getByRole('button', { name: 'Try a sample tree' }).click();
+    await page.getByRole('button', { name: 'Try the small sample' }).click();
     await expect(card(page, 'Johan')).toBeVisible();
 }
 
@@ -44,7 +44,7 @@ test('five tiles with a small card each, one chosen with its sentence; a click c
     await expect(row(page).locator('[role="radio"][tabindex="-1"]')).toHaveCount(4);
     // A real card a tile, hidden from the reader, without signals (unreadable that small).
     await expect(row(page).locator('.card-type-thumb[aria-hidden="true"] .person-card')).toHaveCount(5);
-    await expect(row(page).locator('.card-type-thumb .card-signal, .card-type-thumb .card-signal-dot, .card-type-thumb .card-state')).toHaveCount(0);
+    await expect(row(page).locator('.card-type-thumb .card-signal, .card-type-thumb .card-signal-dot, .card-type-thumb .card-status-mark')).toHaveCount(0);
     // A quarter of the card: Normal's 188 × 64 box drawn 47 × 16.
     const normalThumb = await tile(page, 'Normal').locator('.card-type-thumb-box').boundingBox();
     expect([Math.round(normalThumb!.width), Math.round(normalThumb!.height)]).toEqual([47, 16]);
@@ -238,17 +238,12 @@ test('phone held sideways: one segment of five names, no small cards, a thumb hi
     expect(new Set(boxes.map(b => b.top)).size).toBe(1);
     for (let i = 1; i < boxes.length; i++) expect(Math.abs(boxes[i].left - boxes[i - 1].right)).toBeLessThanOrEqual(1);
     for (const b of boxes) expect(b.h).toBeGreaterThanOrEqual(44);
-    // The chosen one filled, as a pressed segment button.
-    const fill = await tile(page, 'Detailed').evaluate(e => getComputedStyle(e).backgroundColor);
-    const primary = await page.evaluate(() => {
-        const probe = document.createElement('div');
-        probe.style.color = 'var(--primary)';
-        document.body.appendChild(probe);
-        const c = getComputedStyle(probe).color;
-        probe.remove();
-        return c;
-    });
-    expect(fill).toBe(primary);
+    // The chosen one framed, as a chosen segment cell (the one selection indicator: a 2 px inner frame, no fill).
+    const shadow = await tile(page, 'Detailed').evaluate(e => getComputedStyle(e).boxShadow);
+    expect(shadow).toMatch(/inset/);
+    expect(shadow).toMatch(/0px 0px 0px 2px/);
+    const other = await tile(page, 'Compact').evaluate(e => getComputedStyle(e).boxShadow);
+    expect(other).not.toMatch(/inset/);
 });
 
 /** The sentence under the row for each preset type, per language (src/strings.ts cardTypes.*Desc). */
@@ -310,4 +305,269 @@ test('Czech and German texts of the row, the notice and the note', async ({ page
     await host(page).getByRole('button', { name: 'Als Eigene bearbeiten' }).click();
     await expect(host(page).locator('.card-type-notice-text')).toHaveText('Eigene hat jetzt die Einstellungen von Detailliert.');
     await expect(host(page).getByRole('button', { name: 'Vorherige wiederherstellen' })).toBeVisible();
+});
+
+/**
+ * The corner map of a card (spec 066 P4 §2): the fullest card — the status
+ * mark, the story's fold, the lock, the action badge, ⇄ N on the bottom edge
+ * and ∞ N at its left — in every type, on a computer and on a 390px phone.
+ * Nothing of it covers another part or a text of the card. Václav (invented)
+ * married three times; one partner without children is not drawn ("▸ ∞ 1");
+ * the tree is imported twice, so he is in another tree (⇄ 1).
+ */
+async function fullestCard(page: Page, width: number): Promise<void> {
+    await page.setViewportSize({ width, height: width < 641 ? 844 : 900 });
+    await openApp(page);
+    await page.evaluate(async () => {
+        const P = (id: string, o: Record<string, unknown>) => ({ id, gender: 'male', isPlaceholder: false, partnerships: [], parentIds: [], childIds: [], ...o });
+        const persons = {
+            g1: P('g1', { firstName: 'Václav Bonifác', lastName: 'Kvapilík-Vlčinský', birthDate: '1800', birthPlace: 'Horní Lhota u Bystřice nad Pernštejnem',
+                deathDate: '1870', deathPlace: 'Horní Lhota', partnerships: ['u1', 'u2', 'u4'], childIds: ['p1', 'x1'], birthSourceIds: ['s1'],
+                story: { text: 'Hospodařil na čp. 12.', status: 'final' }, question: 'Kdy se oženil podruhé?', isLocked: true }),
+            g2: P('g2', { firstName: 'Anna', lastName: 'Vlková', gender: 'female', birthDate: '1805', partnerships: ['u1'], childIds: ['p1'] }),
+            gx: P('gx', { firstName: 'Rozálie', lastName: 'Dvořáková', gender: 'female', birthDate: '1810', partnerships: ['u2'], childIds: ['x1'] }),
+            gy: P('gy', { firstName: 'Kateřina', lastName: 'Malá', gender: 'female', birthDate: '1815', partnerships: ['u4'] }),
+            x1: P('x1', { firstName: 'Matěj', lastName: 'Vlk', birthDate: '1835', parentIds: ['g1', 'gx'] }),
+            p1: P('p1', { firstName: 'Jan', lastName: 'Vlk', birthDate: '1830', parentIds: ['g1', 'g2'], partnerships: ['u3'], childIds: ['f'] }),
+            p2: P('p2', { firstName: 'Marie', lastName: 'Nová', gender: 'female', birthDate: '1835', partnerships: ['u3'], childIds: ['f'] }),
+            f: P('f', { firstName: 'Josef', lastName: 'Vlk', birthDate: '1860', parentIds: ['p1', 'p2'] }),
+        };
+        const partnerships = {
+            u1: { id: 'u1', person1Id: 'g1', person2Id: 'g2', childIds: ['p1'], status: 'married', isPrimary: true },
+            u2: { id: 'u2', person1Id: 'g1', person2Id: 'gx', childIds: ['x1'], status: 'married' },
+            u3: { id: 'u3', person1Id: 'p1', person2Id: 'p2', childIds: ['f'], status: 'married', startDate: '1858' },
+            u4: { id: 'u4', person1Id: 'g1', person2Id: 'gy', childIds: [], status: 'married', startDate: '1850' },
+        };
+        const sources = { s1: { id: 's1', title: 'Matrika' } };
+        const dm = window.Strom.DataManager;
+        await dm.importAsNewTree({ persons, partnerships, sources } as never, 'Vlkovi A');
+        await dm.importAsNewTree({ persons, partnerships, sources } as never, 'Vlkovi B');
+        window.Strom.TreeRenderer.setFocus('f' as never);
+    });
+    await expect(card(page, 'Václav')).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+}
+
+for (const width of [1440, 390]) {
+    test(`${width}px: the corner map of the fullest card in every type — mark, fold, lock, badge, ⇄ and ∞ over nothing else (spec 066 P4 §2)`, async ({ page }) => {
+        await fullestCard(page, width);
+        const vaclav = card(page, 'Václav');
+        for (const type of ['compact', 'normal', 'detailed', 'register', 'custom']) {
+            await page.evaluate((d) => window.Strom.UI.setCardDensity(d as never), type);
+            await expect(page.locator('body')).toHaveAttribute('data-card-density', type);
+            for (const sel of [':scope > .card-status-mark', ':scope > .card-story', ':scope > .lock-icon', '.cross-tree-badge', '.hidden-partners-btn']) {
+                await expect(vaclav.locator(sel), `${type}: ${sel}`).toBeVisible();
+            }
+            await expect(vaclav.locator(type === 'compact' ? ':scope > .card-signal-dot' : '.card-signal'), `${type}: badge`).toBeVisible();
+            // Names are fitted a frame after the render (and again once the fonts load): wait for that.
+            const clash = () => vaclav.evaluate((el) => {
+                const parts = [':scope > .card-status-mark', ':scope > .card-story', ':scope > .lock-icon', '.cross-tree-badge',
+                    '.hidden-partners-btn', '.sibling-order-pill', '.card-signal', ':scope > .card-signal-dot']
+                    .flatMap(sel => [...el.querySelectorAll<HTMLElement>(sel)].filter(e => e.offsetWidth > 0)
+                        .map(e => ({ sel, r: e.getBoundingClientRect() })));
+                const hit = (a: DOMRect, b: DOMRect) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+                const out: string[] = [];
+                for (let i = 0; i < parts.length; i++) {
+                    for (let k = i + 1; k < parts.length; k++) if (hit(parts[i].r, parts[k].r)) out.push(`${parts[i].sel} × ${parts[k].sel}`);
+                }
+                // No text of the card under the corner's parts (the badge sits on the avatar, not on text).
+                const walker = document.createTreeWalker(el.querySelector('.card-body')!, NodeFilter.SHOW_TEXT);
+                for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+                    if (!n.textContent?.trim()) continue;
+                    const range = document.createRange();
+                    range.selectNodeContents(n);
+                    // A text cut with "…" is seen only inside the boxes that clip it.
+                    let clip = new DOMRect(-1e6, -1e6, 2e6, 2e6);
+                    for (let e = n.parentElement; e && e !== el; e = e.parentElement) {
+                        if (getComputedStyle(e).overflowX === 'visible') continue;
+                        const b = e.getBoundingClientRect();
+                        const l = Math.max(clip.left, b.left), t = Math.max(clip.top, b.top);
+                        clip = new DOMRect(l, t, Math.min(clip.right, b.right) - l, Math.min(clip.bottom, b.bottom) - t);
+                    }
+                    for (const raw of range.getClientRects()) {
+                        const l = Math.max(raw.left, clip.left), t = Math.max(raw.top, clip.top);
+                        const r = new DOMRect(l, t, Math.min(raw.right, clip.right) - l, Math.min(raw.bottom, clip.bottom) - t);
+                        if (r.width <= 0 || r.height <= 0) continue;
+                        for (const p of parts) if (p.sel !== '.card-signal' && hit(r, p.r)) out.push(`"${n.textContent.trim()}" × ${p.sel}`);
+                    }
+                }
+                return out;
+            });
+            await expect.poll(clash, { message: `${type}: parts over each other or over text` }).toEqual([]);
+            // The bottom edge ends 40px before the corner; the narrow compact card shows a bare ⇄.
+            await expect(vaclav.locator('.edge-bottom-right')).toHaveCSS('right', '40px');
+            if (type === 'compact') await expect(vaclav.locator('.cross-tree-badge .pill-count')).toBeHidden();
+            else await expect(vaclav.locator('.cross-tree-badge .pill-count')).toHaveText('1');
+        }
+        // A phone: no sideways scroll of the page.
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    });
+}
+
+/**
+ * Far zoom (30–55 %, spec 066 P4 §7): the status mark grows to stay readable
+ * (0.85 / zoom), so the card's text keeps clear of the grown mark too — on
+ * every card in view, in every type, from the band's top to its bottom.
+ */
+async function farZoomClear(page: Page, around: string): Promise<void> {
+    for (const type of ['compact', 'normal', 'detailed', 'register', 'custom']) {
+        await page.evaluate((d) => window.Strom.UI.setCardDensity(d as never), type);
+        await expect(page.locator('body')).toHaveAttribute('data-card-density', type);
+        for (const scale of [0.54, 0.5, 0.4, 0.31]) {
+            await card(page, around).evaluate((el, s) => {
+                const c = el as HTMLElement;
+                const wx = parseFloat(c.style.left) + c.offsetWidth / 2;
+                const wy = parseFloat(c.style.top) + c.offsetHeight / 2;
+                window.Strom.ZoomPan.zoomAroundWorldPoint(wx, wy, s, 0, (t: number) => t);
+            }, scale);
+            await expect(page.locator('#tree-canvas')).toHaveClass(/zoom-far/);
+            await expect(page.locator('#tree-canvas')).not.toHaveClass(/zoom-tiny/);
+            // Names are fitted a frame after the render: wait for that.
+            const clash = () => page.evaluate(() => {
+                const out: string[] = [];
+                const hit = (a: DOMRect, b: DOMRect) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+                for (const el of document.querySelectorAll<HTMLElement>('#tree-canvas .person-card')) {
+                    const markEl = el.querySelector<HTMLElement>(':scope > .card-status-mark');
+                    if (!markEl || markEl.offsetWidth === 0) continue;
+                    const mark = markEl.getBoundingClientRect();
+                    const body = el.querySelector('.card-body');
+                    if (!body) continue;
+                    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+                    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+                        if (!n.textContent?.trim()) continue;
+                        const range = document.createRange();
+                        range.selectNodeContents(n);
+                        // A text cut with "…" is seen only inside the boxes that clip it.
+                        let clip = new DOMRect(-1e6, -1e6, 2e6, 2e6);
+                        for (let e = n.parentElement; e && e !== el; e = e.parentElement) {
+                            if (getComputedStyle(e).overflowX === 'visible') continue;
+                            const b = e.getBoundingClientRect();
+                            const l = Math.max(clip.left, b.left), t = Math.max(clip.top, b.top);
+                            clip = new DOMRect(l, t, Math.min(clip.right, b.right) - l, Math.min(clip.bottom, b.bottom) - t);
+                        }
+                        for (const raw of range.getClientRects()) {
+                            const l = Math.max(raw.left, clip.left), t = Math.max(raw.top, clip.top);
+                            const r = new DOMRect(l, t, Math.min(raw.right, clip.right) - l, Math.min(raw.bottom, clip.bottom) - t);
+                            if (r.width > 0 && r.height > 0 && hit(r, mark)) out.push(`${el.dataset.id}: "${n.textContent.trim()}"`);
+                        }
+                    }
+                }
+                return out;
+            });
+            await expect.poll(clash, { message: `${type} at ${scale}: text under the status mark` }).toEqual([]);
+            // The mark stays readable: at least 10px on screen.
+            expect((await card(page, around).locator(':scope > .card-status-mark').boundingBox())!.height).toBeGreaterThanOrEqual(10);
+        }
+    }
+}
+
+test('far zoom: the grown status mark over no text of any card in any type, the cards with ⇄ (spec 066 P4 §7)', async ({ page }) => {
+    await fullestCard(page, 1440);
+    // Long bottom rows: the places run to the card's edge in the types with details.
+    await page.evaluate(() => {
+        const dm = window.Strom.DataManager;
+        const place = 'Horní Lhota u Bystřice nad Pernštejnem';
+        for (const p of Object.values(dm.getData().persons)) {
+            if (p.firstName === 'Václav Bonifác') dm.updatePerson(p.id, { deathPlace: place });
+            if (p.firstName === 'Josef') dm.updatePerson(p.id, { birthPlace: place, deathDate: '1901', deathPlace: place });
+        }
+        window.Strom.TreeRenderer.render();
+    });
+    await farZoomClear(page, 'Václav');
+});
+
+test('far zoom: the grown status mark over no text of any card in any type, one tree without ⇄ (spec 066 P4 §7)', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await openApp(page);
+    await page.evaluate(async () => {
+        const P = (id: string, o: Record<string, unknown>) => ({ id, gender: 'male', isPlaceholder: false, partnerships: [], parentIds: [], childIds: [], ...o });
+        const place = 'Horní Lhota u Bystřice nad Pernštejnem';
+        const persons = {
+            g1: P('g1', { firstName: 'Václav Bonifác', lastName: 'Kvapilík-Vlčinský', birthDate: '1800', birthPlace: place,
+                deathDate: '1870', deathPlace: place, partnerships: ['u1'], childIds: ['p1'], birthSourceIds: ['s1'] }),
+            g2: P('g2', { firstName: 'Anna Rozálie', lastName: 'Kvapilíková-Vlčinská', gender: 'female', birthDate: '1805', birthPlace: place,
+                deathDate: '1871', deathPlace: place, partnerships: ['u1'], childIds: ['p1'] }),
+            p1: P('p1', { firstName: 'Jan Nepomuk', lastName: 'Kvapilík-Vlčinský', birthDate: '1830', birthPlace: place, deathDate: '1890', deathPlace: place, parentIds: ['g1', 'g2'] }),
+        };
+        const partnerships = { u1: { id: 'u1', person1Id: 'g1', person2Id: 'g2', childIds: ['p1'], status: 'married', isPrimary: true } };
+        await window.Strom.DataManager.importAsNewTree({ persons, partnerships, sources: { s1: { id: 's1', title: 'Matrika' } } } as never, 'Vlčinští');
+        window.Strom.TreeRenderer.setFocus('p1' as never);
+    });
+    await expect(card(page, 'Václav')).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    await farZoomClear(page, 'Václav');
+});
+
+/**
+ * Touch (spec 065 round 2, §9): the areas a finger hits on the fullest card,
+ * the tree at 100 %, probed point by point with elementFromPoint — C the badge
+ * 32 × 32, D the status mark 44 × 32 in the bottom-right corner (the story's
+ * corner gives its taps to it), E ⇄ 40 × 32 below the card, B the lock 28 × 24;
+ * each area whole, none over another.
+ */
+test.describe('touch: the marks\' areas', () => {
+    test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+
+    test('C, D, E and B take a finger each and keep apart in every type with an avatar', async ({ page }) => {
+        await fullestCard(page, 390);
+        const vaclav = card(page, 'Václav');
+        for (const type of ['normal', 'detailed', 'register', 'custom']) {
+            await page.evaluate((d) => window.Strom.UI.setCardDensity(d as never), type);
+            await expect(page.locator('body')).toHaveAttribute('data-card-density', type);
+            await vaclav.evaluate((el) => {
+                const c = el as HTMLElement;
+                window.Strom.ZoomPan.centerOnPerson(c.dataset.id as never);
+                const wx = parseFloat(c.style.left) + c.offsetWidth / 2;
+                const wy = parseFloat(c.style.top) + c.offsetHeight / 2;
+                window.Strom.ZoomPan.zoomAroundWorldPoint(wx, wy, 1, 0, (t: number) => t);
+            });
+            await expect.poll(() => vaclav.evaluate((el) => {
+                const r = el.getBoundingClientRect();
+                return r.left >= 14 && r.right <= window.innerWidth - 14 ? 'in view' : `${r.left}–${r.right}`;
+            }), `${type}: the card in view`).toBe('in view');
+            await expect(page.locator('#tree-canvas')).not.toHaveClass(/is-moving/);
+            await expect(vaclav.locator('.card-signal')).toBeVisible();
+            const areas = await vaclav.evaluate((el) => {
+                const r = el.getBoundingClientRect();
+                const out: Record<string, { n: number; l: number; r: number; t: number; b: number }> = {};
+                // The edge's pills (▸ children, ∞ …) are controls of their own over the card's top
+                // and bottom edge: where one stands, a mark's area gives way to it.
+                const pills: [number, number][] = [];
+                for (let y = Math.floor(r.top - 30); y <= r.bottom + 45; y++) {
+                    for (let x = Math.floor(r.left - 30); x <= r.right + 30; x++) {
+                        const hit = document.elementFromPoint(x + 0.5, y + 0.5);
+                        const m = hit?.closest<HTMLElement>('[data-mark]');
+                        if (!m && hit?.closest('.card-edge')) pills.push([x, y]);
+                        if (!m || !el.contains(m)) continue;
+                        const k = m.dataset.mark!;
+                        const a = out[k] ??= { n: 0, l: x, r: x, t: y, b: y };
+                        a.n++; a.l = Math.min(a.l, x); a.r = Math.max(a.r, x); a.t = Math.min(a.t, y); a.b = Math.max(a.b, y);
+                    }
+                }
+                return Object.fromEntries(Object.entries(out).map(([k, a]) => {
+                    const w = a.r - a.l + 1, h = a.b - a.t + 1;
+                    const pill = pills.filter(([x, y]) => x >= a.l && x <= a.r && y >= a.t && y <= a.b).length;
+                    return [k, { l: a.l, t: a.t, w, h, fill: a.n / (w * h - pill) }];
+                }));
+            });
+            const want: Record<string, [number, number]> = { badge: [32, 32], status: [44, 32], cross: [40, 32], lock: [28, 24] };
+            for (const [k, [w, h]] of Object.entries(want)) {
+                const a = areas[k];
+                expect(a, `${type}: ${k} takes a tap (${JSON.stringify(areas)})`).toBeTruthy();
+                expect(a.w, `${type}: ${k} wide enough`).toBeGreaterThanOrEqual(w - 1);
+                expect(a.h, `${type}: ${k} high enough`).toBeGreaterThanOrEqual(h - 1);
+                expect(a.fill, `${type}: ${k} whole, nothing over it`).toBeGreaterThanOrEqual(0.85);
+            }
+            // The story's corner gives its taps to the status mark (one tip with a story row).
+            expect(areas.story, `${type}: the story under the status mark's area`).toBeUndefined();
+            const keys = Object.keys(want);
+            for (let i = 0; i < keys.length; i++) {
+                for (let k = i + 1; k < keys.length; k++) {
+                    const a = areas[keys[i]], b = areas[keys[k]];
+                    const meet = a.l < b.l + b.w && b.l < a.l + a.w && a.t < b.t + b.h && b.t < a.t + a.h;
+                    expect(meet, `${type}: ${keys[i]} × ${keys[k]}`).toBe(false);
+                }
+            }
+        }
+    });
 });

@@ -9,7 +9,7 @@
 
 import { strings } from '../strings.js';
 import { researchOpenSvg } from '../history-symbols.js';
-import { researchUrlMark, type ResearchActionMark } from '../research-link.js';
+import { researchUrlMark, researchBridgeMark, researchDeviceState, type ResearchActionMark, type ResearchBridgeAction } from '../research-link.js';
 
 export type ResearchOpenMarkSize = 12 | 14 | 16;
 
@@ -93,6 +93,27 @@ export function researchActionLabel(label: string, mark: ResearchActionMark, opt
     return o ? researchOpenLabel(label, o) : esc(researchLabelText(label));
 }
 
+/**
+ * A label for an agent's work asked through the research's bridge, no terminal (Milan, 2 Nov 2026:
+ * the AI badge alone, as the person menu's research-read): e.g. places queued for the research to
+ * identify. The badge stays with the last word; the hidden words say ", AI".
+ */
+export function researchBridgeAgentLabel(label: string): string {
+    const r = strings.research;
+    const text = researchLabelText(label);
+    const cut = text.lastIndexOf(' ');
+    const head = cut >= 0 ? text.slice(0, cut + 1) : '';
+    const last = cut >= 0 ? text.slice(cut + 1) : text;
+    const badge = `<span class="research-open-sr">${esc(`, ${r.aiBadge}`)}</span>`
+        + `<span class="research-ai-badge" title="${esc(r.aiCostHint)}" aria-hidden="true">${esc(r.aiBadge)}</span>`;
+    return `<span class="research-open-text">${esc(head)}<span class="research-open-nowrap">${esc(last)}${badge}</span></span>`;
+}
+
+/** An action asked through the bridge (`RESEARCH_BRIDGE_MARKS`): its label with the AI badge alone, or plain. */
+export function researchBridgeActionLabel(label: string, action: ResearchBridgeAction): string {
+    return researchBridgeMark(action) === 'bridgeAgent' ? researchBridgeAgentLabel(label) : esc(researchLabelText(label));
+}
+
 /** The same for an element built in the DOM: its text replaced by the label with the mark of its group. */
 export function setResearchActionLabel<T extends HTMLElement>(el: T, label: string, mark: ResearchActionMark, opts: Omit<ResearchOpenMarkOptions, 'ai'> = {}): T {
     el.innerHTML = researchActionLabel(label, mark, opts);
@@ -115,7 +136,9 @@ export function researchMarkFlags(mark: ResearchActionMark): { research: boolean
 
 /** A toast's or a sheet's action that launches a ready link: its flags by the link's group (a link not known: the terminal). */
 export function researchLinkFlags(url: string): { research: boolean; ai: boolean } {
-    return researchMarkFlags(researchUrlMark(url) ?? 'terminal');
+    // A device (spec 094 §6): what it draws goes through the bridge, no mark — but the agent's work the gateway starts
+    // on the computer (K3.15, `agent.start`) carries the mark it has there.
+    return researchMarkFlags(researchUrlMark(url) ?? (researchDeviceState() ? 'none' : 'terminal'));
 }
 
 /** A note's link (a refused write, a switched-off search): its label, what it runs, and the group of the link it launches. */

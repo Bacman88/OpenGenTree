@@ -15,18 +15,49 @@
  * Nothing here changes the tree: attachments stay as they are.
  */
 
-import { Attachment, Person } from './types.js';
-import { cleanText, isResearchHead, researchPersonRef, researchSchemeUrl, withAppVersion } from './research-link.js';
+import { Attachment, MaterialKind, Person, StromData } from './types.js';
+import { personMedia } from './media.js';
+import { cleanText, isResearchHead, researchPersonRef, researchSchemeUrl, withAppVersion, MATERIAL_LINKS_FEATURE, MEDIA_APP_FEATURE, researchDeviceAllows } from './research-link.js';
 import { strings } from './strings.js';
 import { ResearchWriteHeld, writeHeldOfCode } from './research-write-held.js';
-import { formatFlexDate, parseFlexDate } from './dates.js';
+import { formatDateForInput, formatFlexDate, normalizeDateInput, parseFlexDate } from './dates.js';
 import { parseGedcomDate } from './ged-parser.js';
+import { formatGedcomDate } from './ged-exporter.js';
 
 // ==================== CAPABILITIES ====================
 
 export const MATERIAL_LIST_FEATURE = 'material.list';
 export const MATERIAL_ASSIGN_FEATURE = 'material.assign';
 export const MATERIAL_THUMB_FEATURE = 'material.thumb';
+/** `uses {excerpts, sources, tasks}` on each file of `/material`, `GET /material/<I…>/uses` (Strom Research 1.35, spec 102). */
+export const MATERIAL_USES_FEATURE = 'material.uses';
+/** `POST /material/edit {ids, title?, kind?, date?}`: a file's title, kind and date (Strom Research 1.35, spec 102). */
+export const MATERIAL_EDIT_FEATURE = 'material.edit';
+/** `POST /material/sort`: the research's agent proposes titles and places for files (only a research with an agent). */
+export const MATERIAL_SORT_FEATURE = 'material.sort';
+/** `uses.of` on `/material` and `of` on `GET /material/<I…>/uses`: the sources whose file a file is (spec 102 K1.14, research 1.35). */
+export const MATERIAL_SOURCE_OF_FEATURE = 'material.sourceOf';
+/** `POST /material/sort` with 51–1500 files is a run of batches the research keeps; its `GET` and `cancel` (spec 102 K1.12). */
+export const MATERIAL_SORT_RUN_FEATURE = 'material.sortRun';
+/** `left {at, sort, why, said?}` on a file of `/material`: the agent left it unassigned last time (spec 102 K1.13). */
+export const MATERIAL_LEFT_FEATURE = 'material.left';
+/** `sameAs: "I…"` on a file of `/material`: an older file of the material has the same content (spec 102 K1.13). */
+export const MATERIAL_SAME_AS_FEATURE = 'material.sameAs';
+/**
+ * `POST /material/sort/<id>/decided {ids, how: accepted|refused|open}`: a row of a finished sorting decided for good,
+ * on every device (spec 147 K2); GET /material then says it as `left.why` accepted / refused.
+ */
+export const MATERIAL_DECIDED_FEATURE = 'material.decided';
+/** `houses: [{id?, key}]` on a file of `/material` that is material of houses (research 1.38, 1128): the rows of `GET /houses`. */
+export const MATERIAL_HOUSES_FEATURE = 'material.houses';
+/** `POST /material/delete` with `dryRun` and the bridge's `confirm`: a file deleted for good (spec 102 K1.17). */
+export const MATERIAL_DELETE_FEATURE = 'material.delete';
+/**
+ * The research lists its family tree files in Materials (`?trees=1`, `kind: "tree"`) and deletes them for
+ * good together with their source (spec 117 §5–§7). Announced only with `source.retract` and
+ * `material.delete`: the app takes it as all three.
+ */
+export const MATERIAL_TREES_FEATURE = 'material.trees';
 
 /** Preview sizes the bridge makes (longer side, px). */
 export const THUMB_SIZES = [128, 256, 512] as const;
@@ -34,10 +65,11 @@ export type ThumbSize = typeof THUMB_SIZES[number];
 
 // ==================== TYPES ====================
 
-export type MaterialKind = 'photo' | 'document' | 'record' | 'other';
+export type { MaterialKind };
 /** What a file is by its type, for its icon and label when it has no kind. */
 export type MaterialType = 'image' | 'pdf' | 'audio' | 'file';
-export type HiddenReason = 'unrelated' | 'duplicate';
+/** Why a file is hidden; 'removed': taken out of the tree (spec 102 §9, the research's M3). */
+export type HiddenReason = 'unrelated' | 'duplicate' | 'removed';
 
 export interface MaterialNote {
     at?: string;
@@ -78,6 +110,67 @@ export interface MaterialFile {
     /** The document's own date as written (GEDCOM-like text), not when it came. */
     date?: string;
     hidden?: MaterialHidden;
+    /** 'app': a file of the tree (now or once), material.links. */
+    origin?: 'app';
+    /** Where the research has it linked (material.links): a person, family or source, maybe one of its events. */
+    links?: MaterialLink[];
+    /** Where the research uses it (material.uses; on every file with the gate). */
+    uses?: MaterialUses;
+    /** The agent left it unassigned in the last finished sorting that took it (`material.left`, spec 102 K1.13). */
+    left?: MaterialLeft;
+    /** The oldest other file of the material with the same content (`material.sameAs`, spec 102 K1.13). */
+    sameAs?: string;
+    /** The houses it is material of (`material.houses`): `key` and `id` of their rows in `GET /houses`; absent: none. */
+    houses?: MaterialHouse[];
+    /** A family tree file (`kind: "tree"`, only with `?trees=1` and `material.trees`, spec 117 §5): never sorted nor edited. */
+    tree?: boolean;
+}
+
+/** A house a file is material of (`houses` of `/material`): its row's key ("belokamen|16") and record (A…). */
+export interface MaterialHouse {
+    key: string;
+    id?: string;
+}
+
+/** A file the agent left unassigned, as the research says it (`left`). */
+export interface MaterialLeft {
+    at: string;
+    /** The sorting that left it (sort-…). */
+    sort?: string;
+    /**
+     * Why: the agent said nothing usable (nothing-said, nothing-new, dropped), or a person decided its
+     * proposal (spec 147 K1, K2: accepted — the file has what was proposed —, refused — rejected).
+     */
+    why: 'nothing-said' | 'nothing-new' | 'dropped' | 'accepted' | 'refused';
+    /** What its reader wrote of it. */
+    said?: string;
+}
+
+export interface MaterialLink {
+    type: string;
+    ref: string;
+    event?: string;
+}
+
+/** The research's uses of a file: excerpts cut from it, its sources, the open tasks holding it. */
+export interface MaterialUses {
+    excerpts: number;
+    sources: string[];
+    tasks: number;
+    /** The sources whose file it is (`material.sourceOf`, spec 102 K1.14); one per source, by S…. */
+    of?: MaterialSourceOf[];
+}
+
+/** A source whose file a file is: `input` (made from it), `excerpt` (an excerpt of it on the same content), `media` (its picture). */
+export interface MaterialSourceOf {
+    source: string;
+    via: 'input' | 'excerpt' | 'media';
+    title?: string;
+    /** People (REFN) whose events or names cite the source, at most 5; `citedCount` all of them. */
+    cited: string[];
+    citedCount: number;
+    /** The source comes to the tree (the research's `/tree.ged`). */
+    inTree: boolean;
 }
 
 export interface MaterialBatch {
@@ -115,13 +208,17 @@ export interface MaterialItem {
     origin: 'tree' | 'both' | 'archive';
     attachment?: Attachment;
     file?: MaterialFile;
-    /** file.title › file.name › attachment.name */
+    /** What the file is called where it is shown: the tree's title › the research's title › the file's name (spec 102 §2). */
     title: string;
+    /** The file's own name (file.name › attachment.name). */
+    name: string;
+    /** It has a title of its own (`title` is not just the name). */
+    titled: boolean;
     kind?: MaterialKind;
     date?: string;
     mime?: string;
     bytes?: number;
-    /** When it came (file.at; attachments carry no time). */
+    /** When it came (file.at; a file of the tree: when it was added, in the overview). */
     at?: string;
     batch?: { id: string; name: string };
     path?: string;
@@ -129,12 +226,33 @@ export interface MaterialItem {
     persons: string[];
     /** People only through the batch the file came in. */
     viaBatch: string[];
+    /**
+     * People only at the tree's file of it, not the research's yet (spec 147 K3; in `persons` too):
+     * the list shows them, the research's assign still adds them.
+     */
+    treePersons?: string[];
     /** The sender's note (notes by "user"), else the attachment's note. */
     noteUser?: string;
     hidden?: { reason?: HiddenReason };
     /** The file is on the research's computer (attachments: always). */
     here: boolean;
     state?: MaterialFile['state'];
+    /** How many places of the tree it is used in (the overview; src/media-uses.ts). */
+    uses?: number;
+    /** The first source it is evidence of or cut out for, by title (the overview; none: without a source). */
+    source?: string;
+    /** The tree's record of it, taken out of the tree (spec 102 §9): "Restore" brings it back with its places. */
+    removedId?: string;
+    /** The agent left it unassigned and it still lacks a title or a person (spec 102 §4.4; set by the Materials window). */
+    agentLeft?: { why?: string; said?: string };
+    /** A person decided its proposal and it still lacks a title or a person (spec 147 K1, K2; set by the Materials window): not sent again. */
+    sortDecided?: 'accepted' | 'refused';
+    /** It has the same content as an older file (its I…) and is not sent to the agent (spec 102 §4.2; set by the Materials window). */
+    copyOf?: string;
+    /** The sources whose file it is (`material.sourceOf`, spec 102 §7; set by the overview with the gate): it counts as assigned. */
+    sourceOf?: MaterialSourceOf[];
+    /** A family tree file of the research (spec 117 §5): only Details and Delete permanently…, outside sorting and bulk actions. */
+    tree?: boolean;
 }
 
 // ==================== READING THE BRIDGE'S ANSWER ====================
@@ -171,7 +289,7 @@ function hiddenOf(v: unknown): MaterialHidden | undefined {
     if (at) out.at = at;
     const by = text(h.by, 40);
     if (by) out.by = by;
-    if (h.reason === 'unrelated' || h.reason === 'duplicate') out.reason = h.reason;
+    if (h.reason === 'unrelated' || h.reason === 'duplicate' || h.reason === 'removed') out.reason = h.reason;
     return out;
 }
 
@@ -229,11 +347,100 @@ export function parseMaterialFile(raw: unknown): MaterialFile | null {
     const title = text(r.title, 300);
     if (title) file.title = title;
     if (typeof r.kind === 'string' && (KINDS as readonly string[]).includes(r.kind)) file.kind = r.kind as MaterialKind;
+    // A family tree file (spec 117 §5): its kind stays outside KINDS, so sorting and bulk edits never take it.
+    else if (r.kind === 'tree') file.tree = true;
     const date = text(r.date, 60);
     if (date) file.date = date;
     const hidden = hiddenOf(r.hidden);
     if (hidden) file.hidden = hidden;
+    if (r.origin === 'app') file.origin = 'app';
+    if (Array.isArray(r.links)) {
+        const links = r.links.slice(0, 500).flatMap((l): MaterialLink[] => {
+            if (!l || typeof l !== 'object') return [];
+            const o = l as Record<string, unknown>;
+            const type = text(o.type, 40);
+            const ref = text(o.ref, 40);
+            if (!type || !ref) return [];
+            const event = text(o.event, 80);
+            return [{ type, ref, ...(event ? { event } : {}) }];
+        });
+        if (links.length) file.links = links;
+    }
+    const uses = usesOf(r.uses);
+    if (uses) file.uses = uses;
+    const left = leftOf(r.left);
+    if (left) file.left = left;
+    if (typeof r.sameAs === 'string' && FILE_ID.test(r.sameAs) && r.sameAs !== id) file.sameAs = r.sameAs;
+    const houses = materialHousesOf(r.houses);
+    if (houses) file.houses = houses;
     return file;
+}
+
+/** `houses` of a file: each house once by its key ("<town>|<house>"), its A… when valid; none: undefined. */
+export function materialHousesOf(v: unknown): MaterialHouse[] | undefined {
+    if (!Array.isArray(v)) return undefined;
+    const out: MaterialHouse[] = [];
+    const seen = new Set<string>();
+    for (const x of v.slice(0, 200)) {
+        if (!x || typeof x !== 'object') continue;
+        const o = x as Record<string, unknown>;
+        const key = typeof o.key === 'string' && o.key.length <= 200 && /^[^|\s][^|]*\|[^|]+$/.test(o.key) ? o.key : '';
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        out.push({ key, ...(typeof o.id === 'string' && /^A\d{1,9}$/.test(o.id) ? { id: o.id } : {}) });
+        if (out.length >= 50) break;
+    }
+    return out.length ? out : undefined;
+}
+
+const LEFT_WHYS: readonly MaterialLeft['why'][] = ['nothing-said', 'nothing-new', 'dropped', 'accepted', 'refused'];
+
+function leftOf(v: unknown): MaterialLeft | undefined {
+    if (!v || typeof v !== 'object') return undefined;
+    const o = v as Record<string, unknown>;
+    const at = isoTime(o.at);
+    if (!at || !LEFT_WHYS.includes(o.why as MaterialLeft['why'])) return undefined;
+    const sort = typeof o.sort === 'string' && /^sort-[0-9A-Za-z-]{1,60}$/.test(o.sort) ? o.sort : undefined;
+    const said = text(o.said, 1000);
+    return { at, why: o.why as MaterialLeft['why'], ...(sort ? { sort } : {}), ...(said ? { said } : {}) };
+}
+
+const SOURCE_REF = /^S\d{1,9}$/;
+
+function sourceOfList(v: unknown): MaterialSourceOf[] {
+    if (!Array.isArray(v)) return [];
+    const out: MaterialSourceOf[] = [];
+    for (const x of v.slice(0, 200)) {
+        if (!x || typeof x !== 'object') continue;
+        const o = x as Record<string, unknown>;
+        const source = typeof o.source === 'string' ? o.source.trim() : '';
+        if (!SOURCE_REF.test(source) || out.some(y => y.source === source)) continue;
+        const via = o.via === 'input' || o.via === 'excerpt' || o.via === 'media' ? o.via : null;
+        if (!via) continue;
+        const title = text(o.title, 300);
+        const cited = refs(o.cited).slice(0, 5);
+        out.push({ source, via, ...(title ? { title } : {}), cited, citedCount: Math.max(count(o.citedCount), cited.length), inTree: o.inTree === true });
+    }
+    return out;
+}
+
+const count = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0);
+
+/**
+ * The research's uses of a file: `uses` of a file in `GET /material`, or the
+ * answer of `GET /material/<I…>/uses` (the same fields; `of` with `material.sourceOf`).
+ */
+export function parseMaterialUses(v: unknown): MaterialUses | undefined {
+    return usesOf(v);
+}
+
+function usesOf(v: unknown): MaterialUses | undefined {
+    if (!v || typeof v !== 'object') return undefined;
+    const u = v as Record<string, unknown>;
+    const sources = Array.isArray(u.sources)
+        ? [...new Set(u.sources.slice(0, 500).map(x => text(x, 40)).filter((x): x is string => !!x))] : [];
+    const of = sourceOfList(u.of);
+    return { excerpts: count(u.excerpts), sources, tasks: count(u.tasks), ...(of.length ? { of } : {}) };
 }
 
 export function parseMaterialBatch(raw: unknown): MaterialBatch | null {
@@ -335,10 +542,11 @@ function rawImageSuffix(mime: string | undefined, name: string | undefined): str
 }
 
 /** The kind as a label: its kind (Photo, Document…), else by type (Image TIFF, PDF, Audio, File). */
-export function materialKindLabel(item: Pick<MaterialItem, 'kind' | 'mime' | 'title' | 'file' | 'attachment'>): string {
+export function materialKindLabel(item: Pick<MaterialItem, 'kind' | 'mime' | 'file' | 'attachment'> & { name?: string; title?: string; tree?: boolean }): string {
     const m = strings.materials;
+    if (item.tree || item.file?.tree) return m.treeFile;
     if (item.kind) return m.kind[item.kind] ?? m.kind.other;
-    const name = item.file?.name ?? item.attachment?.name ?? item.title;
+    const name = item.file?.name ?? item.attachment?.name ?? item.name ?? item.title;
     const type = materialType(item.mime, name);
     const label = m.type[type] ?? m.type.file;
     const suffix = type === 'image' ? rawImageSuffix(item.mime, name) : '';
@@ -353,10 +561,10 @@ export function materialFolder(path: string | undefined): string {
     return parts.join(' / ');
 }
 
-/** "batch › folder"; a file outside a batch: "Single files". */
+/** "batch › folder"; a file outside a batch (also the tree's own file): "Single files". */
 export function batchFolderLabel(item: Pick<MaterialItem, 'batch' | 'path'> & { origin?: MaterialItem['origin'] }): string {
-    // An attachment without its original in the research: "In the tree" (where it came from is not told apart).
-    if (item.origin === 'tree') return strings.materials.inTreeGroup;
+    // A file of the tree without its original in the research: "In the tree" (where it came from is not told apart).
+    if (item.origin === 'tree') return strings.materials.inTreeTag;
     if (!item.batch) return strings.materials.loose;
     const folder = materialFolder(item.path);
     return folder ? `${item.batch.name} › ${folder}` : item.batch.name;
@@ -378,9 +586,21 @@ export function materialMatches(item: MaterialItem, query: string): boolean {
     return words.every(w => hay.includes(w));
 }
 
-/** A file nobody said whom it concerns: no person on it, none from sorting and none on its batch. */
-export function fileWithoutPerson(file: MaterialFile, list: Pick<MaterialList, 'batches'>): boolean {
-    if (file.persons.length || file.sorted?.persons?.length) return false;
+/**
+ * A file the research keeps at a couple (`material.links`: the family F…, or one of its events): the tree holds it
+ * at that union, so it is assigned as surely as a file of a person — sorting proposes no person for it.
+ */
+export function fileOnCouple(file: Pick<MaterialFile, 'links'> | undefined): boolean {
+    return !!file?.links?.some(l => l.type === 'family' || (l.type === 'event' && /^F\d/.test(l.ref)));
+}
+
+/**
+ * A file nobody said whom it concerns: no person on it, none from sorting, none on its batch and no couple.
+ * `sourceOf` (the research has `material.sourceOf`): the file of a source counts as assigned (spec 102 §7).
+ */
+export function fileWithoutPerson(file: MaterialFile, list: Pick<MaterialList, 'batches'>, opts: { sourceOf?: boolean } = {}): boolean {
+    if (file.persons.length || file.sorted?.persons?.length || fileOnCouple(file)) return false;
+    if (opts.sourceOf && file.uses?.of?.length) return false;
     const batch = file.batch ? list.batches.find(b => b.id === file.batch) : undefined;
     return !batch?.persons?.length;
 }
@@ -388,6 +608,19 @@ export function fileWithoutPerson(file: MaterialFile, list: Pick<MaterialList, '
 function noteOfSender(file: MaterialFile): string | undefined {
     const notes = (file.notes ?? []).filter(n => n.by === 'user').map(n => n.text);
     return notes.length ? notes.join('\n') : undefined;
+}
+
+/**
+ * The note a research file takes along when it becomes a file of the tree
+ * (linked, used as a portrait or as a source's file): the sender's last note,
+ * the one the research reads as the file's note in a send (a file of the
+ * tree without it reads as its note taken off). A file of the tree already:
+ * its own note. None: no note of the sender.
+ */
+export function materialRecordNote(item: Pick<MaterialItem, 'file' | 'attachment'>): string | undefined {
+    if (item.attachment) return item.attachment.note || undefined;
+    const last = [...(item.file?.notes ?? [])].reverse().find(n => n.by === 'user');
+    return last?.text || undefined;
 }
 
 function batchMap(list: Pick<MaterialList, 'batches'>): Map<string, MaterialBatch> {
@@ -403,18 +636,24 @@ export function materialFileItem(
     const direct = [...file.persons];
     for (const p of file.sorted?.persons ?? []) if (!direct.includes(p)) direct.push(p);
     const viaBatch = (batch?.persons ?? []).filter(p => !direct.includes(p));
+    // A file in the tree: the tree's title, kind and date (they are written to the research with the tree).
+    const title = attachment?.title?.trim() || file.title?.trim() || '';
     const item: MaterialItem = {
         key: `m:${file.id}`,
         origin: attachment ? 'both' : 'archive',
         file,
-        title: file.title ?? file.name,
+        title: title || file.name,
+        name: file.name,
+        titled: !!title,
         persons: [...direct, ...viaBatch],
         viaBatch,
         here: file.here !== false,
     };
     if (attachment) item.attachment = attachment;
-    if (file.kind) item.kind = file.kind;
-    if (file.date) item.date = file.date;
+    const kind = attachment?.kind ?? file.kind;
+    if (kind) item.kind = kind;
+    const date = attachment?.date || file.date;
+    if (date) item.date = date;
     const mime = file.mime ?? attachment?.original?.mimeType ?? attachment?.mimeType;
     if (mime) item.mime = mime;
     const bytes = file.bytes ?? attachment?.original?.bytes;
@@ -426,24 +665,35 @@ export function materialFileItem(
     if (note) item.noteUser = note;
     if (file.hidden) item.hidden = file.hidden.reason ? { reason: file.hidden.reason } : {};
     if (file.state) item.state = file.state;
+    if (file.tree) item.tree = true;
     return item;
 }
 
-/** A tree attachment without its original in the research. */
-export function attachmentItem(att: Attachment, refn: string | null): MaterialItem {
+/** A file of the tree without its original in the research (`persons`: its people's keys, or one REFN). */
+export function attachmentItem(att: Attachment, persons: string | null | readonly string[]): MaterialItem {
     const item: MaterialItem = {
         key: `a:${att.id}`,
         origin: 'tree',
         attachment: att,
-        title: att.name,
+        title: att.title?.trim() || att.name,
+        name: att.name,
+        titled: !!att.title?.trim(),
         mime: att.original?.mimeType ?? att.mimeType,
         bytes: att.original?.bytes ?? att.sizeBytes,
-        persons: refn ? [refn] : [],
+        persons: typeof persons === 'string' ? [persons] : persons ? [...persons] : [],
         viaBatch: [],
         here: true,
     };
+    if (att.kind) item.kind = att.kind;
+    if (att.date) item.date = att.date;
     if (att.note) item.noteUser = att.note;
     return item;
+}
+
+/** The item's people as the research has them: without those only at the tree's file (`treePersons`). */
+export function researchPersonsOf(item: Pick<MaterialItem, 'persons' | 'treePersons'>): string[] {
+    const tree = item.treePersons;
+    return tree?.length ? item.persons.filter(p => !tree.includes(p)) : item.persons;
 }
 
 /** Does the file concern the person (directly, from sorting, or through its batch)? */
@@ -474,7 +724,18 @@ export function sortMaterialItems(items: MaterialItem[]): MaterialItem[] {
  * without a REFN (or without a list): attachments only. Hidden files are left
  * out unless asked for.
  */
-export function personMaterials(person: Pick<Person, 'refn' | 'attachments'>, list?: MaterialList | null, opts: { includeHidden?: boolean } = {}): MaterialItem[] {
+/** A person as the materials see them: the REFN and the files at the person (data v24: StromData.media). */
+export interface MaterialPerson {
+    refn?: string;
+    attachments?: readonly Attachment[];
+}
+
+/** The person's REFN and files, from the tree. */
+export function materialPerson(data: StromData, person: Pick<Person, 'id' | 'refn'>): MaterialPerson {
+    return { refn: person.refn, attachments: personMedia(data, person.id) };
+}
+
+export function personMaterials(person: MaterialPerson, list?: MaterialList | null, opts: { includeHidden?: boolean } = {}): MaterialItem[] {
     const refn = researchPersonRef(person.refn);
     const attachments = person.attachments ?? [];
     if (!list || !refn) return attachments.map(a => attachmentItem(a, refn));
@@ -530,24 +791,114 @@ export function matThumb(env: MaterialEnv): boolean {
     return matList(env) && env.bridgeUp && has(env, MATERIAL_THUMB_FEATURE);
 }
 
+/** The research says where each file is used (`material.uses`). */
+export function matUses(env: MaterialEnv): boolean {
+    return matList(env) && has(env, MATERIAL_USES_FEATURE);
+}
+
+/** The research edits a file's title, kind and date (`material.edit`). */
+export function matEdit(env: MaterialEnv): boolean {
+    return matList(env) && has(env, MATERIAL_EDIT_FEATURE);
+}
+
+/** The research's agent sorts files (`material.sort`; never an archive or a research waiting for its agent). */
+export function matSort(env: MaterialEnv): boolean {
+    // Not on a device of the home network (spec 094 §6): the agent works on the computer with the research.
+    return matList(env) && has(env, MATERIAL_SORT_FEATURE) && researchDeviceAllows('material-sort');
+}
+
+/** The research keeps a run of batches (`material.sortRun`): one action sends up to 1500 files. */
+export function matSortRun(env: MaterialEnv): boolean {
+    return matSort(env) && has(env, MATERIAL_SORT_RUN_FEATURE);
+}
+
+/** The research says which sources a file is the file of (`material.sourceOf`). */
+export function matSourceOf(env: MaterialEnv): boolean {
+    return matList(env) && has(env, MATERIAL_SOURCE_OF_FEATURE);
+}
+
+/** The research says which files the agent left unassigned (`material.left`). */
+export function matLeft(env: MaterialEnv): boolean {
+    return matList(env) && has(env, MATERIAL_LEFT_FEATURE);
+}
+
+/** The research keeps a person's decision of a sorting's row for good (`material.decided`, spec 147 K2). */
+export function matDecided(env: MaterialEnv): boolean {
+    return matSort(env) && has(env, MATERIAL_DECIDED_FEATURE);
+}
+
+/** The research says which houses a file is material of (`material.houses`, 1128). */
+export function matHouses(env: MaterialEnv): boolean {
+    return matList(env) && has(env, MATERIAL_HOUSES_FEATURE);
+}
+
+/** The research says which files have the same content as an older one (`material.sameAs`). */
+export function matSameAs(env: MaterialEnv): boolean {
+    return matList(env) && has(env, MATERIAL_SAME_AS_FEATURE);
+}
+
+/** The research deletes a file for good, after the dialog's confirmation (`material.delete`). */
+export function matDelete(env: MaterialEnv): boolean {
+    return matList(env) && has(env, MATERIAL_DELETE_FEATURE);
+}
+
+/** The research lists its family tree files and deletes them (`material.trees`, taken only with `material.delete`). */
+export function matTrees(env: MaterialEnv): boolean {
+    return matDelete(env) && has(env, MATERIAL_TREES_FEATURE);
+}
+
 export interface MaterialCaps {
     list: boolean;
     assign: boolean;
     thumb: boolean;
     bridgeUp: boolean;
+    /** The research keeps the files' titles and places and gives them back (`material.links`). */
+    links: boolean;
+    /** The research edits a file outside the tree (`material.edit`). */
+    edit: boolean;
+    /** The research says where each file is used (`material.uses`). */
+    uses: boolean;
+    /** The research's agent sorts files (`material.sort`). */
+    sort: boolean;
+    /** The research keeps a run of batches (`material.sortRun`). */
+    sortRun: boolean;
+    /** The research says which sources a file is the file of (`material.sourceOf`). */
+    sourceOf: boolean;
+    /** The research says which files the agent left unassigned (`material.left`). */
+    left: boolean;
+    /** The research says which files have the same content as an older one (`material.sameAs`). */
+    sameAs: boolean;
+    /** The research says which houses a file is material of (`material.houses`); absent: an older research. */
+    houses?: boolean;
+    /** The research keeps a sorting's rows decided for good (`material.decided`, spec 147 K2); absent: an older research. */
+    decided?: boolean;
+    /** The research deletes a file for good (`material.delete`). */
+    delete: boolean;
+    /** The research lists its family tree files and deletes them with their source (`material.trees`, spec 117 §5). */
+    trees?: boolean;
+    /** The research keeps the tree's own files (`media.app`). */
+    mediaApp: boolean;
     /** Links into the research open (`/status.links`, also remembered); default yes. */
-    links?: boolean;
+    openLinks?: boolean;
 }
 
-export function materialCaps(env: MaterialEnv & { links?: boolean }): MaterialCaps {
-    const caps: MaterialCaps = { list: matList(env), assign: matAssign(env), thumb: matThumb(env), bridgeUp: env.bridgeUp };
-    if (env.links !== undefined) caps.links = env.links;
+export function materialCaps(env: MaterialEnv & { openLinks?: boolean }): MaterialCaps {
+    const caps: MaterialCaps = {
+        list: matList(env), assign: matAssign(env), thumb: matThumb(env), bridgeUp: env.bridgeUp,
+        links: env.linked && has(env, MATERIAL_LINKS_FEATURE),
+        edit: matEdit(env), uses: matUses(env), sort: matSort(env),
+        sortRun: matSortRun(env), sourceOf: matSourceOf(env), left: matLeft(env), sameAs: matSameAs(env), delete: matDelete(env), trees: matTrees(env),
+        mediaApp: env.linked && has(env, MEDIA_APP_FEATURE),
+    };
+    if (matDecided(env)) caps.decided = true;
+    if (matHouses(env)) caps.houses = true;
+    if (env.openLinks !== undefined) caps.openLinks = env.openLinks;
     return caps;
 }
 
 export type MaterialActionId =
     | 'open' | 'assign' | 'removeFromPerson' | 'hide' | 'restore'
-    | 'openSystem' | 'showInBatch' | 'download' | 'deleteFromTree';
+    | 'openSystem' | 'showInBatch' | 'download' | 'useAsPortrait' | 'removeFromTree' | 'edit' | 'attach' | 'makeSource';
 
 export interface MaterialAction {
     id: MaterialActionId;
@@ -562,6 +913,8 @@ export interface MaterialActionContext {
     person?: string | null;
     /** Where the actions are shown: the item's ⋯ menu (default) or the viewer. */
     where?: 'menu' | 'viewer';
+    /** The tree already has the item's file as a picture it shows (at another person): Use as portrait… needs no bridge. */
+    treeCopy?: (item: MaterialItem) => boolean;
 }
 
 interface ActionRow {
@@ -569,11 +922,14 @@ interface ActionRow {
     /** Offered for the item at all. */
     when: (item: MaterialItem, caps: MaterialCaps, ctx: MaterialActionContext) => boolean;
     /** Writes to the research: offered but disabled while the bridge does not answer. */
-    writes?: boolean;
+    writes?: boolean | ((item: MaterialItem, ctx: MaterialActionContext) => boolean);
     extra?: (item: MaterialItem, ctx: MaterialActionContext) => Partial<MaterialAction>;
 }
 
 const inArchive = (item: MaterialItem) => item.origin !== 'tree' && !!item.file;
+/** A file with a place in the tree. */
+// The tree's file (not one taken out of it, spec 102 §9).
+const inTree = (item: MaterialItem) => !!item.attachment && !item.attachment.removed;
 
 /**
  * The actions in their order (the ⋯ menu and the viewer are built from this;
@@ -581,27 +937,62 @@ const inArchive = (item: MaterialItem) => item.origin !== 'tree' && !!item.file;
  */
 const ACTION_ROWS: ActionRow[] = [
     { id: 'open', when: () => true },
-    { id: 'assign', writes: true, when: (i, c) => inArchive(i) && c.assign },
+    // Title, kind and date (spec 102 §2): the tree's file in the tree, material outside it in the research.
+    { id: 'edit', writes: (i) => !i.attachment, when: (i, c) => (i.attachment ? true : inArchive(i) && c.edit) },
+    // Link to… (spec 102 §4): a file of the tree in the tree; material outside it needs its working copy from the bridge.
+    { id: 'attach', writes: (i) => !inTree(i), when: (i, c) => inTree(i) || (inArchive(i) && c.assign) },
+    // Create a source from this file… (spec 102 §5): as Link to…, the file becomes the source's evidence.
+    { id: 'makeSource', writes: (i) => !inTree(i), when: (i, c) => inTree(i) || (inArchive(i) && c.assign) },
     {
         id: 'removeFromPerson', writes: true,
         when: (i, c, x) => inArchive(i) && c.assign && !!x.person && i.persons.includes(x.person),
         extra: (i, x) => (x.person && i.viaBatch.includes(x.person) ? { viaBatch: true } : {}),
     },
-    { id: 'hide', writes: true, when: (i, c) => inArchive(i) && c.assign && !i.hidden },
-    { id: 'restore', writes: true, when: (i, c) => inArchive(i) && c.assign && !!i.hidden },
-    { id: 'openSystem', when: (i, c) => inArchive(i) && c.links !== false },
+    // Hide… only for material outside the tree; a file in it is removed from the tree instead (§9).
+    { id: 'hide', writes: true, when: (i, c) => inArchive(i) && c.assign && !i.hidden && !inTree(i) },
+    // Restore: a file taken out of the tree comes back to the tree with its places (no bridge needed).
+    { id: 'restore', writes: (i) => !i.removedId, when: (i, c) => inArchive(i) && (c.assign || !!i.removedId) && !!i.hidden },
+    { id: 'openSystem', when: (i, c) => inArchive(i) && c.openLinks !== false },
     { id: 'showInBatch', when: (i) => inArchive(i) && !!i.batch },
     { id: 'download', when: (i) => i.origin === 'tree' },
-    { id: 'deleteFromTree', when: (i) => i.origin === 'tree' },
+    // A picture as the person's portrait (spec 107 §4; the menu leaves it out where the person cannot change): the tree's
+    // attachment, or a picture of the research the person is named in — its working copy comes over the bridge, so it
+    // waits for the bridge (as Link to…) unless the tree already has the file at another person.
+    {
+        id: 'useAsPortrait',
+        writes: (i, x) => !isPortraitCandidate(i.attachment) && !x.treeCopy?.(i),
+        when: (i, c, x) => isPortraitCandidate(i.attachment) || (isMaterialPortraitCandidate(i, x.person) && (c.assign || !!x.treeCopy?.(i))),
+    },
+    { id: 'removeFromTree', when: (i) => inTree(i) },
 ];
+
+/** An attachment that can become a portrait: a picture the tree shows (not only its original kept by the research). */
+export function isPortraitCandidate(att: Attachment | undefined): boolean {
+    return !!att && att.mimeType.startsWith('image/') && !att.originalOnly && !!att.dataUrl;
+}
+
+/** Pictures a portrait can be cut from (the working copy the tree makes of them shows them). */
+const PORTRAIT_MIMES = ['image/jpeg', 'image/png'];
+
+/**
+ * A picture of the research that names the person (REFN) and is not the
+ * tree's file at them: Use as portrait… makes it the tree's file at the person.
+ */
+export function isMaterialPortraitCandidate(item: MaterialItem, person: string | null | undefined): boolean {
+    if (item.attachment || item.tree || item.removedId || item.hidden || !inArchive(item) || !person || !item.persons.includes(person)) return false;
+    return PORTRAIT_MIMES.includes((item.mime ?? item.file?.mime ?? '').toLowerCase());
+}
 
 /** The actions of one item (P1). */
 export function materialActions(item: MaterialItem, caps: MaterialCaps, ctx: MaterialActionContext = {}): MaterialAction[] {
     const out: MaterialAction[] = [];
+    // A family tree file (spec 117 §5): Details only; Delete permanently… is the menu's own last row.
+    if (item.tree) return [{ id: 'open' }];
     for (const row of ACTION_ROWS) {
         if (!row.when(item, caps, ctx)) continue;
         const action: MaterialAction = { id: row.id, ...(row.extra?.(item, ctx) ?? {}) };
-        if (row.writes && !caps.bridgeUp) action.disabled = 'bridgeDown';
+        const writes = typeof row.writes === 'function' ? row.writes(item, ctx) : row.writes;
+        if (writes && !caps.bridgeUp) action.disabled = 'bridgeDown';
         out.push(action);
     }
     return out;
@@ -672,7 +1063,7 @@ export function batchUndoRequest(batch: Pick<MaterialBatch, 'id' | 'persons'>, a
 }
 
 /** How many materials the person has (menu, card tooltip): items without hidden ones; without the list: attachments. */
-export function personMaterialCount(person: Pick<Person, 'refn' | 'attachments'>, list: MaterialList | null | undefined, listOn: boolean): number {
+export function personMaterialCount(person: MaterialPerson, list: MaterialList | null | undefined, listOn: boolean): number {
     if (!listOn) return person.attachments?.length ?? 0;
     return personMaterials(person, list).length;
 }
@@ -681,7 +1072,7 @@ export function personMaterialCount(person: Pick<Person, 'refn' | 'attachments'>
  * Counts for many people at once (card tooltips): the same number as
  * `personMaterials(person, list).length`, with the list indexed once.
  */
-export function materialCounter(list: MaterialList | null | undefined): (person: Pick<Person, 'refn' | 'attachments'>) => number {
+export function materialCounter(list: MaterialList | null | undefined): (person: MaterialPerson) => number {
     if (!list) return person => person.attachments?.length ?? 0;
     const batches = batchMap(list);
     const bySha = new Map<string, MaterialFile>();
@@ -818,7 +1209,8 @@ const defaultSleep = (ms: number, signal?: AbortSignal): Promise<void> => new Pr
     signal?.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
 });
 
-interface RawAnswer { status: number; body: unknown; retryAfter: string | null; res?: Response }
+/** A bridge's answer as read (also for the other writes of the bridge: source-retract.ts). */
+export interface RawAnswer { status: number; body: unknown; retryAfter: string | null; res?: Response }
 
 /** One request with a timeout; null body when the answer is not JSON (or `raw`: the response is kept unread). */
 async function request(url: string, init: RequestInit, opts: BridgeOptions, raw = false): Promise<RawAnswer | MaterialError> {
@@ -846,13 +1238,14 @@ async function request(url: string, init: RequestInit, opts: BridgeOptions, raw 
  * A request that is asked again, quietly, while the research is busy (409):
  * three more times after 1, 2 and 4 s, or after what it asks for (capped).
  */
-async function withBusyRetry(url: string, init: RequestInit, opts: BridgeOptions, raw = false): Promise<RawAnswer | MaterialError> {
+export async function withBusyRetry(url: string, init: RequestInit, opts: BridgeOptions, raw = false,
+    retryIf: (answer: RawAnswer) => boolean = () => true): Promise<RawAnswer | MaterialError> {
     const delays = opts.retryDelaysMs ?? BUSY_RETRY_DELAYS_MS;
     const sleep = opts.sleep ?? ((ms: number) => defaultSleep(ms, opts.signal));
     for (let attempt = 0; ; attempt++) {
         const answer = await request(url, init, opts, raw);
         if ('kind' in answer) return answer;
-        if (answer.status !== 409 || attempt >= delays.length) return answer;
+        if (answer.status !== 409 || attempt >= delays.length || !retryIf(answer)) return answer;
         const err = materialErrorOf(answer.status, answer.body, answer.retryAfter);
         const wait = err.retry !== undefined ? Math.min(err.retry * 1000, MAX_RETRY_WAIT_MS) : delays[attempt];
         await sleep(wait);
@@ -860,7 +1253,7 @@ async function withBusyRetry(url: string, init: RequestInit, opts: BridgeOptions
     }
 }
 
-function postInit(body: unknown): RequestInit {
+export function postInit(body: unknown): RequestInit {
     return { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
 }
 
@@ -871,6 +1264,8 @@ export interface MaterialQuery {
     batch?: string;
     /** Only batches and people, no files. */
     files0?: boolean;
+    /** The family tree files too (`?trees=1`, only with `material.trees`, spec 117 §5). */
+    trees?: boolean;
 }
 
 /** The URL of `GET /material` with its filters, or null when a filter is not valid (never the whole list instead). */
@@ -887,7 +1282,24 @@ export function materialUrl(base: string, q: MaterialQuery = {}): string | null 
         params.push(`batch=${encodeURIComponent(batch)}`);
     }
     if (q.files0) params.push('files=0');
+    if (q.trees) params.push('trees=1');
     return withAppVersion(`${base}/material${params.length ? `?${params.join('&')}` : ''}`);
+}
+
+/**
+ * The fewest `GET /material` asks that list these research files as the
+ * research has them now (1128): one per batch, else per person, the whole
+ * list for a file of neither or when more than `most` asks would go.
+ */
+export function materialFilesQueries(files: readonly Pick<MaterialFile, 'batch' | 'persons'>[], most = 3): MaterialQuery[] {
+    const out = new Map<string, MaterialQuery>();
+    for (const f of files) {
+        const person = f.persons.map(p => researchPersonRef(p)).find((p): p is string => !!p);
+        const q: MaterialQuery | null = f.batch && materialUrl('', { batch: f.batch }) ? { batch: f.batch } : person ? { person } : null;
+        if (!q) return [{}];
+        out.set(q.batch !== undefined ? `b:${q.batch}` : `p:${q.person}`, q);
+    }
+    return out.size > most ? [{}] : [...out.values()];
 }
 
 /** The research's materials (`GET /material`). */
@@ -981,6 +1393,567 @@ export async function hideMaterial(base: string, req: HideRequest, opts: BridgeO
         const b = answer.body as Record<string, unknown>;
         return { ok: true, value: { files: parseFiles(b.files), people: parsePeople(b.people), head: isResearchHead(b.head) ?? '', parent: isResearchHead(b.parent) ?? '' } };
     }
+    return { ok: false, error: materialErrorOf(answer.status, answer.body, answer.retryAfter) };
+}
+
+export interface EditRequest {
+    ids: string[];
+    /** '' clears it. */
+    title?: string;
+    kind?: MaterialKind | '';
+    /** GEDCOM-like text; '' clears it. */
+    date?: string;
+}
+
+/** What a file had before an edit (the undo sends it back). */
+export type EditWas = Record<string, { title?: string; kind?: MaterialKind | ''; date?: string }>;
+
+/** The answer to `POST /material/edit`. */
+export interface EditAnswer {
+    files: MaterialFile[];
+    people: Record<string, string>;
+    was: EditWas;
+    head: string;
+    parent: string;
+}
+
+function parseWas(raw: unknown): EditWas {
+    const out: EditWas = {};
+    if (!raw || typeof raw !== 'object') return out;
+    for (const [id, v] of Object.entries(raw as Record<string, unknown>)) {
+        if (!FILE_ID.test(id) || !v || typeof v !== 'object') continue;
+        const o = v as Record<string, unknown>;
+        const was: EditWas[string] = {};
+        if (typeof o.title === 'string') was.title = cleanText(o.title, 500) ?? '';
+        if (o.kind === '' || (typeof o.kind === 'string' && KINDS.includes(o.kind as MaterialKind))) was.kind = o.kind as MaterialKind | '';
+        if (typeof o.date === 'string') was.date = cleanText(o.date, 100) ?? '';
+        out[id] = was;
+    }
+    return out;
+}
+
+/** A file's title, kind and date outside the tree (`POST /material/edit`, `material.edit`; spec 102 §2). */
+export async function editMaterial(base: string, req: EditRequest, opts: BridgeOptions = {}): Promise<MaterialResult<EditAnswer>> {
+    if (!req.ids.length || req.ids.length > 500 || !req.ids.every(f => FILE_ID.test(f))) return bodyError();
+    const body: Record<string, unknown> = { ids: req.ids };
+    if (req.title !== undefined) body.title = req.title;
+    if (req.kind !== undefined) body.kind = req.kind;
+    if (req.date !== undefined) body.date = req.date;
+    if (Object.keys(body).length === 1) return bodyError();
+    const answer = await withBusyRetry(withAppVersion(`${base}/material/edit`), postInit(body), opts);
+    if ('kind' in answer) return { ok: false, error: answer };
+    if (answer.status === 200 && answer.body && typeof answer.body === 'object') {
+        const b = answer.body as Record<string, unknown>;
+        return { ok: true, value: { files: parseFiles(b.files), people: parsePeople(b.people), was: parseWas(b.was), head: isResearchHead(b.head) ?? '', parent: isResearchHead(b.parent) ?? '' } };
+    }
+    return { ok: false, error: materialErrorOf(answer.status, answer.body, answer.retryAfter) };
+}
+
+// ==================== DELETING FOR GOOD (`material.delete`, spec 102 §9, K1.17) ====================
+
+/** The most files one deletion takes (the research's `DELETE_MOST_FILES`). */
+export const DELETE_MAX_FILES = 500;
+
+/** A source a file to be deleted is the file of: made of it (input), an excerpt on (excerpt) or an image of (media) its content. */
+export interface DeleteImpactSource {
+    id: string;
+    title: string;
+    via: 'input' | 'excerpt' | 'media';
+    citedCount: number;
+}
+
+/** What deleting one file takes with it (`impacts[]` of `POST /material/delete`). */
+export interface DeleteImpact {
+    id: string;
+    name: string;
+    sha: string;
+    sources: DeleteImpactSource[];
+    /** Excerpts of sources on images of its content (they go only with its bytes). */
+    excerpts: number;
+    /** The people it is of (REFN). */
+    people: string[];
+    /** Its places in the app's tree (taken off). */
+    links: number;
+    /** The tasks holding it (narrowed, or given up). */
+    tasks: string[];
+    /** Its bytes go, or stay: another file of the research (`sameAs`) or another research keeps the same content. */
+    bytes: 'deleted' | 'kept';
+    keptWhy?: 'sameAs' | 'otherResearch';
+    /** The files of the research with the same content that keep the bytes. */
+    sameAs: string[];
+    /**
+     * A family tree file a live source was made of (spec 117 §7): the sources (S…) that
+     * have to be deleted with it (`retractSources`), else the file is never deleted.
+     */
+    blockedBy?: string[];
+}
+
+/** The research's list of what a deletion takes, file by file (anything not understood left out). */
+export function parseDeleteImpacts(raw: unknown): DeleteImpact[] {
+    if (!Array.isArray(raw)) return [];
+    const out: DeleteImpact[] = [];
+    for (const x of raw.slice(0, DELETE_MAX_FILES)) {
+        if (!x || typeof x !== 'object') continue;
+        const o = x as Record<string, unknown>;
+        const id = typeof o.id === 'string' && FILE_ID.test(o.id) ? o.id : null;
+        if (!id || out.some(i => i.id === id)) continue;
+        const sources: DeleteImpactSource[] = [];
+        for (const s of Array.isArray(o.sources) ? o.sources.slice(0, 200) : []) {
+            if (!s || typeof s !== 'object') continue;
+            const so = s as Record<string, unknown>;
+            const sid = typeof so.id === 'string' ? so.id.trim() : '';
+            const via = so.via === 'input' || so.via === 'excerpt' || so.via === 'media' ? so.via : null;
+            if (!SOURCE_REF.test(sid) || !via || sources.some(y => y.id === sid && y.via === via)) continue;
+            sources.push({ id: sid, title: text(so.title, 300) ?? sid, via, citedCount: count(so.citedCount) });
+        }
+        const tasks = Array.isArray(o.tasks)
+            ? [...new Set(o.tasks.filter((t): t is string => typeof t === 'string' && /^[A-Za-z0-9_-]{1,60}$/.test(t)))] : [];
+        const sameAs = Array.isArray(o.sameAs)
+            ? [...new Set(o.sameAs.filter((t): t is string => typeof t === 'string' && FILE_ID.test(t) && t !== id))] : [];
+        const keptWhy = o.keptWhy === 'sameAs' || o.keptWhy === 'otherResearch' ? o.keptWhy : undefined;
+        const blockedBy = sourceRefs(o.blockedBy);
+        out.push({
+            id, name: text(o.name, 300) ?? id, sha: typeof o.sha === 'string' && SHA.test(o.sha) ? o.sha : '',
+            sources, excerpts: count(o.excerpts), people: refs(o.people), links: count(o.links), tasks,
+            // Not said as kept: the bytes go (the strict reading — the dialog never promises they stay).
+            bytes: o.bytes === 'kept' ? 'kept' : 'deleted', ...(o.bytes === 'kept' && keptWhy ? { keptWhy } : {}), sameAs,
+            ...(blockedBy.length ? { blockedBy } : {}),
+        });
+    }
+    return out;
+}
+
+/** The dry run's answer: what the deletion takes and the bridge's confirmation of that list (15 minutes). */
+export interface DeleteDry {
+    files: string[];
+    impacts: DeleteImpact[];
+    confirm: string;
+    /**
+     * With `retractSources` (spec 117 §7): the sources deleted first, and the research's list of
+     * what rests on them as `/source/retract` says it (read by `parseSourceImpacts` in src/source-retract.ts).
+     */
+    retractSources?: string[];
+    sourceImpacts?: unknown;
+}
+
+/** The deletion's answer. */
+export interface DeleteDone {
+    files: string[];
+    deleted: string[];
+    impacts: DeleteImpact[];
+    /** The research's head after the write ('' = not said). */
+    head: string;
+    /** With `retractSources`: the sources deleted with the files (spec 117 §7). */
+    retracted?: string[];
+}
+
+/**
+ * A refused deletion; `changed`: the research changed since the list was
+ * shown (409 `material.delete-changed`), with the new list to show and confirm again
+ * (`changedSources`: the sources' new list, spec 117 §7); `live`: a family tree file
+ * a live source was made of, asked without that source (409 `material.source-live`).
+ */
+export type DeleteResult<T> = { ok: true; value: T }
+    | { ok: false; error: MaterialError; changed?: DeleteImpact[]; changedSources?: unknown; live?: string[] };
+
+const ids = (v: unknown): string[] => (Array.isArray(v) ? [...new Set(v.filter((f): f is string => typeof f === 'string' && FILE_ID.test(f)))] : []);
+/** Sources (S…), from a list or the research's "S1,S2" of `params.sources`. */
+const sourceRefs = (v: unknown): string[] => {
+    const list = typeof v === 'string' ? v.split(',').map(x => x.trim()) : Array.isArray(v) ? v : [];
+    return [...new Set(list.filter((x): x is string => typeof x === 'string' && SOURCE_REF.test(x)))].slice(0, 50);
+};
+
+/** The sources a deletion is asked to take with it (spec 117 §7): none, or 1–50 S…. */
+const retractList = (v: readonly string[] | undefined): string[] | null => {
+    if (!v?.length) return [];
+    return v.length <= 50 && v.every(x => SOURCE_REF.test(x)) ? [...new Set(v)] : null;
+};
+
+/** What a 409 of a deletion carries beside its code: the new lists, or the live sources. */
+function deleteRefusal(answer: RawAnswer): DeleteResult<never> | null {
+    const b = answer.body && typeof answer.body === 'object' ? answer.body as Record<string, unknown> : {};
+    if (answer.status === 409 && b.code === 'material.delete-changed') {
+        return {
+            ok: false, error: { kind: 'body', status: 409, code: 'material.delete-changed' }, changed: parseDeleteImpacts(b.impacts),
+            ...(b.sourceImpacts !== undefined ? { changedSources: b.sourceImpacts } : {}),
+        };
+    }
+    if (answer.status === 409 && b.code === 'material.source-live') {
+        const params = b.params && typeof b.params === 'object' ? (b.params as Record<string, unknown>).sources : undefined;
+        const live = sourceRefs(b.sources);
+        return { ok: false, error: materialErrorOf(answer.status, answer.body, answer.retryAfter), live: live.length ? live : sourceRefs(params) };
+    }
+    return null;
+}
+
+/**
+ * Busy is waited out quietly; a changed list, a file held by its live source or a source
+ * deleted already (`source.*`, spec 117 §7) never (the person has to see it).
+ */
+const busyOnly = (a: RawAnswer): boolean => {
+    const code = a.body && typeof a.body === 'object' ? (a.body as Record<string, unknown>).code : undefined;
+    return code !== 'material.delete-changed' && code !== 'material.source-live' && !(typeof code === 'string' && code.startsWith('source.'));
+};
+
+/** Which sources a deletion also deletes first (spec 117 §7: only those its dry run named in `blockedBy`). */
+export interface DeleteWith {
+    retractSources?: string[];
+}
+
+/**
+ * What deleting files would take with them (`POST /material/delete {files, dryRun: true}`): nothing is written.
+ * With `retractSources` (a family tree file and the live source made of it, spec 117 §7) also what rests on the sources.
+ */
+export async function deleteMaterialDry(base: string, files: string[], opts: BridgeOptions & DeleteWith = {}): Promise<DeleteResult<DeleteDry>> {
+    const sources = retractList(opts.retractSources);
+    if (!files.length || files.length > DELETE_MAX_FILES || !files.every(f => FILE_ID.test(f)) || !sources) return bodyError();
+    const body = { files, ...(sources.length ? { retractSources: sources } : {}), dryRun: true };
+    const answer = await withBusyRetry(withAppVersion(`${base}/material/delete`), postInit(body), opts, false, busyOnly);
+    if ('kind' in answer) return { ok: false, error: answer };
+    if (answer.status === 200 && answer.body && typeof answer.body === 'object') {
+        const b = answer.body as Record<string, unknown>;
+        const confirm = typeof b.confirm === 'string' && b.confirm.length <= 4096 ? b.confirm : '';
+        if (b.dryRun !== true || !confirm) return bodyError();
+        const value: DeleteDry = { files: ids(b.files), impacts: parseDeleteImpacts(b.impacts), confirm };
+        if (sources.length) {
+            value.retractSources = sourceRefs(b.retractSources);
+            value.sourceImpacts = b.sourceImpacts;
+        }
+        return { ok: true, value };
+    }
+    return deleteRefusal(answer) ?? { ok: false, error: materialErrorOf(answer.status, answer.body, answer.retryAfter) };
+}
+
+/**
+ * Delete files for good (`POST /material/delete {files, confirm}`): only with
+ * the confirmation of a dry run whose list the person saw and confirmed.
+ */
+export async function deleteMaterial(base: string, files: string[], confirm: string, opts: BridgeOptions & DeleteWith = {}): Promise<DeleteResult<DeleteDone>> {
+    const sources = retractList(opts.retractSources);
+    if (!files.length || files.length > DELETE_MAX_FILES || !files.every(f => FILE_ID.test(f)) || !confirm || !sources) return bodyError();
+    const body = { files, ...(sources.length ? { retractSources: sources } : {}), confirm };
+    const answer = await withBusyRetry(withAppVersion(`${base}/material/delete`), postInit(body), opts, false, busyOnly);
+    if ('kind' in answer) return { ok: false, error: answer };
+    if (answer.status === 200 && answer.body && typeof answer.body === 'object') {
+        const b = answer.body as Record<string, unknown>;
+        const value: DeleteDone = { files: ids(b.files), deleted: ids(b.deleted), impacts: parseDeleteImpacts(b.impacts), head: isResearchHead(b.head) ?? '' };
+        if (sources.length) value.retracted = sourceRefs(b.retracted);
+        return { ok: true, value };
+    }
+    return deleteRefusal(answer) ?? { ok: false, error: materialErrorOf(answer.status, answer.body, answer.retryAfter) };
+}
+
+/** Files deleted for good leave the remembered list (and their batches' counts). */
+export async function dropFromCache(treeId: string, gone: readonly string[], now: number = Date.now()): Promise<MaterialCacheRecord | null> {
+    await primeMaterials(treeId);
+    const prev = cachedMaterials(treeId);
+    if (!prev || !gone.length) return prev;
+    const set = new Set(gone);
+    const rec = cloneRecord(prev);
+    const left: MaterialFile[] = [];
+    const less = new Map<string, number>();
+    for (const f of rec.list.files) {
+        if (!set.has(f.id)) { left.push(f); continue; }
+        if (f.batch) less.set(f.batch, (less.get(f.batch) ?? 0) + 1);
+    }
+    rec.list.files = left;
+    rec.list.batches = rec.list.batches.map(b => (less.has(b.id) ? { ...b, files: Math.max(0, b.files - less.get(b.id)!) } : b));
+    return putRecord(rec, now);
+}
+
+// ==================== SORTING BY THE AGENT (`material.sort`, spec 102 §13) ====================
+
+/** The most files one sorting takes and the longest note (the research's limits). */
+export const SORT_MAX_FILES = 50;
+export const SORT_MAX_TEXT = 2000;
+
+export type SortState = 'queued' | 'working' | 'done' | 'failed' | 'cancelled';
+export type SortSure = 'high' | 'medium' | 'low';
+
+/** A link the agent proposes (research refs: P…, F…, S…; `event` a GEDCOM tag of a person's or a couple's event). */
+export interface SortLink {
+    type: 'person' | 'family' | 'event' | 'source';
+    ref: string;
+    event?: string;
+}
+
+/** The agent's proposal for one file (`id` = the file's I…). */
+export interface SortProposal {
+    id: string;
+    title?: string;
+    date?: string;
+    kind?: MaterialKind;
+    links: SortLink[];
+    why: string;
+    sure: SortSure;
+    /**
+     * The agent says the file is not about the family at all (a screenshot, a
+     * receipt, a stranger's photo, sent by mistake); `why` says what it saw.
+     * Optional: a research that does not say it leaves the file unassigned.
+     */
+    unrelated?: true;
+    /**
+     * The back side of the same photo or page (its I…; spec 102 §10, a link
+     * `{type: 'back', ref: 'I…'}`): offered as a chip, accepting gives it the
+     * same places and the title with "(back)".
+     */
+    back?: string;
+    /**
+     * The file is a portrait of this person (P…; a link `{type: 'portrait',
+     * ref: 'P…'}`, spec 102 §10): offered as a chip when the person has none.
+     */
+    portrait?: string;
+}
+
+/** A sorting as the research tells it (`GET /material/sort/<id>`). */
+export interface SortJob {
+    id: string;
+    state: SortState;
+    /** The files sent (I…). */
+    files: string[];
+    at: string;
+    proposals: SortProposal[];
+    reason?: string;
+    /**
+     * While working: how many of the files the research's readers have already
+     * judged (optional; a research that does not say it leaves the progress without a number).
+     */
+    filesDone?: number;
+    /**
+     * Once done: the files with no proposal, each with why (optional; a research
+     * that does not say it leaves them without a reason).
+     */
+    unproposed?: SortUnproposed[];
+}
+
+/** Why a file of a sorting has no proposal, as the research says it. */
+export type SortUnproposedWhy = 'nothing-said' | 'nothing-new' | 'dropped' | 'left-out' | 'reader-failed';
+export const SORT_UNPROPOSED_WHYS: readonly SortUnproposedWhy[] = ['nothing-said', 'nothing-new', 'dropped', 'left-out', 'reader-failed'];
+
+/** A file of a sorting with no proposal: `said` = what its reader wrote of it, `outcome` = how a failed reader ended. */
+export interface SortUnproposed {
+    id: string;
+    why: SortUnproposedWhy;
+    said?: string;
+    outcome?: string;
+}
+
+/** One file without a proposal (anything off, or a reason this app does not know: null, shown without a reason). */
+export function parseSortUnproposed(raw: unknown): SortUnproposed | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const o = raw as Record<string, unknown>;
+    if (typeof o.id !== 'string' || !FILE_ID.test(o.id)) return null;
+    if (!SORT_UNPROPOSED_WHYS.includes(o.why as SortUnproposedWhy)) return null;
+    const said = cleanText(o.said, 1000);
+    const outcome = cleanText(o.outcome, 60);
+    return { id: o.id, why: o.why as SortUnproposedWhy, ...(said ? { said } : {}), ...(outcome ? { outcome } : {}) };
+}
+
+const SORT_ID = /^sort-[0-9A-Za-z-]{1,60}$/;
+const SORT_STATES: readonly SortState[] = ['queued', 'working', 'done', 'failed', 'cancelled'];
+const LINK_REF = /^[PFS]\d{1,9}$/;
+
+export function isSortId(id: unknown): id is string {
+    return typeof id === 'string' && SORT_ID.test(id);
+}
+
+function parseSortLink(raw: unknown): SortLink | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const o = raw as Record<string, unknown>;
+    const type = o.type;
+    if (type !== 'person' && type !== 'family' && type !== 'event' && type !== 'source') return null;
+    const ref = typeof o.ref === 'string' ? o.ref.trim() : '';
+    if (!LINK_REF.test(ref)) return null;
+    if (type === 'person' && ref[0] !== 'P') return null;
+    if (type === 'family' && ref[0] !== 'F') return null;
+    if (type === 'source' && ref[0] !== 'S') return null;
+    if (type === 'event' && ref[0] === 'S') return null;
+    const event = typeof o.event === 'string' && /^[A-Z_][A-Z0-9_]{1,15}$/.test(o.event) ? o.event : undefined;
+    if (type === 'event' && !event) return null;
+    return { type, ref, ...(event ? { event } : {}) };
+}
+
+/** One proposal as the research gives it (anything off: dropped, never shown on a guess). */
+export function parseSortProposal(raw: unknown): SortProposal | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const o = raw as Record<string, unknown>;
+    const id = typeof o.id === 'string' && FILE_ID.test(o.id) ? o.id : null;
+    if (!id) return null;
+    const title = cleanText(o.title, 200);
+    const date = cleanText(o.date, 100);
+    const kind = typeof o.kind === 'string' && KINDS.includes(o.kind as MaterialKind) ? o.kind as MaterialKind : undefined;
+    const links = Array.isArray(o.links) ? o.links.map(parseSortLink).filter((l): l is SortLink => !!l).slice(0, 20) : [];
+    // The back side: the first link to another file of the research.
+    const backLink = Array.isArray(o.links) ? o.links.find((l): l is { type: 'back'; ref: string } => !!l && typeof l === 'object'
+        && (l as Record<string, unknown>).type === 'back' && typeof (l as Record<string, unknown>).ref === 'string'
+        && FILE_ID.test(((l as Record<string, unknown>).ref as string).trim()) && ((l as Record<string, unknown>).ref as string).trim() !== id) : undefined;
+    const portraitLink = Array.isArray(o.links) ? o.links.find((l): l is { type: 'portrait'; ref: string } => !!l && typeof l === 'object'
+        && (l as Record<string, unknown>).type === 'portrait' && typeof (l as Record<string, unknown>).ref === 'string'
+        && /^P\d{1,9}$/.test(((l as Record<string, unknown>).ref as string).trim())) : undefined;
+    const sure: SortSure = o.sure === 'high' || o.sure === 'low' ? o.sure : 'medium';
+    return {
+        id, links, sure, why: cleanText(o.why, 500) ?? '',
+        ...(title ? { title } : {}), ...(date ? { date } : {}), ...(kind ? { kind } : {}),
+        ...(o.unrelated === true ? { unrelated: true as const } : {}),
+        ...(backLink ? { back: backLink.ref.trim() } : {}),
+        ...(portraitLink ? { portrait: portraitLink.ref.trim() } : {}),
+    };
+}
+
+/** A sorting's state (null: not a sorting's answer). */
+export function parseSortJob(raw: unknown): SortJob | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const o = raw as Record<string, unknown>;
+    if (!isSortId(o.id) || !SORT_STATES.includes(o.state as SortState)) return null;
+    const files = Array.isArray(o.files) ? o.files.filter((f): f is string => typeof f === 'string' && FILE_ID.test(f)) : [];
+    const seen = new Set<string>();
+    const proposals = (Array.isArray(o.proposals) ? o.proposals : []).map(parseSortProposal)
+        .filter((p): p is SortProposal => !!p && !seen.has(p.id) && !!seen.add(p.id));
+    const reason = cleanText(o.reason, 300);
+    const filesDone = typeof o.filesDone === 'number' && Number.isFinite(o.filesDone) && o.filesDone >= 0 ? Math.floor(o.filesDone) : undefined;
+    const known = new Set<string>();
+    const unproposed = (Array.isArray(o.unproposed) ? o.unproposed : []).map(parseSortUnproposed)
+        .filter((u): u is SortUnproposed => !!u && !known.has(u.id) && !!known.add(u.id));
+    return {
+        id: o.id, state: o.state as SortState, files, at: typeof o.at === 'string' ? o.at : '', proposals,
+        ...(reason ? { reason } : {}),
+        ...(filesDone !== undefined ? { filesDone } : {}),
+        ...(unproposed.length ? { unproposed } : {}),
+    };
+}
+
+/**
+ * Start the agent's sorting (`POST /material/sort {ids, text}`). Sent once
+ * (never retried quietly): it uses the subscription or credit.
+ */
+export async function startMaterialSort(base: string, req: { ids: string[]; text: string; run?: boolean }, opts: BridgeOptions = {}): Promise<MaterialResult<{ id: string; state: SortState; run?: string; parts?: string[] }>> {
+    // Over 50 files only as a run of batches (behind material.sortRun, spec 102 §3).
+    const most = req.run ? SORT_RUN_MAX_FILES : SORT_MAX_FILES;
+    if (!req.ids.length || req.ids.length > most || !req.ids.every(f => FILE_ID.test(f))) return bodyError();
+    const text = req.text.slice(0, SORT_MAX_TEXT);
+    const answer = await request(withAppVersion(`${base}/material/sort`), postInit({ ids: req.ids, text }), opts);
+    if ('kind' in answer) return { ok: false, error: answer };
+    if ((answer.status === 202 || answer.status === 200) && answer.body && typeof answer.body === 'object') {
+        const b = answer.body as Record<string, unknown>;
+        if (!isSortId(b.id)) return bodyError();
+        const state = SORT_STATES.includes(b.state as SortState) ? b.state as SortState : 'queued';
+        if (req.ids.length <= SORT_MAX_FILES) return { ok: true, value: { id: b.id, state } };
+        // A run: its id and the sortings of its batches, in order (the first is `id`).
+        const parts = Array.isArray(b.parts) ? b.parts.filter(isSortId) : [];
+        if (!isRunId(b.run) || !parts.length || parts[0] !== b.id) return bodyError();
+        return { ok: true, value: { id: b.id, state, run: b.run, parts } };
+    }
+    return { ok: false, error: materialErrorOf(answer.status, answer.body, answer.retryAfter) };
+}
+
+/** A sorting's state and proposal (`GET /material/sort/<id>`). */
+export async function fetchMaterialSort(base: string, id: string, opts: BridgeOptions = {}): Promise<MaterialResult<SortJob>> {
+    if (!isSortId(id)) return bodyError();
+    const answer = await request(withAppVersion(`${base}/material/sort/${encodeURIComponent(id)}`), { method: 'GET' }, opts);
+    if ('kind' in answer) return { ok: false, error: answer };
+    if (answer.status === 200) {
+        const job = parseSortJob(answer.body);
+        return job ? { ok: true, value: job } : bodyError();
+    }
+    return { ok: false, error: materialErrorOf(answer.status, answer.body, answer.retryAfter) };
+}
+
+/** Stop a sorting (`POST /material/sort/<id>/cancel`). */
+export async function cancelMaterialSort(base: string, id: string, opts: BridgeOptions = {}): Promise<MaterialResult<true>> {
+    if (!isSortId(id)) return bodyError();
+    const answer = await request(withAppVersion(`${base}/material/sort/${encodeURIComponent(id)}/cancel`), postInit({}), opts);
+    if ('kind' in answer) return { ok: false, error: answer };
+    if (answer.status >= 200 && answer.status < 300) return { ok: true, value: true };
+    return { ok: false, error: materialErrorOf(answer.status, answer.body, answer.retryAfter) };
+}
+
+/** How a person decided a sorting's row (spec 147 K2); `open`: the decision taken back. */
+export type SortDecision = 'accepted' | 'refused' | 'open';
+
+/**
+ * A sorting's rows decided for good (`POST /material/sort/<sort-…|run-…>/decided`, behind material.decided):
+ * kept beside the research, so the next sorting does not offer them again on any device.
+ */
+export async function decideMaterialSort(base: string, id: string, ids: readonly string[], how: SortDecision, opts: BridgeOptions = {}): Promise<MaterialResult<true>> {
+    if (!(isSortId(id) || isRunId(id)) || !ids.length || ids.some(x => !FILE_ID.test(x))) return bodyError();
+    const answer = await request(withAppVersion(`${base}/material/sort/${encodeURIComponent(id)}/decided`), postInit({ ids: [...ids], how }), opts);
+    if ('kind' in answer) return { ok: false, error: answer };
+    if (answer.status >= 200 && answer.status < 300) return { ok: true, value: true };
+    return { ok: false, error: materialErrorOf(answer.status, answer.body, answer.retryAfter) };
+}
+
+/** One batch of a run as the run says it (spec 102 §3). */
+export interface SortRunPart {
+    id: string;
+    /** 1…n */
+    part: number;
+    state: SortState;
+    files: number;
+    filesDone?: number;
+}
+
+/** A run of batches (`GET /material/sort/<run-…>`, behind material.sortRun). */
+export interface SortRunState {
+    id: string;
+    state: SortState;
+    files: number;
+    filesDone: number;
+    parts: SortRunPart[];
+    /** Why a batch waits to start (the readers' limit, read.app…) and when it tries again (s). */
+    waiting?: { why: string; retry?: number };
+}
+
+const RUN_ID = /^run-[0-9A-Za-z-]{1,60}$/;
+/** The most files one run takes (30 batches of 50). */
+export const SORT_RUN_MAX_FILES = 1500;
+
+export function isRunId(id: unknown): id is string {
+    return typeof id === 'string' && RUN_ID.test(id);
+}
+
+const runCount = (v: unknown): number | undefined => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : undefined;
+
+export function parseSortRun(raw: unknown): SortRunState | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const o = raw as Record<string, unknown>;
+    if (!isRunId(o.id) || !SORT_STATES.includes(o.state as SortState)) return null;
+    const seen = new Set<string>();
+    const parts = (Array.isArray(o.parts) ? o.parts : []).map((p): SortRunPart | null => {
+        if (!p || typeof p !== 'object') return null;
+        const q = p as Record<string, unknown>;
+        if (!isSortId(q.id) || seen.has(q.id) || !SORT_STATES.includes(q.state as SortState)) return null;
+        seen.add(q.id);
+        const done = runCount(q.filesDone);
+        return { id: q.id, part: runCount(q.part) ?? seen.size, state: q.state as SortState, files: runCount(q.files) ?? 0, ...(done !== undefined ? { filesDone: done } : {}) };
+    }).filter((p): p is SortRunPart => !!p).sort((a, b) => a.part - b.part);
+    const w = o.waiting && typeof o.waiting === 'object' ? o.waiting as Record<string, unknown> : null;
+    const why = w ? cleanText(w.why, 80) : '';
+    const retry = w ? runCount(w.retry) : undefined;
+    return {
+        id: o.id, state: o.state as SortState, files: runCount(o.files) ?? parts.reduce((t, p) => t + p.files, 0),
+        filesDone: runCount(o.filesDone) ?? 0, parts,
+        ...(w ? { waiting: { why, ...(retry !== undefined ? { retry } : {}) } } : {}),
+    };
+}
+
+/** A run's state (`GET /material/sort/<run-…>`); each finished batch's proposal is its own sorting's. */
+export async function fetchMaterialSortRun(base: string, id: string, opts: BridgeOptions = {}): Promise<MaterialResult<SortRunState>> {
+    if (!isRunId(id)) return bodyError();
+    const answer = await request(withAppVersion(`${base}/material/sort/${encodeURIComponent(id)}`), { method: 'GET' }, opts);
+    if ('kind' in answer) return { ok: false, error: answer };
+    if (answer.status === 200) {
+        const run = parseSortRun(answer.body);
+        return run ? { ok: true, value: run } : bodyError();
+    }
+    return { ok: false, error: materialErrorOf(answer.status, answer.body, answer.retryAfter) };
+}
+
+/** Stop a whole run (`POST /material/sort/<run-…>/cancel`): the batch at work stops, the waiting ones do not start. */
+export async function cancelMaterialSortRun(base: string, id: string, opts: BridgeOptions = {}): Promise<MaterialResult<true>> {
+    if (!isRunId(id)) return bodyError();
+    const answer = await request(withAppVersion(`${base}/material/sort/${encodeURIComponent(id)}/cancel`), postInit({}), opts);
+    if ('kind' in answer) return { ok: false, error: answer };
+    if (answer.status >= 200 && answer.status < 300) return { ok: true, value: true };
     return { ok: false, error: materialErrorOf(answer.status, answer.body, answer.retryAfter) };
 }
 
@@ -1423,4 +2396,24 @@ export function materialDate(date: string): string {
     if (parseFlexDate(date)) return formatFlexDate(date);
     const flex = parseGedcomDate(date);
     return flex && parseFlexDate(flex) ? formatFlexDate(flex) : date;
+}
+
+/** A file's date (GEDCOM-like text, or the app's flex form) as the date field shows it; one it cannot read as written. */
+export function materialDateForInput(date: string | undefined): string {
+    if (!date) return '';
+    const flex = parseGedcomDate(date);
+    if (flex && parseFlexDate(flex)) return formatDateForInput(flex);
+    return parseFlexDate(date) ? formatDateForInput(date) : date;
+}
+
+/**
+ * The date field's text as a file's date: GEDCOM text as the research and
+ * the files of other programs write it ("ABT 1910", "12 MAY 1924"); '' = no
+ * date; null = it cannot be read.
+ */
+export function materialDateFromInput(value: string): string | null {
+    const flex = normalizeDateInput(value);
+    if (flex === null) return null;
+    if (!flex) return '';
+    return formatGedcomDate(flex) ?? flex;
 }

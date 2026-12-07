@@ -21,20 +21,41 @@
 import { DataManager } from '../data.js';
 import { TreeManager } from '../tree-manager.js';
 import { strings, getCurrentLanguage } from '../strings.js';
-import { PartnershipId, PersonId, StromData } from '../types.js';
+import { HouseId, PartnershipId, PersonId, StromData } from '../types.js';
 import { BookSelectionSpec } from '../book-options.js';
-import { PAGE_SET_SPLIT_BYTES, PageSet, PageSetOptions, SetPage, buildPageSet, pageSetFileName, pageSetImages } from '../family-pages.js';
-import { ZipWriter } from '../zip.js';
-import { buildPageSetFilesAsync, buildPageSetHtmlAsync, pageSetZipName, pageSetRenderedPages, renderPage, renderPageBar, renderPageSearch } from '../family-pages-html.js';
+import { PAGE_SET_SPLIT_BYTES, PageSet, PageSetOptions, SetPage, buildPageSet, pageSetFileName, pageSetImages, pageSetLivingNames } from '../family-pages.js';
+import { citationMainShown } from '../citation-gates.js';
+import type { PrivacyMode } from '../privacy.js';
+import type { StorageLike } from '../book-memory.js';
+import { defaultOutputPrivacy } from '../output-privacy-default.js';
+import { SettingsManager } from '../settings.js';
+import { webPictureEmbedder } from '../web-pictures.js';
+import { ZipBlobSink, ZipWriter } from '../zip.js';
+import { spoolFor, type SpoolFile } from '../spool.js';
+import { imageFileBytes, standInImage, textBlobWithImages, treeWithPoolStandIns } from '../image-standin.js';
+import { buildPageSetFilesAsync, buildPageSetHtmlAsync, forgetRenderedPage, pageSetZipName, pageSetRenderedPages, renderPage, renderPageBar, renderPageSearch } from '../family-pages-html.js';
+import { protectedHouseIndex } from '../person-page.js';
+import { loadBookHouseResearch } from '../book-house-research.js';
+import type { HouseResearch } from '../house-bridge.js';
 import { ensureFamilyPagesAppCss } from '../family-pages-css.js';
 import { SHRINK_CLIP_PX, SHRINK_PHOTO_PX, SHRINK_QUALITY } from '../image-registry.js';
 import { RodId, buildLineages, rodOfPersonForCrumbs, rods as allRods } from '../lineage.js';
 import { appFontFaceCss, POSTER_LINE_FACES, POSTER_SERIF_FACES } from '../poster-fonts.js';
 import { shrinkImage } from './person-page-ui.js';
 import { uiModule } from './module.js';
+import { runBusy } from './busy.js';
+import { holdLeave } from './busy-leave.js';
+import { isPicking, whilePicking } from './file-pick.js';
 import { wireRodPicker, wireTreePages } from './rod-picker-ui.js';
 import { wireRodTimelines } from '../rod-timeline-wire.js';
 import type { HistoryPayload, PersonHistoryEnv } from '../history.js';
+import { imageLoads, IMAGES_ARRIVED_EVENT, IMAGES_STATE_EVENT } from '../image-loads.js';
+import { pageImageWait } from './image-slot.js';
+import { hasPoolRefs } from '../image-expand.js';
+import { pageSetImageIds } from '../page-images.js';
+import { poolImagesChars, treeImageChars } from '../memory-limit.js';
+import { forEachImagePlace } from '../image-intern.js';
+import { treeWithStandIns, withFamilyPageImages } from './family-pages-images.js';
 
 /**
  * A page of a set in the window: the set by its selection, the page by its
@@ -49,6 +70,8 @@ export interface SetRef {
     title: string;
     pending?: string;
     anchor?: string;
+    /** The protection of the living the slug was taken under (a page's slug carries names, spec 151 §5). */
+    privacy?: PrivacyMode;
 }
 
 /** The window's selection (spec 026 P3 §2.4): the whole tree. */
@@ -95,10 +118,77 @@ function historyKey(h: SetHistory): string {
     return `${n}|${JSON.stringify(h.env?.kinds ?? null)}|${h.env?.queue?.length ?? 0}`;
 }
 
-/** The window's set for a selection: the app's language, full data, families as pages, the lines' timelines; kept until the tree changes. */
-function cacheKey(spec: BookSelectionSpec, history: SetHistory = historyOf()): string {
-    return `${DataManager.getCurrentTreeId() ?? ''}|${getCurrentLanguage()}|${JSON.stringify(spec)}|${historyKey(history)}`;
+/**
+ * The window's protection of the living (spec 151 §5, B3): prefilled from the
+ * mode chosen for the tree's book and pages (defaultOutputPrivacy, spec 166
+ * K1.5), else the Settings' default;
+ * a change in the window's bar is the window's alone (never written there).
+ * The window and its print show the pages under it.
+ */
+let winPrivacy: PrivacyMode = 'initials';
+
+/** The mode a new window starts with, and where it came from. */
+export function windowPagesPrivacyPreset(storage: StorageLike | null, treeId: string | null): { mode: PrivacyMode; origin: 'tree' | 'settings' } {
+    return defaultOutputPrivacy('familyPages', treeId, storage);
 }
+
+/** The window's mode (the person page window sets it before it draws a set's page). */
+export function setWindowPagesPrivacy(mode: PrivacyMode): void {
+    winPrivacy = mode;
+}
+
+export function windowPagesPrivacy(): PrivacyMode {
+    return winPrivacy;
+}
+
+/** Living people of a window's set (judged before protection): 0 → the window's bar offers no choice. */
+export function windowSetLiving(set: PageSet): number {
+    return pageSetLivingNames(set).length;
+}
+
+/**
+ * The window's set for a selection: the app's language, the window's protection of the living, families as pages,
+ * the lines' timelines; kept until the tree changes.
+ */
+export function windowSetCacheKey(spec: BookSelectionSpec, privacy: PrivacyMode = winPrivacy, history: SetHistory = historyOf()): string {
+    return `${DataManager.getCurrentTreeId() ?? ''}|${getCurrentLanguage()}|${privacy}|${JSON.stringify(spec)}|${historyKey(history)}`;
+}
+const cacheKey = (spec: BookSelectionSpec, history?: SetHistory): string => windowSetCacheKey(spec, windowMode(), history);
+
+/**
+ * The mode the window's sets are built under: the open window's own; with no window open, the one a new window
+ * starts with (its pages and their slugs are taken before it opens). Outside a browser: the mode set last.
+ */
+function windowMode(): PrivacyMode {
+    if (typeof document === 'undefined' || document.getElementById('person-page-modal')) return winPrivacy;
+    let storage: Storage | null = null;
+    try { storage = window.localStorage; } catch { /* no storage: the Settings' default */ }
+    winPrivacy = windowPagesPrivacyPreset(storage, DataManager.getCurrentTreeId()).mode;
+    return winPrivacy;
+}
+
+/** The same page in a set built under another mode (its slug may differ: names): by its kind and id. */
+function slugIn(from: PageSet | null, to: PageSet, slug: string): string {
+    if (to.bySlug.has(slug) || !from) return slug;
+    const page = from.bySlug.get(slug);
+    if (!page) return slug;
+    if (from.introSlug === slug) return to.introSlug;
+    for (const p of to.bySlug.values()) if (p.kind === page.kind && p.id === page.id) return p.slug;
+    return slug;
+}
+
+/** The window's page drawn last (a page whose images came after another was drawn is not drawn). */
+let drawing = 0;
+
+/**
+ * The research's results of the window's house pages (spec 145 T6): read when
+ * a house page is first drawn, kept for the tree and the bridge they came
+ * from; the window's sets read them at each drawing.
+ */
+const winHouses = { key: '', research: new Map<HouseId, HouseResearch>(), asked: new Set<HouseId>() };
+
+/** Sets built while images were on their way (dropped from the cache when some come). */
+const waitingSets = new WeakSet<PageSet>();
 
 /** The window's set when it is built already (null: building it is still ahead). */
 export function cachedPageSet(spec: BookSelectionSpec): PageSet | null {
@@ -117,10 +207,28 @@ export function windowPageSet(spec: BookSelectionSpec): PageSet {
     if (!cacheWatched) {
         cacheWatched = true;
         window.addEventListener('strom:user-change', () => { cache.clear(); });
+        // A set drawn while images were on their way is built again once some came or did not (spec 116 §5).
+        let failed = -1;
+        const dropWaiting = (): void => {
+            for (const [k, s] of cache) if (waitingSets.has(s)) cache.delete(k);
+        };
+        window.addEventListener(IMAGES_ARRIVED_EVENT, dropWaiting);
+        window.addEventListener(IMAGES_STATE_EVENT, () => {
+            const now = imageLoads.snapshot().failed;
+            if (now !== failed) { failed = now; dropWaiting(); }
+        });
     }
-    const set = buildPageSet(DataManager.getData(), spec, {
-        lang: getCurrentLanguage(), privacy: 'full', families: 'pages', timelines: true, history,
+    // The images still on their way are the window's too: their places wait for them (never a file: buildPagesFromDialog).
+    const data = DataManager.getData();
+    const shown = imageLoads.view(data);
+    // Pooled images as stand-ins: a page drawn gets the images it shows put in (family-pages-images.ts).
+    const set = buildPageSet(treeWithStandIns(shown), spec, {
+        lang: getCurrentLanguage(), privacy: winPrivacy, families: 'pages', timelines: true, history, houseResearch: winHouses.research,
+        ...(shown !== data ? { imageWait: pageImageWait } : {}),
+        // A fact's main citation ★ as the person page has it (spec 166 B-N5).
+        ...(citationMainShown() ? { citationMain: true } : {}),
     }, { treeName: treeName() });
+    if (shown !== data) waitingSets.add(set);
     cache.set(key, set);
     while (cache.size > CACHE_SETS) cache.delete(cache.keys().next().value!);
     return set;
@@ -128,7 +236,7 @@ export function windowPageSet(spec: BookSelectionSpec): PageSet {
 
 function refOf(spec: BookSelectionSpec, set: PageSet, slug: string, anchor?: string): SetRef {
     const page = set.bySlug.get(slug) ?? set.bySlug.get(set.introSlug);
-    return { spec, slug: page?.slug ?? set.introSlug, title: page?.title ?? '', ...(anchor ? { anchor } : {}) };
+    return { spec, slug: page?.slug ?? set.introSlug, title: page?.title ?? '', privacy: set.options.privacy, ...(anchor ? { anchor } : {}) };
 }
 
 /** Whether the window shows the preparing state before the whole tree's set is built (§3.3). */
@@ -192,6 +300,8 @@ function selectionTreeTarget(spec: BookSelectionSpec): string {
     if (spec.kind === 'rods') return spec.rods.length ? `rod:${spec.rods[0]}` : '';
     if (spec.kind === 'tree') return '';
     if (spec.kind === 'persons') return spec.ids.length ? personTreeTarget(spec.ids[0]) : '';
+    if (spec.kind === 'gift' || spec.kind === 'family') return personTreeTarget(spec.personId);
+    if (spec.kind === 'house' || spec.kind === 'list') return '';
     return personTreeTarget(spec.person);
 }
 
@@ -247,6 +357,7 @@ function kickerOf(page: SetPage): string {
         case 'persons': return F.selKicker;
         case 'ancestors': return F.ancKicker;
         case 'rodTimeline': return F.tlKicker;
+        case 'house': return strings.houses.integration.colHouse;
         default: return F.winTitle;
     }
 }
@@ -292,6 +403,14 @@ function idle(): Promise<void> {
 
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 
+/**
+ * The work between two idle moments (prod 3.33.0 finding N4): an idle moment
+ * after every page made a page a frame (about 17 ms, a set of 7000 pages two
+ * minutes for 15 s of work, five times the estimate); a slice of pages keeps
+ * the window usable and the save as fast as its work.
+ */
+export const PAGES_SLICE_MS = 12;
+
 /** A test hook: ms to wait after every page, so a test sees the progress (unset in use). */
 function testDelay(): number {
     const v = (window as Window & { __stromPagesDelay?: number }).__stromPagesDelay;
@@ -310,6 +429,26 @@ function stepOf(page: SetPage | undefined): string {
 }
 
 /**
+ * The images' volume (data URL characters, from the catalog) a file of the
+ * set carries whole: the pooled images its pages can show (as buildPagesFile
+ * reads them), plus the images not pooled yet in the tree (counted whole).
+ */
+export function pagesImageChars(data: StromData, spec: BookSelectionSpec, opts: PageSetOptions): number {
+    const pooled = hasPoolRefs(data)
+        ? (() => {
+            const named = buildPageSet(data, spec, opts, { treeName: treeName() });
+            return poolImagesChars(pageSetImageIds(data, named.personSlug.keys(), named.familySlug.keys()));
+        })()
+        : 0;
+    let inline = 0;
+    forEachImagePlace(data, (holder, key) => {
+        const v = holder[key];
+        if (typeof v === 'string' && v.startsWith('data:')) inline += v.length;
+    });
+    return pooled + inline;
+}
+
+/**
  * Build the file a page at a time: the set, the reduced images, the pages,
  * the file (with `zip` the set of files, §6.4, written into a Blob's parts an
  * entry at a time, §7.5). `onStep(done, total, text)` reports the pages done
@@ -322,17 +461,31 @@ export async function buildPagesFile(
 ): Promise<PagesFile> {
     const F = strings.familyPages;
     const check = (): void => { if (job.cancelled) throw new PagesCancelled(); };
+    let slice = performance.now();
     const hold = async (): Promise<void> => {
-        await idle();
         check();
         const delay = testDelay();
-        if (delay) await sleep(delay);
-        while (job.paused && !job.cancelled) await sleep(200);
-        check();
+        // The window's turn once a slice of work is done (a page is a few ms), not after every page.
+        if (delay || job.paused || performance.now() - slice >= PAGES_SLICE_MS) {
+            await idle();
+            check();
+            if (delay) await sleep(delay);
+            while (job.paused && !job.cancelled) await sleep(200);
+            check();
+            slice = performance.now();
+        }
     };
     onStep(0, 0, F.step.prepare);
+    // A large file is written to the page's own files, not held as Blobs in memory (1127, spool.ts).
+    const spool = await spoolFor('pages', treeImageChars(data));
     await idle();
     check();
+    // The pooled images as stand-ins (image-standin.ts, 1127): the file gets each image put in as it is
+    // written, a few at a time, never the set's images whole (a tree with gigabytes of photos).
+    if (hasPoolRefs(data)) {
+        data = await treeWithPoolStandIns(data);
+        check();
+    }
     let set = buildPageSet(data, spec, opts, { treeName: treeName() });
     const want = pageSetImages(set).filter(i => (i.kind === 'clip' ? set.options.clips : set.options.photos) === 'small');
     if (want.length) {
@@ -340,7 +493,8 @@ export async function buildPagesFile(
         for (let i = 0; i < want.length; i++) {
             onStep(0, 0, F.step.images(i, want.length));
             const img = want[i];
-            const out = await shrinkImage(img.dataUrl, img.kind === 'clip' ? SHRINK_CLIP_PX : SHRINK_PHOTO_PX, SHRINK_QUALITY);
+            const whole = await standInImage(img.dataUrl);
+            const out = whole ? await shrinkImage(whole, img.kind === 'clip' ? SHRINK_CLIP_PX : SHRINK_PHOTO_PX, SHRINK_QUALITY) : null;
             if (out) small.set(img.dataUrl, out);
             await hold();
         }
@@ -355,25 +509,45 @@ export async function buildPagesFile(
         progress: (done: number, total: number) => onStep(done, total, done < total ? stepOf(pages[done]) : F.step.write),
     };
     const title = set.bySlug.get(set.introSlug)?.title ?? '';
+    // Embed in file (1129): the house pages' web pictures downloaded once for the whole set and put in.
+    const embed = SettingsManager.isOutputWebPhotosEmbed(opts.webPhotos !== false) ? webPictureEmbedder() : null;
     if (zip) {
-        const parts: BlobPart[] = [];
+        // Gathered into Blobs (a large set: a file of the spool) as it is written; each image file read from the pool by itself (1127).
+        const sink = new ZipBlobSink();
+        let file: SpoolFile | null = null;
         let writer: ZipWriter;
         let blob: Blob;
         try {
-            writer = new ZipWriter(p => { parts.push(p); }, set.options.now);
-            await buildPageSetFilesAsync(set, { ...build, emit: (e) => writer.add(e.path, e.data) });
+            file = spool ? await spool.file() : null;
+            writer = file ? new ZipWriter(file.write, set.options.now, { blobParts: true, seek: file }) : new ZipWriter(sink.write, set.options.now, { blobParts: true });
+            await buildPageSetFilesAsync(set, {
+                ...build,
+                imageBytes: imageFileBytes,
+                emit: async (e) => {
+                    const data = embed && typeof e.data === 'string' ? await embed(e.data) : e.data;
+                    check();
+                    if (typeof data === 'string' && data.includes('STROMPOOL')) await writer.addAsync(e.path, await textBlobWithImages(data), 'store');
+                    else writer.add(e.path, data);
+                },
+            });
             check();
-            writer.finish();
-            blob = new Blob(parts, { type: 'application/zip' });
+            await writer.finishAsync();
+            blob = file ? await file.close('application/zip') : sink.blob();
         } catch (e) {
+            await file?.abort();
             if (e instanceof PagesCancelled) throw e;
             throw new PagesZipFailed(e);
         }
         return { data: blob, type: 'application/zip', name: pageSetZipName(set), bytes: blob.size, title, pages: pages.length };
     }
-    const html = await buildPageSetHtmlAsync(set, build);
+    const built = await buildPageSetHtmlAsync(set, build);
     check();
-    return { data: html, type: 'text/html', name: pageSetFileName(set), bytes: new Blob([html]).size, title, pages: pages.length };
+    const html = embed ? await embed(built) : built;
+    check();
+    // One file with its images: a Blob of its pieces, the images put in a few at a time (1127).
+    const data2: string | Blob = html.includes('STROMPOOL') ? await textBlobWithImages(html, 'text/html;charset=utf-8', spool) : html;
+    check();
+    return { data: data2, type: 'text/html', name: pageSetFileName(set), bytes: data2 instanceof Blob ? data2.size : new Blob([html]).size, title, pages: pages.length };
 }
 
 /**
@@ -408,15 +582,36 @@ type SavePicker = (o: { suggestedName: string; types?: { description: string; ac
  * files goes to the file the save picker chooses as a stream where the
  * browser has one (§7.5), so the archive is not copied once more in memory.
  */
-export async function savePagesFile(file: PagesFile): Promise<boolean> {
+export async function savePagesFile(file: PagesFile, el: HTMLElement | null = null): Promise<boolean> {
     const picker = (window as Window & { showSaveFilePicker?: SavePicker }).showSaveFilePicker;
     if (file.data instanceof Blob && file.bytes > PAGE_SET_SPLIT_BYTES && typeof picker === 'function') {
+        const blob = file.data;
+        // The system's "Save as" first with nothing shown (§9), the writing after it as `el`'s working state.
+        let handle: Awaited<ReturnType<SavePicker>> | undefined;
         try {
-            const handle = await picker({ suggestedName: file.name, types: [{ description: file.name, accept: { 'application/zip': ['.zip'] } }] });
-            await file.data.stream().pipeTo(await handle.createWritable());
-            return true;
+            handle = await whilePicking(el, () => picker({ suggestedName: file.name, types: [{ description: file.name, accept: file.type === 'application/zip' ? { 'application/zip': ['.zip'] } : { 'text/html': ['.html'] } }] }));
         } catch (e) {
             if ((e as Error)?.name === 'AbortError') return false;
+        }
+        if (handle) {
+            const chosen = handle;
+            let wrote = false;
+            const write = async (): Promise<void> => {
+                const release = holdLeave('export');
+                try {
+                    await blob.stream().pipeTo(await chosen.createWritable());
+                    wrote = true;
+                } catch (e) {
+                    console.error('Saving the pages failed:', e);
+                } finally {
+                    release();
+                }
+            };
+            if (el && el.isConnected) await runBusy(el, write, { label: strings.busy.saving, kind: 'local' });
+            else await write();
+            if (wrote) return true;
+        } else if (handle === undefined && el && isPicking(el)) {
+            return false;
         }
     }
     downloadPagesFile(file);
@@ -586,10 +781,16 @@ export const familyPagesMethods = uiModule({
         this.openPersonPageSet(to.set);
     },
 
-    /** Draw a set's page in the window's body and header (the person page's window calls this for a set entry). */
-    renderFamilyPagesEntry(overlay: HTMLElement, ref: SetRef): void {
+    /**
+     * Draw a set's page in the window's body and header (the person page's
+     * window calls this for a set entry); `scrollTop`: where its body stands
+     * once drawn (the page's images may come a moment later).
+     */
+    renderFamilyPagesEntry(overlay: HTMLElement, ref: SetRef, scrollTop?: number, privacy?: PrivacyMode): void {
         ensureAppCss();
         bindHistory(this);
+        // The window's protection of the living (spec 151 §5): its pages, their cache and the print follow it.
+        if (privacy) setWindowPagesPrivacy(privacy);
         const scroller = overlay.querySelector('.pp-body') as HTMLElement;
         const head = (title: string, kicker: string): void => {
             const h2 = overlay.querySelector('#pp-title') as HTMLElement;
@@ -605,6 +806,7 @@ export const familyPagesMethods = uiModule({
             if (!ready) {
                 // A large tree (§3.3): the window first, the set after the next frame, then the page asked for.
                 head(ref.title, strings.familyPages.kTree);
+                this.syncWindowPrivacy(0);
                 const token = String(++preparing);
                 scroller.innerHTML = preparingHtml(getCurrentLanguage(), token);
                 requestAnimationFrame(() => setTimeout(() => {
@@ -618,19 +820,34 @@ export const familyPagesMethods = uiModule({
             }
             const to = treeTargetRef(ready, ref.pending);
             ref.slug = to.slug;
+            ref.privacy = ready.options.privacy;
             ref.title = to.title;
             if (to.anchor) ref.anchor = to.anchor;
             delete ref.pending;
         }
         const set = windowPageSet(ref.spec);
+        this.syncWindowPrivacy(windowSetLiving(set));
+        // Taken under another mode (the window's choice changed since, or "‹ Back" to such a page): the same page here.
+        if (ref.privacy && ref.privacy !== set.options.privacy) {
+            ref.slug = slugIn(cache.get(windowSetCacheKey(ref.spec, ref.privacy)) ?? null, set, ref.slug);
+        }
+        ref.privacy = set.options.privacy;
         let slug = ref.slug;
         let html = renderPage(set, slug);
         if (!html) { slug = set.introSlug; html = renderPage(set, slug); }
         const page = set.bySlug.get(slug);
         head(page?.title ?? strings.familyPages.winTitle, page ? kickerOf(page) : '');
-        scroller.innerHTML = `<div class="sp-appset" lang="${esc(set.options.lang)}">${renderPageBar(set, slug)}`
-            + `<div class="sp-app"><div class="sp-results" aria-live="polite" hidden></div>${html}</div></div>`;
+        // The page's pooled images are read first (it takes them whole); meanwhile the window stays as it is.
+        const token = ++drawing;
+        const body = withFamilyPageImages(`<div class="sp-appset" lang="${esc(set.options.lang)}">${renderPageBar(set, slug)}`
+            + `<div class="sp-app"><div class="sp-results" aria-live="polite" hidden></div>${html}</div></div>`, () => {
+            if (token === drawing && scroller.isConnected) this.renderFamilyPagesEntry(overlay, ref, scrollTop);
+        });
+        if (body === null) return;
+        scroller.innerHTML = body;
+        if (scrollTop !== undefined) scroller.scrollTop = scrollTop;
         wireWindowBar(scroller, set);
+        if (page?.kind === 'house' && page.id) this.windowHouseResearch(overlay, ref, set, page.slug, page.id as HouseId);
         const root = scroller.querySelector<HTMLElement>('.sp-appset');
         if (root) { wireRodPicker(root); wireTreePages(root); wireRodTimelines(root); }
         const anchor = ref.anchor;
@@ -639,6 +856,44 @@ export const familyPagesMethods = uiModule({
             delete ref.anchor;
             requestAnimationFrame(() => scroller.querySelector<HTMLElement>(`#${CSS.escape(anchor)}`)?.scrollIntoView({ block: 'start' }));
         }
+    },
+
+    /**
+     * A house page of the window (spec 145 T6): the research's result of the
+     * house read once over the bridge (`house`); when it comes, the page is
+     * drawn again if it is still shown. No bridge or a failed read: the page of
+     * the tree alone, no error.
+     */
+    windowHouseResearch(overlay: HTMLElement, ref: SetRef, set: PageSet, slug: string, id: HouseId): void {
+        const b = this.houseResearchBridge();
+        const key = b ? `${DataManager.getCurrentTreeId() ?? ''}|${b.base}` : '';
+        if (winHouses.key !== key) { winHouses.key = key; winHouses.research.clear(); winHouses.asked.clear(); }
+        if (!b || winHouses.asked.has(id)) return;
+        const house = protectedHouseIndex(set.protectedTree).houses.find(h => h.id === id);
+        if (!house) return;
+        winHouses.asked.add(id);
+        void loadBookHouseResearch(b.base, [house]).then(got => {
+            const res = got.research.get(id);
+            if (!res || winHouses.key !== key) return;
+            winHouses.research.set(id, res);
+            forgetRenderedPage(set, slug);
+            const scroller = overlay.querySelector<HTMLElement>('.pp-body');
+            if (scroller?.isConnected && scroller.querySelector(`.hp[data-house="${CSS.escape(id)}"]`)) {
+                this.renderFamilyPagesEntry(overlay, ref, scroller.scrollTop);
+            }
+        });
+    },
+
+    /** The open window's mode for its pages (spec 151 §5): the sets and the slugs its links take follow it. */
+    setWindowPagesMode(mode: PrivacyMode): void {
+        setWindowPagesPrivacy(mode);
+    },
+
+    /** The protection a new window's pages start with (spec 151 §5, B3): the tree's book and pages, else Settings. */
+    windowPagesPrivacyPreset(): { mode: PrivacyMode; origin: 'tree' | 'settings' } {
+        let storage: Storage | null = null;
+        try { storage = window.localStorage; } catch { /* no storage: the Settings' default */ }
+        return windowPagesPrivacyPreset(storage, DataManager.getCurrentTreeId());
     },
 
     /** "Save as file": the dialog with the pages output and this set's selection. */

@@ -10,22 +10,25 @@
  * so the result is internally consistent and passes validation.
  */
 
-import { StromData, Person, PersonId, Partnership, PartnershipId, EventParticipant, personSourceIds, partnershipSourceIds } from './types.js';
+import { StromData, Person, PersonId, Partnership, PartnershipId, EventParticipant } from './types.js';
+import { personSourceIds, partnershipSourceIds } from './model-values.js';
 import { placeKey } from './places.js';
+import { allMedia, mediaSourceIds, placePartnershipId, placePersonId, pruneMedia } from './media.js';
 import { dismissalsWithin } from './quality-dismiss.js';
 import { cleanLineageOverrides } from './lineage.js';
 import { placeRecordsFor } from './place-records.js';
 import { placeAliasesFor } from './place-groups.js';
+import { pruneImportOrigin } from './import-origin.js';
+import { subsetForSubtree } from './person-lists-data.js';
+import { housesFor } from './houses.js';
 
 /**
- * Build a deep-copied StromData containing only `seedIds` (plus glue partners),
- * with every relationship/partnership restricted to the kept set. Sources are
- * carried along only where still cited; the source catalog is pruned to what
- * remains referenced.
+ * The people a subtree of `seedIds` keeps: the seeds plus the glue — for any
+ * partnership with a kept child and one kept partner, the missing partner,
+ * so the child keeps both parents. What extractSubtree copies, and what the
+ * step "who to take" of Join counts before the guide opens (spec 139 §6.1).
  */
-export function extractSubtree(data: StromData, seedIds: Set<PersonId>): StromData {
-    // 1. Glue: for any partnership with a kept child and one kept partner,
-    //    add the missing partner so the child keeps both parents.
+export function subtreePersonIds(data: StromData, seedIds: ReadonlySet<PersonId>): Set<PersonId> {
     const kept = new Set<PersonId>(seedIds);
     for (const union of Object.values(data.partnerships)) {
         const p1In = kept.has(union.person1Id);
@@ -34,6 +37,27 @@ export function extractSubtree(data: StromData, seedIds: Set<PersonId>): StromDa
         const hasKeptChild = union.childIds.some(c => seedIds.has(c));
         if (hasKeptChild) kept.add(p1In ? union.person2Id : union.person1Id);
     }
+    return kept;
+}
+
+/** How many people (no "?" stand-ins) the glue adds to `seedIds` — the partners that come along. */
+export function subtreeGlueCount(data: StromData, seedIds: ReadonlySet<PersonId>): number {
+    let n = 0;
+    for (const id of subtreePersonIds(data, seedIds)) {
+        if (!seedIds.has(id) && data.persons[id] && !data.persons[id].isPlaceholder) n++;
+    }
+    return n;
+}
+
+/**
+ * Build a deep-copied StromData containing only `seedIds` (plus glue partners),
+ * with every relationship/partnership restricted to the kept set. Sources are
+ * carried along only where still cited; the source catalog is pruned to what
+ * remains referenced.
+ */
+export function extractSubtree(data: StromData, seedIds: ReadonlySet<PersonId>, opts: { glue?: boolean } = {}): StromData {
+    // 1. The seeds with the glue partners (`glue: false`: the seeds alone — a tree without the living, spec 151 P2).
+    const kept = opts.glue === false ? new Set<PersonId>(seedIds) : subtreePersonIds(data, seedIds);
 
     // 2. Copy the kept persons, restricting relationship links to the kept set.
     const persons: Record<string, Person> = {};
@@ -71,14 +95,29 @@ export function extractSubtree(data: StromData, seedIds: Set<PersonId>): StromDa
         persons[union.person1Id]?.partnerships.push(uid);
         persons[union.person2Id]?.partnerships.push(uid);
     }
+    // Each person's unions in the person's own order (an order of the
+    // marriages set by hand is that order, spec 152); with one marriage
+    // left there is no order to keep.
+    for (const [id, copy] of Object.entries(persons) as [PersonId, Person][]) {
+        const own = data.persons[id]?.partnerships ?? [];
+        const rank = new Map(own.map((uid, i) => [uid, i]));
+        copy.partnerships.sort((a, b) => ((rank.get(a) ?? Infinity) - (rank.get(b) ?? Infinity)) || 0);
+        if (copy.partnerships.length < 2) delete copy.marriageOrderManual;
+    }
 
     // 4. Prune the source catalog to citations that still exist.
     const usedSources = new Set<string>();
     for (const p of Object.values(persons)) {
         personSourceIds(p).forEach(s => usedSources.add(s));
         p.events?.forEach(ev => ev.sourceIds?.forEach(s => usedSources.add(s)));
-        p.attachments?.forEach(a => { if (a.sourceId) usedSources.add(a.sourceId); });
     }
+    // The files of the kept people and couples, with the sources they are documents of.
+    const keptMedia = new Set(allMedia(data).filter(a => a.places.some(pl => {
+        const pid = placePersonId(pl);
+        const uid = placePartnershipId(pl);
+        return (!!pid && !!persons[pid]) || (!!uid && !!partnerships[uid]);
+    })));
+    for (const a of keptMedia) mediaSourceIds(a).forEach(s => usedSources.add(s));
     for (const u of Object.values(partnerships)) {
         partnershipSourceIds(u).forEach(s => usedSources.add(s));
     }
@@ -88,8 +127,7 @@ export function extractSubtree(data: StromData, seedIds: Set<PersonId>): StromDa
     };
     if (data.sources) {
         const sources: StromData['sources'] = {};
-        const keptAttachments = new Set<string>();
-        for (const p of Object.values(persons)) p.attachments?.forEach(a => keptAttachments.add(a.id));
+        const keptAttachments = new Set([...keptMedia].map(a => a.id));
         for (const [sid, src] of Object.entries(data.sources)) {
             if (!usedSources.has(sid)) continue;
             const copy = structuredClone(src);
@@ -105,6 +143,11 @@ export function extractSubtree(data: StromData, seedIds: Set<PersonId>): StromDa
         }
         if (Object.keys(sources).length > 0) result.sources = sources;
     }
+    // The files go along with the places they keep (a source's document with its kept source too).
+    for (const a of allMedia(data)) {
+        if (keptMedia.has(a) || mediaSourceIds(a).some(sid => !!result.sources?.[sid])) (result.media ??= {})[a.id] = structuredClone(a);
+    }
+    pruneMedia(result);
 
     // 5. Tree-level registries travel with the new tree. Coordinates are pruned
     //    to places the kept persons still use; surname groups are cheap facts
@@ -143,6 +186,21 @@ export function extractSubtree(data: StromData, seedIds: Set<PersonId>): StromDa
     const lineage = cleanLineageOverrides(result, data.lineageOverrides);
     if (lineage) result.lineageOverrides = lineage;
     if (data.researchAsOf) result.researchAsOf = data.researchAsOf;
+    if (data.researchDirections) result.researchDirections = data.researchDirections;
+    // The saved views of the Table view are about columns, not people: whole.
+    if (data.tableViews?.length) result.tableViews = structuredClone(data.tableViews);
+    // Lists of people (spec 084 §7): a fixed list keeps the people who came
+    // along (none = no list); an automatic one works on what the part has.
+    const lists = subsetForSubtree(data.personLists, new Set(Object.keys(persons)));
+    if (lists) result.personLists = lists;
+    if (data.personListsDropped?.length) result.personListsDropped = [...data.personListsDropped];
+    // The GEDCOM files the tree was loaded from come along; marks of parent
+    // links to people left behind go (pruneImportOrigin).
+    if (data.imports?.length) result.imports = structuredClone(data.imports);
+    pruneImportOrigin(result);
+    // What was said about houses (spec 030): only the houses the part still has.
+    const houses = housesFor(result, data.houses);
+    if (houses) result.houses = houses;
     return result;
 }
 
@@ -182,4 +240,11 @@ function collectSubtreePlaceKeys(data: StromData): Set<string> {
         u.events?.forEach(ev => add(ev.place));
     }
     return keys;
+}
+
+/** The tree narrowed to an export scope's people (the view, a person's family tree; spec 093 §10), opening on its person. */
+export function scopedExportData(data: StromData, scoped: { ids: ReadonlySet<PersonId>; defaultPersonId?: PersonId }): StromData {
+    const out: StromData = { ...extractSubtree(data, scoped.ids), version: data.version };
+    if (scoped.defaultPersonId && out.persons[scoped.defaultPersonId]) out.defaultPersonId = scoped.defaultPersonId;
+    return out;
 }

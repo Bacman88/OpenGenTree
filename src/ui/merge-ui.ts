@@ -18,9 +18,9 @@ import {
     RelationContext,
     StromData,
     TreeId,
-    LAST_FOCUSED,
     LastFocusedMarker
 } from '../types.js';
+import { LAST_FOCUSED } from '../model-values.js';
 import { strings } from '../strings.js';
 import { parseGedcom, convertToStrom, GedcomConversionResult } from '../ged-parser.js';
 import {
@@ -28,6 +28,8 @@ import {
     ValidationResult,
     MergerUI,
     getCurrentMergeInfo,
+    getCurrentMerge,
+    loadMergeSession,
     listMergeSessionsInfo,
     deleteMergeSession,
     renameMergeSession
@@ -42,7 +44,17 @@ import { validateTreeData, ValidationResult as TreeValidationResult, ValidationI
 import * as CrossTree from '../cross-tree.js';
 import { AuditLogManager } from '../audit-log.js';
 import { uiModule } from './module.js';
+import { targetBlock } from '../merge/wizard-ui.js';
+import { treeEditCount } from '../merge/resume-change.js';
+import { contentFingerprint } from '../research-link.js';
+import type { MergeState } from '../merge/types.js';
 import { shownNameOrEmpty, fitNameHtml } from '../person-name.js';
+import { personMergeShares, type PersonMergeShareRow } from '../shared-events.js';
+import { lifeEventLabel } from '../person-sources.js';
+import { formatFlexDate } from '../dates.js';
+import { sharedEventMarkSvg } from '../icons.js';
+import { dialogScopeSource } from './search-scope-ui.js';
+import { guardEdit } from './browse-mode-ui.js';
 
 export const mergeUiMethods = uiModule({
     // ---- PENDING MERGES ----
@@ -54,31 +66,44 @@ export const mergeUiMethods = uiModule({
         // crash mid-review) is offered at startup; sessions saved on purpose
         // ("Save for later") wait in the tree manager.
         if (!await getCurrentMergeInfo()) return;
-        void this.showPendingMergeDialog();
+        void this.showPendingMergeDialog({ atStart: true });
     },
 
     /**
-     * Show pending merge dialog
+     * Show pending merge dialog. At start (`atStart`) a merge left open is
+     * one that did not finish (13g): the line above says so and that its
+     * tree and the file are unchanged.
      */
-    async showPendingMergeDialog(): Promise<void> {
+    async showPendingMergeDialog(opts: { atStart?: boolean } = {}): Promise<void> {
         const modal = document.getElementById('pending-merge-modal');
         const list = document.getElementById('pending-merge-list');
         if (!modal || !list) return;
 
         const currentMerge = await getCurrentMergeInfo();
         const savedSessions = await listMergeSessionsInfo();
+        const current = currentMerge ? await getCurrentMerge() : null;
+
+        const message = modal.querySelector<HTMLElement>('.pending-merge-message');
+        if (message) {
+            const choices = current?.wizard?.choices;
+            const targetName = choices && choices.mode !== 'new'
+                ? choices.targetName || (current?.target ? TreeManager.getTreeMetadata(current.target.treeId)?.name ?? '' : '')
+                : '';
+            const crashed = !!(opts.atStart && currentMerge && targetName);
+            message.textContent = crashed ? strings.mergeWizard.crashed(targetName) : strings.merge.pendingMergeFound;
+        }
 
         let html = '';
 
         // Current auto-saved merge
         if (currentMerge) {
             const date = new Date(currentMerge.savedAt).toLocaleString();
-            const progress = strings.merge.reviewedCount(currentMerge.stats.reviewed, currentMerge.stats.total);
+            const { meta, changed } = await this.pendingMergeLines(current, currentMerge.stats);
             html += `
                 <div class="pending-merge-item" data-session-id="current">
                     <div class="pending-merge-info">
                         <div class="pending-merge-name">${this.escapeHtml(currentMerge.incomingFileName || strings.merge.pendingMergeLabel)}</div>
-                        <div class="pending-merge-meta">${date} • ${progress}</div>
+                        <div class="pending-merge-meta">${this.escapeHtml([date, ...meta].join(' • '))}</div>${changed}
                     </div>
                     <div class="pending-merge-actions">
                         <button class="btn-resume" onclick="window.Strom.UI.resumePendingMerge('current')">${strings.merge.resume}</button>
@@ -91,12 +116,12 @@ export const mergeUiMethods = uiModule({
         // Saved sessions
         for (const session of savedSessions) {
             const date = new Date(session.savedAt).toLocaleString();
-            const progress = strings.merge.reviewedCount(session.stats.reviewed, session.stats.total);
+            const { meta, changed } = await this.pendingMergeLines(await loadMergeSession(session.id), session.stats);
             html += `
                 <div class="pending-merge-item" data-session-id="${session.id}">
                     <div class="pending-merge-info">
                         <div class="pending-merge-name">${this.escapeHtml(session.incomingFileName || strings.merge.pendingMergeLabel)}</div>
-                        <div class="pending-merge-meta">${date} • ${progress}</div>
+                        <div class="pending-merge-meta">${this.escapeHtml([date, ...meta].join(' • '))}</div>${changed}
                     </div>
                     <div class="pending-merge-actions">
                         <button class="btn-resume" onclick="window.Strom.UI.resumePendingMerge('${session.id}')">${strings.merge.resume}</button>
@@ -108,6 +133,33 @@ export const mergeUiMethods = uiModule({
 
         list.innerHTML = html;
         modal.classList.add('active');
+    },
+
+    /**
+     * A saved merge's lines in the offer to go on (spec 134 §2, 13c): the
+     * guide's step and the decisions made, and when its target changed since
+     * the matching, by how many edits (the merge goes on and finds the
+     * suggestions again; nothing is decided here).
+     */
+    async pendingMergeLines(state: MergeState | null, stats: { reviewed: number; total: number }): Promise<{ meta: string[]; changed: string }> {
+        const W = strings.mergeWizard;
+        const meta: string[] = [];
+        const step = state?.wizard?.step;
+        if (step) meta.push(W.stepShort(step, W.steps[step - 1] ?? ''));
+        meta.push(strings.merge.reviewedCount(stats.reviewed, stats.total));
+        const target = state?.target;
+        if (!state || !target) return { meta, changed: '' };
+        try {
+            const current = !DataManager.isViewMode() && DataManager.getCurrentTreeId() === target.treeId
+                ? DataManager.getData()
+                : TreeManager.getTreeMetadata(target.treeId) ? await TreeManager.getTreeData(target.treeId) : null;
+            if (!current || contentFingerprint(current) === target.fingerprint) return { meta, changed: '' };
+            const name = TreeManager.getTreeMetadata(target.treeId)?.name ?? '';
+            const n = Math.max(1, treeEditCount(state.existingData, current));
+            return { meta, changed: `<div class="pending-merge-changed">${this.escapeHtml(W.resumeChanged(name, n))}</div>` };
+        } catch {
+            return { meta, changed: '' };
+        }
     },
 
     /**
@@ -169,7 +221,8 @@ export const mergeUiMethods = uiModule({
             { confirmLabel: d.discardMerge, variant: 'danger' });
         if (!confirmed) return;
 
-        deleteMergeSession(sessionId);
+        // Stored before the list is drawn again (it no longer waits on every tree's data).
+        await deleteMergeSession(sessionId);
         this.updateTreeManagerList();
     },
 
@@ -181,7 +234,7 @@ export const mergeUiMethods = uiModule({
         const newName = await this.showPrompt(strings.treeManager.renameTitle, currentName);
         if (!newName) return;
 
-        renameMergeSession(sessionId, newName);
+        await renameMergeSession(sessionId, newName);
         this.updateTreeManagerList();
     },
 
@@ -191,6 +244,8 @@ export const mergeUiMethods = uiModule({
      * chosen (a possible duplicate the research takes for one person).
      */
     showPersonMergeDialog(keepId: PersonId, otherId?: PersonId): void {
+        // View mode (spec 153 §0): the tree does not change.
+        if (!guardEdit('edit')) return;
         const person = DataManager.getPerson(keepId);
         if (!person) return;
 
@@ -198,6 +253,9 @@ export const mergeUiMethods = uiModule({
         this.personMergeOtherId = null;
         this.personMergeFieldResolutions.clear();
         this.personMergePartnershipResolutions.clear();
+        this.personMergeShareDetach.clear();
+        const sharedSection = document.getElementById('person-merge-shared');
+        if (sharedSection) sharedSection.hidden = true;
 
         const modal = document.getElementById('person-merge-modal');
         const keepDisplay = document.getElementById('person-merge-keep');
@@ -239,7 +297,8 @@ export const mergeUiMethods = uiModule({
                 }
             },
             placeholder: strings.personMerge.selectPerson,
-            persons: allPersons
+            persons: allPersons,
+            scope: dialogScopeSource(() => keepId),
         });
         if (otherId && allPersons.some(p => p.id === otherId)) {
             this.personMergePicker.setValue(otherId);
@@ -262,6 +321,7 @@ export const mergeUiMethods = uiModule({
         this.personMergeOtherId = otherId;
         this.personMergeFieldResolutions.clear();
         this.personMergePartnershipResolutions.clear();
+        this.personMergeShareDetach.clear();
 
         const previewSection = document.getElementById('person-merge-preview');
         const otherDisplay = document.getElementById('person-merge-other');
@@ -297,12 +357,12 @@ export const mergeUiMethods = uiModule({
                         ${strings.labels[conflict.field as keyof typeof strings.labels] || conflict.field}
                     </div>
                     <div class="person-merge-conflict-options">
-                        <label class="person-merge-conflict-option selected" data-value="keep">
+                        <label class="person-merge-conflict-option sel-opt selected" data-sel-form="tile" data-value="keep">
                             <input type="radio" name="conflict-${conflict.field}" value="keep" checked>
                             <span class="person-merge-conflict-value">${this.escapeHtml(conflict.keepValue || '—')}</span>
                             <span class="person-merge-conflict-badge">${strings.personMerge.keepValue}</span>
                         </label>
-                        <label class="person-merge-conflict-option" data-value="other">
+                        <label class="person-merge-conflict-option sel-opt" data-sel-form="tile" data-value="other">
                             <input type="radio" name="conflict-${conflict.field}" value="other">
                             <span class="person-merge-conflict-value">${this.escapeHtml(conflict.otherValue || '—')}</span>
                             <span class="person-merge-conflict-badge">${strings.personMerge.useOther}</span>
@@ -347,11 +407,11 @@ export const mergeUiMethods = uiModule({
                             ${strings.labels.partner}: ${this.escapeHtml(partnerName)}
                         </div>
                         <div class="person-merge-conflict-options">
-                            <label class="person-merge-conflict-option selected" data-value="merge">
+                            <label class="person-merge-conflict-option sel-opt selected" data-sel-form="tile" data-value="merge">
                                 <input type="radio" name="partnership-${this.escapeHtml(conflict.keepPartnership.id)}" value="merge" checked>
                                 <span class="person-merge-conflict-value">${strings.personMerge.mergePartnership}</span>
                             </label>
-                            <label class="person-merge-conflict-option" data-value="keep_both">
+                            <label class="person-merge-conflict-option sel-opt" data-sel-form="tile" data-value="keep_both">
                                 <input type="radio" name="partnership-${this.escapeHtml(conflict.keepPartnership.id)}" value="keep_both">
                                 <span class="person-merge-conflict-value">${strings.personMerge.keepBoth}</span>
                             </label>
@@ -383,13 +443,75 @@ export const mergeUiMethods = uiModule({
             partnershipSection.style.display = 'none';
         }
 
+        // Shared events: in one once, an own record joining one (spec 085 §7).
+        const shareRows = this.renderPersonMergeShares(keepPerson.id, otherPerson.id);
+
         // Show no conflicts message if applicable
         if (noConflictsSection) {
-            noConflictsSection.style.display = fieldConflicts.length === 0 && partnershipConflicts.length === 0 ? 'block' : 'none';
+            const ageChoices = shareRows.filter(r => r.ageDiffers).length;
+            noConflictsSection.style.display = fieldConflicts.length === 0 && partnershipConflicts.length === 0 && ageChoices === 0 ? 'block' : 'none';
         }
 
         // Enable merge button
         if (mergeBtn) mergeBtn.disabled = false;
+    },
+
+    /**
+     * The person merge's shared events (7a): each with its date and place or
+     * age, a note for one both records are in (with the choice of the age
+     * when theirs differ) and a checkbox, ticked, for an own record joining
+     * one. Returns the rows shown.
+     */
+    renderPersonMergeShares(keepId: PersonId, otherId: PersonId): PersonMergeShareRow[] {
+        const section = document.getElementById('person-merge-shared');
+        const list = document.getElementById('person-merge-shared-list');
+        const rows = personMergeShares(DataManager.getData(), keepId, otherId);
+        if (!section || !list) return rows;
+        section.hidden = rows.length === 0;
+        const esc = (t: string) => this.escapeHtml(t);
+        list.innerHTML = rows.map(row => {
+            const ev = row.event;
+            const meta = [formatFlexDate(ev.date), row.kind === 'once' ? (ev.age ?? '').trim() : (ev.place ?? '').trim()]
+                .filter(Boolean).map(esc).join(' · ');
+            const head = `<div class="person-merge-shared-head"><span class="person-merge-shared-title">${esc(lifeEventLabel(ev))}</span>`
+                + (meta ? `<span class="person-merge-shared-meta">${meta}</span>` : '') + `</div>`;
+            if (row.kind === 'attach') {
+                return `<div class="person-merge-shared-row" data-share="${esc(row.shareId)}">${head}`
+                    + `<label class="person-merge-shared-check"><input type="checkbox" checked data-share="${esc(row.shareId)}">`
+                    + `<span>${esc(strings.merge.sharedAttach(row.persons))}</span></label></div>`;
+            }
+            const keepAge = (ev.age ?? '').trim();
+            const otherAge = (row.other.age ?? '').trim();
+            const ages = !row.ageDiffers ? '' : `<div class="person-merge-conflict-options" data-share-age="${esc(row.shareId)}">`
+                + `<div class="person-merge-conflict-label">${esc(strings.fields.age)}</div>`
+                + `<label class="person-merge-conflict-option sel-opt selected" data-sel-form="tile" data-value="keep"><input type="radio" name="share-age-${esc(row.shareId)}" value="keep" checked>`
+                + `<span class="person-merge-conflict-value">${esc(keepAge)}</span><span class="person-merge-conflict-badge">${esc(strings.personMerge.keepValue)}</span></label>`
+                + `<label class="person-merge-conflict-option sel-opt" data-sel-form="tile" data-value="other"><input type="radio" name="share-age-${esc(row.shareId)}" value="other">`
+                + `<span class="person-merge-conflict-value">${esc(otherAge)}</span><span class="person-merge-conflict-badge">${esc(strings.personMerge.useOther)}</span></label>`
+                + `</div>`;
+            return `<div class="person-merge-shared-row" data-share="${esc(row.shareId)}">${head}`
+                + `<span class="person-merge-shared-note">${sharedEventMarkSvg(16)}<span>${esc(strings.merge.sharedOnce)}</span></span>${ages}</div>`;
+        }).join('');
+        list.querySelectorAll<HTMLInputElement>('input[type="checkbox"][data-share]').forEach(box => {
+            box.addEventListener('change', () => {
+                const id = box.dataset.share!;
+                if (box.checked) this.personMergeShareDetach.delete(id);
+                else this.personMergeShareDetach.add(id);
+            });
+        });
+        list.querySelectorAll<HTMLElement>('[data-share-age]').forEach(group => {
+            const key = `sharedAge:${group.dataset.shareAge}`;
+            this.personMergeFieldResolutions.set(key, 'keep');
+            group.querySelectorAll<HTMLInputElement>('input[type="radio"]').forEach(radio => {
+                radio.addEventListener('change', () => {
+                    this.personMergeFieldResolutions.set(key, radio.value as 'keep' | 'other');
+                    group.querySelectorAll('.person-merge-conflict-option').forEach(opt => {
+                        opt.classList.toggle('selected', opt.getAttribute('data-value') === radio.value);
+                    });
+                });
+            });
+        });
+        return rows;
     },
 
     /**
@@ -484,11 +606,11 @@ export const mergeUiMethods = uiModule({
         }
         if (this.dialogStack.length > 0) {
             const parentDialog = this.dialogStack[this.dialogStack.length - 1];
-            if (parentDialog === 'tree-validation-modal') {
+            if (parentDialog === 'tree-health-modal') {
                 // Back to the tree check it was opened from (it stays on the stack), redrawn: the pair may be one person now.
                 this.openDialogById(parentDialog);
-                const treeId = this.treeValidationOpenFor();
-                if (treeId) void this.refreshTreeValidationDialog(treeId);
+                const treeId = this.healthErrorsOpenFor();
+                if (treeId) void this.refreshHealthErrors(treeId);
                 return;
             }
             this.dialogStack.pop();
@@ -556,7 +678,15 @@ export const mergeUiMethods = uiModule({
 
         // Build resolved field values
         const resolvedFields: { [key: string]: string | undefined } = {};
+        // The age of a shared event both records are in, as chosen.
+        const ages = new Map<string, string>();
+        const shareRows = personMergeShares(DataManager.getData(), this.personMergeKeepId, this.personMergeOtherId);
         for (const [field, resolution] of this.personMergeFieldResolutions) {
+            if (field.startsWith('sharedAge:')) {
+                const row = shareRows.find(r => r.kind === 'once' && `sharedAge:${r.shareId}` === field);
+                if (row && resolution === 'other') ages.set(row.shareId, row.other.age ?? '');
+                continue;
+            }
             if (resolution === 'other') {
                 const otherPerson = DataManager.getPerson(this.personMergeOtherId);
                 if (otherPerson) {
@@ -570,7 +700,8 @@ export const mergeUiMethods = uiModule({
             this.personMergeKeepId,
             this.personMergeOtherId,
             resolvedFields,
-            this.personMergePartnershipResolutions
+            this.personMergePartnershipResolutions,
+            { detach: new Set(this.personMergeShareDetach), ages },
         );
 
         if (success) {
@@ -585,195 +716,82 @@ export const mergeUiMethods = uiModule({
         }
     },
 
-    // ---- MERGE CURRENT VIEW INTO A TREE (Primitive 3) ----
+    // ---- MERGE A SELECTION OR THE CURRENT VIEW INTO A TREE (Primitive 3) ----
     /**
-     * "Merge this view into…": take exactly the persons currently shown (the
-     * WYSIWYG subtree of the focus view) and merge them into another tree via
-     * the normal merge wizard. No intermediate tree is created — the subtree
-     * lives only in memory as the merge source. Edit-flow only.
+     * "Merge this view into…": the persons currently shown (the WYSIWYG
+     * subtree of the focus view) into another tree, as `mergeSubsetInto`.
      */
-    mergeViewInto(): void {
-        if (DataManager.isReadOnly()) return;
-        const visibleIds = TreeRenderer.getVisiblePersonIds();
-        // Empty view (e.g. fan/timeline/map don't populate layout positions, or
-        // nothing is focused): nothing to merge.
-        if (visibleIds.size === 0) {
-            this.showToast(strings.merge.mergeViewEmpty);
-            return;
-        }
-
-        // Merging a view into its OWN tree is person-merge territory, not this
-        // flow — so the picker excludes the active tree. If that leaves nothing,
-        // there is no target.
+    async mergeViewInto(): Promise<void> {
         const activeTreeId = TreeManager.getActiveTreeId();
-        const targets = TreeManager.getTrees().filter(t => t.id !== activeTreeId);
-        if (targets.length === 0) {
-            this.showToast(strings.merge.mergeViewNoTarget);
-            return;
-        }
-
-        // Snapshot the subtree now, while the active tree is still current.
-        this.mergeViewSourceData = extractSubtree(DataManager.getData(), visibleIds);
-        const activeName = activeTreeId ? TreeManager.getTreeMetadata(activeTreeId)?.name : undefined;
-        this.mergeViewSourceLabel = activeName
+        if (!activeTreeId) return;
+        const activeName = TreeManager.getTreeMetadata(activeTreeId)?.name;
+        const label = activeName
             ? `${activeName} — ${strings.merge.mergeViewSourceLabel}`
             : strings.merge.mergeViewSourceLabel;
-
-        this.showMergeViewTargetPicker(targets);
+        await this.mergeSubsetInto(activeTreeId, TreeRenderer.getVisiblePersonIds(), label);
     },
 
     /**
-     * Populate and open the shared merge-trees picker for the view-merge flow.
-     * Reuses the merge-trees-modal DOM (radio options + Start Merge button);
-     * startTreeMerge branches on mergeViewSourceData being set.
+     * People `ids` of the open tree `treeId` into another tree: the subtree
+     * (with the glue partners) is the import of the guide, whose step 1
+     * chooses the target among the other trees (spec 134 §2, 2d; spec 139
+     * §6.1). No intermediate tree is created — the subtree lives only in
+     * memory. `label`: the source as the guide names it ("{tree} — {what}").
+     * Edit-flow only; true when the guide opened.
      */
-    showMergeViewTargetPicker(targets: ReturnType<typeof TreeManager.getTrees>): void {
-        const modal = document.getElementById('merge-trees-modal');
-        const description = document.getElementById('merge-trees-description');
-        const options = document.getElementById('merge-trees-options');
-        if (!modal || !description || !options) return;
-
-        // View-merge has no source TREE — only in-memory data.
-        this.mergeSourceTreeId = null;
-        this.mergeTargetTreeId = null;
-
-        this.clearDialogStack();
-        this.pushDialog('merge-trees-modal');
-
-        description.textContent = strings.merge.mergeViewDescription;
-
-        let html = '';
-        for (const tree of targets) {
-            html += `
-                <div class="merge-trees-option" onclick="window.Strom.UI.selectMergeTarget('${tree.id}')">
-                    <input type="radio" name="merge-target" value="${tree.id}">
-                    <div class="merge-trees-option-info">
-                        <div class="merge-trees-option-name">${this.escapeHtml(tree.name)}</div>
-                        <div class="merge-trees-option-stats">${strings.treeManager.persons(tree.personCount)}</div>
-                    </div>
-                </div>
-            `;
+    async mergeSubsetInto(treeId: TreeId, ids: ReadonlySet<PersonId>, label: string): Promise<boolean> {
+        if (DataManager.isReadOnly()) return false;
+        // Nothing chosen (e.g. fan/timeline/map don't populate layout positions): nothing to merge.
+        if (ids.size === 0) {
+            this.showToast(strings.merge.mergeViewEmpty);
+            return false;
         }
-        options.innerHTML = html;
-        modal.classList.add('active');
+        if (treeId !== TreeManager.getActiveTreeId()) return false;
+        // Merging into its OWN tree is person-merge territory, not this flow.
+        if (!await this.mergeTargetReady(treeId)) return false;
+        // Snapshot the subtree now, while the tree is still the open one.
+        const data = extractSubtree(DataManager.getData(), new Set(ids));
+        MergerUI.startMerge(data, label, false, undefined, { kind: 'view' }, { exclude: treeId });
+        return true;
     },
 
-    // ---- MERGE TREES DIALOG ----
+    // ---- MERGE A TREE INTO ANOTHER ----
     /**
-     * Show merge trees dialog
+     * Manage trees → ⋯ → "Merge into another tree…": the guide with the row's
+     * tree as the import and the open tree as the target (another one when the
+     * row is the open tree), Swap in its step 1 (spec 134 §2, 2c). The target
+     * is read for the comparison only; nothing is switched to before the write.
+     * `target`: the tree the row was dropped on (K10.3), the guide's target.
      */
-    showMergeTreesDialog(sourceTreeId: string, parentDialogId?: string): void {
-        const modal = document.getElementById('merge-trees-modal');
-        const description = document.getElementById('merge-trees-description');
-        const options = document.getElementById('merge-trees-options');
-        if (!modal || !description || !options) return;
-
-        this.mergeSourceTreeId = sourceTreeId as TreeId;
-        this.mergeTargetTreeId = null;
-
-        // Handle dialog stack for ESC navigation
-        this.clearDialogStack();
-        if (parentDialogId) {
-            this.pushDialog(parentDialogId);
-            this.closeDialogById(parentDialogId);
-        }
-        this.pushDialog('merge-trees-modal');
-
-        const sourceTree = TreeManager.getTreeMetadata(this.mergeSourceTreeId);
-        if (!sourceTree) return;
-
-        description.innerHTML = `${strings.treeManager.mergeSourceTree} <strong>${this.escapeHtml(sourceTree.name)}</strong> ${strings.treeManager.mergeIntoTree}:`;
-
-        // Build target options (all trees except source)
-        const trees = TreeManager.getTrees().filter(t => t.id !== sourceTreeId);
-        let html = '';
-        for (const tree of trees) {
-            html += `
-                <div class="merge-trees-option" onclick="window.Strom.UI.selectMergeTarget('${tree.id}')">
-                    <input type="radio" name="merge-target" value="${tree.id}">
-                    <div class="merge-trees-option-info">
-                        <div class="merge-trees-option-name">${this.escapeHtml(tree.name)}</div>
-                        <div class="merge-trees-option-stats">${strings.treeManager.persons(tree.personCount)}</div>
-                    </div>
-                </div>
-            `;
-        }
-
-        if (trees.length === 0) {
-            html = `<p style="text-align:center;color:var(--text-light);">${strings.merge.noItems}</p>`;
-        }
-
-        options.innerHTML = html;
-        modal.classList.add('active');
-    },
-
-    /**
-     * Select merge target tree
-     */
-    selectMergeTarget(targetId: string): void {
-        this.mergeTargetTreeId = targetId as TreeId;
-
-        // Update UI
-        document.querySelectorAll('.merge-trees-option').forEach(opt => {
-            opt.classList.remove('selected');
-            const radio = opt.querySelector('input[type="radio"]') as HTMLInputElement;
-            if (radio) radio.checked = false;
-        });
-
-        const selected = document.querySelector(`.merge-trees-option input[value="${targetId}"]`)?.closest('.merge-trees-option');
-        if (selected) {
-            selected.classList.add('selected');
-            const radio = selected.querySelector('input[type="radio"]') as HTMLInputElement;
-            if (radio) radio.checked = true;
-        }
-    },
-
-    /**
-     * Close merge trees dialog
-     */
-    closeMergeTreesDialog(): void {
-        document.getElementById('merge-trees-modal')?.classList.remove('active');
-        this.mergeSourceTreeId = null;
-        this.mergeTargetTreeId = null;
-        this.mergeViewSourceData = null;
-        this.mergeViewSourceLabel = undefined;
-        this.returnToParentDialog();
-    },
-
-    /**
-     * Start tree merge process. Two source kinds share this button:
-     *  - a source TREE (tree-to-tree merge from the tree manager), or
-     *  - the in-memory current-view subtree (mergeViewSourceData, Primitive 3).
-     */
-    async startTreeMerge(): Promise<void> {
-        const viewSource = this.mergeViewSourceData;
-
-        if (!this.mergeTargetTreeId || (!viewSource && !this.mergeSourceTreeId)) {
-            this.clearDialogStack();
-            this.pushDialog('merge-trees-modal');
-            this.showAlert(strings.treeManager.selectTargetTree, 'warning');
+    async showMergeTreesDialog(sourceTreeId: string, parentDialogId?: string, target?: TreeId): Promise<void> {
+        const sourceId = sourceTreeId as TreeId;
+        if (!TreeManager.getTreeMetadata(sourceId)) return;
+        if (!await this.mergeTargetReady(sourceId)) return;
+        const open = !DataManager.isViewMode() && DataManager.getCurrentTreeId() === sourceId;
+        const data = open ? structuredClone(DataManager.getData()) : await TreeManager.getTreeData(sourceId);
+        if (!data) {
+            this.showAlert(strings.mergeWizard.unreadable(TreeManager.getTreeMetadata(sourceId)?.name ?? ''), 'error');
             return;
         }
+        // From Manage trees, closing the guide goes back there.
+        const fromManager = parentDialogId === 'tree-manager-modal';
+        if (fromManager) this.closeTreeManagerDialog();
+        MergerUI.startMerge(data, sourceId, fromManager, undefined, { kind: 'tree' }, target ? { target } : {});
+    },
 
-        // Resolve the source data (either the extracted view, or a loaded tree).
-        const sourceData = viewSource ?? await TreeManager.getTreeData(this.mergeSourceTreeId!);
-        if (!sourceData) return;
-        const sourceLabelOrId = viewSource ? this.mergeViewSourceLabel : this.mergeSourceTreeId!;
-
-        // Switch to target tree first
-        await DataManager.switchTree(this.mergeTargetTreeId);
-        // Update URL to reflect target tree
-        this.updateUrlTreeParam(this.mergeTargetTreeId);
-
-        // Back up the target tree before merging into it.
-        await DataManager.snapshotNow('pre-merge');
-
-        // Start merge with source data. fromTreeManager only for the tree-to-tree
-        // path (so ESC/close returns to the tree manager it was launched from);
-        // the view-merge path was launched from the actions menu, not the manager.
-        MergerUI.startMerge(sourceData, sourceLabelOrId, !viewSource);
-
-        this.closeMergeTreesDialog();
-        this.closeTreeManagerDialog();
+    /**
+     * Whether a tree other than `except` can take the import (§2): none at all
+     * says so; every one blocked (locked, followed live…) says why in a dialog
+     * with its way out (Open Manage trees, End following), false unless that
+     * way frees the tree.
+     */
+    async mergeTargetReady(except: TreeId | null): Promise<boolean> {
+        const others = TreeManager.getTrees().filter(t => t.id !== except);
+        if (others.length === 0) {
+            this.showToast(strings.merge.mergeViewNoTarget);
+            return false;
+        }
+        if (others.some(t => !targetBlock(t.id))) return true;
+        return MergerUI.blockDialog(others[0].id);
     },
 });

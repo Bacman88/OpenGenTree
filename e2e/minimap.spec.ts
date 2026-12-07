@@ -8,7 +8,7 @@ import { openApp, card, settleLayout } from './helpers.js';
 test.describe('Minimap', () => {
     test('shows when zoomed in, navigates on click, hides via settings', async ({ page }) => {
         await openApp(page);
-        await page.getByRole('button', { name: 'Try a sample tree' }).click();
+        await page.getByRole('button', { name: 'Try the small sample' }).click();
         await expect(card(page, 'Johan')).toBeVisible();
 
         const panel = page.locator('#minimap-panel');
@@ -36,7 +36,7 @@ test.describe('Minimap', () => {
     // glides builds on where that zoom is heading, not on the scale reached so far.
     test('quick zoom presses add up while the zoom still glides', async ({ page }) => {
         await openApp(page);
-        await page.getByRole('button', { name: 'Try a sample tree' }).click();
+        await page.getByRole('button', { name: 'Try the small sample' }).click();
         await expect(card(page, 'Johan')).toBeVisible();
         const scale = () => page.evaluate(() => window.Strom.ZoomPan.getTransform().scale);
         const s0 = await scale();
@@ -52,7 +52,7 @@ test.describe('Minimap', () => {
     test('dragging the frame stops at the tree on all four sides', async ({ page }) => {
         await page.setViewportSize({ width: 1280, height: 850 });
         await openApp(page);
-        await page.getByRole('button', { name: 'Try a sample tree' }).click();
+        await page.getByRole('button', { name: 'Try the small sample' }).click();
         await expect(card(page, 'Johan')).toBeVisible();
         const scale = () => page.evaluate(() => window.Strom.ZoomPan.getTransform().scale);
         const s0 = await scale();
@@ -108,7 +108,7 @@ test.describe('Minimap', () => {
     test('stays docked in the control block and is never orphaned at the top-left', async ({ page }) => {
         await page.setViewportSize({ width: 1200, height: 850 });
         await openApp(page);
-        await page.getByRole('button', { name: 'Try a sample tree' }).click();
+        await page.getByRole('button', { name: 'Try the small sample' }).click();
         await expect(card(page, 'Johan')).toBeVisible();
         for (let i = 0; i < 6; i++) await page.evaluate(() => window.Strom.ZoomPan.zoomIn());
         // The zoom has landed (the canvas drops its moving hint at the end).
@@ -153,5 +153,72 @@ test.describe('Minimap', () => {
                 expect(s.overlapsChip, `${at}: minimap never covers the focus chip`).toBe(false);
             }
         }
+    });
+
+    // The whole canvas shows inside the panel's 1px edge: the panel used to be
+    // 180x120 including its edge, so the 180x120 canvas lost 2px on the right
+    // and at the bottom. A phone has no minimap at all (nothing cut there).
+    for (const width of [1440, 1024, 390]) {
+        test(`the canvas is not cut by its panel @${width}px`, async ({ page }) => {
+            await page.setViewportSize({ width, height: 850 });
+            await openApp(page);
+            await page.getByRole('button', { name: 'Try the small sample' }).click();
+            await expect(card(page, 'Johan')).toBeVisible();
+            for (let i = 0; i < 4; i++) await page.evaluate(() => window.Strom.ZoomPan.zoomIn());
+            const panel = page.locator('#minimap-panel');
+            if (width <= 640) {
+                await page.waitForTimeout(300);
+                await expect(panel).toBeHidden();
+                return;
+            }
+            await expect(panel).toBeVisible();
+            await settleLayout(page, '#minimap-panel', '.control-block');
+            const m = await page.evaluate(() => {
+                const p = document.getElementById('minimap-panel')!;
+                const c = document.getElementById('minimap-canvas') as HTMLCanvasElement;
+                const pr = p.getBoundingClientRect(), cr = c.getBoundingClientRect();
+                // The panel's visible inside (overflow: hidden clips at the padding box).
+                const inside = { left: pr.left + p.clientLeft, top: pr.top + p.clientTop,
+                    right: pr.left + p.clientLeft + p.clientWidth, bottom: pr.top + p.clientTop + p.clientHeight };
+                return { inside, canvas: { left: cr.left, top: cr.top, right: cr.right, bottom: cr.bottom, w: cr.width, h: cr.height },
+                    bitmap: { w: c.width, h: c.height } };
+            });
+            // Drawn 1:1: the canvas box is its bitmap's size.
+            expect(m.canvas.w).toBe(m.bitmap.w);
+            expect(m.canvas.h).toBe(m.bitmap.h);
+            expect(m.canvas.left).toBeGreaterThanOrEqual(m.inside.left - 0.01);
+            expect(m.canvas.top).toBeGreaterThanOrEqual(m.inside.top - 0.01);
+            expect(m.canvas.right, 'right edge of the canvas in view').toBeLessThanOrEqual(m.inside.right + 0.01);
+            expect(m.canvas.bottom, 'bottom edge of the canvas in view').toBeLessThanOrEqual(m.inside.bottom + 0.01);
+        });
+    }
+});
+
+// A phone (also held sideways) never shows the minimap: Settings leave its switch out,
+// and the row after it opens the group without a line above it (mobile review 5a, point 4).
+test.describe('Minimap switch on a phone', () => {
+    test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+
+    test('left out of Settings on a phone and a phone held sideways, offered on a tablet', async ({ page }) => {
+        await openApp(page);
+        await page.evaluate(() => window.Strom.UI.showSettingsDialog());
+        const row = page.locator('#minimap-setting-row');
+        const next = page.locator('#minimap-setting-row + .settings-row');
+        const topLine = () => next.evaluate((el) => getComputedStyle(el).borderTopStyle);
+        await expect(page.locator('#settings-modal')).toHaveClass(/active/);
+        await expect(row).toBeHidden();
+        await expect(next).toBeVisible();
+        // View mode's row heads the group (spec 153 §8): the line under it, none above it.
+        await expect(page.locator('#view-mode-tree-row')).toBeVisible();
+        expect(await page.locator('#view-mode-tree-row').evaluate((el) => getComputedStyle(el).borderTopStyle)).toBe('none');
+        expect(await topLine()).toBe('solid');
+        // Without it the row after the minimap's opens the group without a line above it.
+        await page.evaluate(() => { document.getElementById('view-mode-tree-row')!.hidden = true; });
+        expect(await topLine()).toBe('none');
+        await page.setViewportSize({ width: 844, height: 390 });
+        await expect(row).toBeHidden();
+        await page.setViewportSize({ width: 1024, height: 768 });
+        await expect(row).toBeVisible();
+        expect(await topLine()).toBe('solid');
     });
 });

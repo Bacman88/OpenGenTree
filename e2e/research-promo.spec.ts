@@ -2,7 +2,7 @@ import { test, expect, Page, BrowserContext, TestInfo } from '@playwright/test';
 import { pathToFileURL } from 'url';
 import * as fs from 'fs';
 import * as path from 'path';
-import { openApp, createFirstPerson, card, waitForPersist, exportTreeJson, openTreeActions } from './helpers.js';
+import { openApp, createFirstPerson, card, waitForPersist, exportTreeJson, openTreeActions, chooseExportPrivacy } from './helpers.js';
 
 /**
  * Strom Research in the app (3.0): the welcome-screen offer, the permanent
@@ -164,10 +164,10 @@ test.describe('welcome screen offer', () => {
             await expect(offer).toContainText('Research with an AI agent, or the free Strom archive on disk');
             // Content stays left-aligned even where the column is centred.
             expect(await offer.evaluate(el => getComputedStyle(el).textAlign)).toBe('left');
-            // Sits between "I have data elsewhere" and the demo link.
+            // Sits between "I have data elsewhere" and the sample links (with research, the small one).
             const order = await page.locator('#empty-state .empty-state-text:not(.empty-state-locked) .empty-state-actions > button')
                 .evaluateAll(els => els.map(e => e.className));
-            expect(order).toEqual(['primary', 'ghost', 'research-offer', 'link']);
+            expect(order).toEqual(['primary', 'ghost', 'research-offer', 'link', 'link']);
             // A new user meets the news here: the one-time card is never due.
             await expect.poll(async () => (await readSettings(page)).whatsNew30Shown).toBe(true);
             await offer.click();
@@ -363,13 +363,15 @@ test.describe('existing tree on desktop', () => {
         await expect(card(page, 'Jan')).toBeVisible();
 
         // Arrows: from the trigger, ArrowUp lands on the last row — Settings —
-        // then "Strom:" and once more on the item above it.
+        // then How Strom works, "Strom:" and once more on the item above it.
         const trigger = page.locator('.actions-menu-btn');
         await trigger.focus();
         await page.keyboard.press('Enter');
         await expect(page.locator('#actions-menu-dropdown')).toHaveClass(/active/);
         await page.keyboard.press('ArrowUp');
         await expect(page.locator('#actions-settings-row')).toBeFocused();
+        await page.keyboard.press('ArrowUp');
+        await expect(page.locator('#actions-help-row')).toBeFocused();
         await page.keyboard.press('ArrowUp');
         await expect(page.locator('#actions-tree-row')).toBeFocused();
         await page.keyboard.press('ArrowUp');
@@ -561,7 +563,7 @@ test.describe('hidden', () => {
         await page.evaluate(() => window.Strom.UI.exportTargetTreeApp());
         const pwd = page.locator('#export-password-modal');
         await expect(pwd).toBeVisible();
-        await pwd.locator('#export-privacy-mode').selectOption('full');
+        await chooseExportPrivacy(pwd, 'full');
         const [download] = await Promise.all([
             page.waitForEvent('download'),
             pwd.locator('#export-submit-btn').click(),

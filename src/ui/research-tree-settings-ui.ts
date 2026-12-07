@@ -13,19 +13,38 @@
 import { researchActionLabel, type ResearchNoteLink } from './research-open-mark.js';
 import { DataManager } from '../data.js';
 import { TreeManager } from '../tree-manager.js';
-import { strings } from '../strings.js';
+import { strings, getCurrentLanguage } from '../strings.js';
 import { TreeId, ResearchTranscripts, ResearchSendMode, StromData } from '../types.js';
-import { researchSchemeUrl, TERMINAL_CHOICE_FEATURE, STORIES_HISTORY_FEATURE, researchLinkMark } from '../research-link.js';
-import { postBridgeStories } from '../history-bridge.js';
+import {
+    researchSchemeUrl, TERMINAL_CHOICE_FEATURE, STORIES_HISTORY_FEATURE, HYPOTHESES_DECIDE_FEATURE, CENSUS_FEATURE, INTAKE_AUTO_FEATURE, SORT_CONFIRM_FEATURE, SORT_CONFIRM_APP_FEATURE, RUN_CONFIRM_FEATURE,
+    confirmSwitchLocked, researchDeviceAllows, researchLinkMark, researchUrlMark,
+    booksOn, BOOKS_MIN_TASKS_DEFAULT, BOOKS_SAME_BOOK_DEFAULT, BOOKS_FIX_FEATURE, type ResearchHypothesesDecide, type LiveBooksSettings, type SortConfirm,
+    type LiveBooks, type LiveWholeArchive,
+} from '../research-link.js';
+import { postBridgeStories, postBridgeHypotheses, postBridgeReadTask, postBridgeBooks, postBridgeCensus, postBridgeIntake, postBridgeSortConfirm, postBridgeRunConfirm,
+    type BooksSettingBody, type ConfirmRaiseReason, postBridgeBooksWhole, postBridgeBooksFixPreview, postBridgeBooksFixApply, postBridgeBooksFixUndo,
+    type WholeHave, type WholeWriteRefusal } from '../history-bridge.js';
+import { booksSettingHtml, booksMinTasksInput, type BooksSettingNote, type WholeArchiveRow, type WholeChoice, type WholeFixView } from './books-setting-view.js';
+import { bookTitle } from '../research-books.js';
+import { BRIDGE_ANSWER_MS } from '../bridge-ask.js';
+import { READ_SOURCE_TASK_FEATURE, type ReadTaskSetting } from '../research-read-task.js';
+import { readTaskSettingHtml, type ReadTaskSettingNote } from './read-task-setting-view.js';
+import { startPend, endPend, dropPend, pendAttrs, pendStatusHtml } from './switch-pend.js';
 import { researchAutoState, patchResearchAutoState, researchSendPreviewSkipped, noteResearchSendPreviewSkipped, announcedResearchScheme } from '../research-device.js';
 import { sourceReadingHash, unverifiedOlderSources, newTieSendMode } from '../research-sync.js';
 import { uiModule } from './module.js';
 import { normalizeModal } from './modal-skeleton.js';
-import { onComputer, readTree } from './research-ui.js';
-import { researchDisplayName, researchSendMode, onBridgeStatus } from './research-sync-ui.js';
+import { el, readTree, researchHere, liveSession } from './research-ui.js';
+import { inDeviceMode } from './device-mode-ui.js';
+import { researchDisplayName, researchSendMode, onBridgeStatus, lastBridgeStatus } from './research-sync-ui.js';
 import { SettingsManager } from '../settings.js';
 import { formatBytesShort } from './originals-ui.js';
 import { isBetaBuildHere } from '../pwa.js';
+import { runLimit, runLimitCap, runLimitOn } from '../research-runs.js';
+import { postRunLimit, runLimitRaise, RUN_LIMIT_MIN } from '../research-runs-write.js';
+import { commandLine } from './research-live-ui.js';
+import { houseStatus, houseFeature, setHousesAuto } from '../house-bridge.js';
+import { housesAutoConfirmOn, housesAutoEstimate, housesAutoSummary } from './houses-auto-view.js';
 
 const SETTINGS_ID = 'research-tree-settings-modal';
 const ASK_ID = 'research-mode-ask-modal';
@@ -38,8 +57,172 @@ const askLater = new Set<TreeId>();
  * (`link`: its way on), the value asked until the research's status says it
  * (`want`), a write on its way (`busy`). Per research; forgotten with the dialog.
  */
-const stories: { rid: string; note?: { text: string; link?: ResearchNoteLink }; want?: boolean; busy?: boolean } = { rid: '' };
+const stories: { rid: string; note?: { text: string; link?: ResearchNoteLink }; want?: boolean; busy?: boolean; sending?: boolean } = { rid: '' };
 let storiesListening = false;
+
+/**
+ * "Census records" (spec 106 §4.1): the same parts as `stories` — the sentence under the row (a refusal), the
+ * value asked until the research's status says it (`want`) with the tasks set aside its reply said (`wantHeld`),
+ * a write on its way (`busy`, `sending`), the row gone after the research said the tree is an archive (`gone`).
+ */
+const census: { rid: string; note?: string; want?: boolean; wantHeld?: number | null; busy?: boolean; sending?: boolean; gone?: boolean } = { rid: '' };
+
+/**
+ * "House history" (spec 030 §6, K6.1), the row under Census records in Sources: the same parts as `census`, the
+ * tree of the dialog (`tree`: "Houses ›" only for the open tree) and its question open (`asking`).
+ */
+const houses: {
+    rid: string; tree?: TreeId; note?: string; want?: boolean; wantHeld?: number | null; busy?: boolean; sending?: boolean; gone?: boolean; asking?: boolean;
+} = { rid: '' };
+
+/**
+ * "The agent goes through files sent to the research by itself" (spec 130 K2.1, K1.3: batches, single files, scans): the same parts as `census` — the
+ * sentence under the row (a refusal), the value asked until the research's status says it (`want`), a write on
+ * its way (`busy`, `sending`), the row gone after the research said the tree is an archive (`gone`).
+ */
+const intake: { rid: string; note?: string; want?: boolean; busy?: boolean; sending?: boolean; gone?: boolean } = { rid: '' };
+
+/**
+ * "Sort with the agent without asking" (spec 102 U8), in the same group as `intake`: the same parts, the sentence
+ * under the row with the terminal's command when switching on was refused (403 `sort.raise`: only a person in the
+ * research's terminal sets `no`).
+ */
+const sortConfirm: ConfirmSwitchState = { rid: '' };
+
+/**
+ * "Start the agent without confirming" (spec 123 P2, `run.confirm`): the computer's setting for all its researches,
+ * read from `/status.work.confirm`; its own group under Materials, the same parts as `sortConfirm`.
+ */
+const runConfirm: ConfirmSwitchState = { rid: '' };
+
+/** A "without asking" switch's state (`asking`: its confirmation dialog is open). */
+interface ConfirmSwitchState {
+    rid: string; note?: { text: string; command?: string | null; raise?: boolean }; want?: SortConfirm; busy?: boolean; sending?: SortConfirm;
+    gone?: boolean; asking?: boolean;
+}
+
+/** The sentence of a refused raise to `no` (403 `*.raise`): only on the computer (a device), else the terminal's command. */
+function raiseNote(raiseReason: ConfirmRaiseReason | undefined, command: string | undefined): NonNullable<ConfirmSwitchState['note']> {
+    return raiseReason === 'device'
+        ? { text: strings.history.confirmRaiseComputer }
+        : { text: strings.history.sortConfirmRaise, command: command ?? null, raise: true };
+}
+
+/** Forgets a "without asking" switch's state for the research `rid`. */
+function resetConfirmSwitch(st: ConfirmSwitchState, rid: string): void {
+    st.rid = rid;
+    delete st.note; delete st.want; delete st.busy; delete st.sending; delete st.gone; delete st.asking;
+}
+
+/**
+ * "Who decides hypotheses" (spec 060): the same parts as `stories` — the
+ * research's answer under the row (`link`: its terminal confirms the agent),
+ * the value asked until the status says it (`want`), a write on its way (`busy`).
+ */
+const hypos: {
+    rid: string; note?: { text: string; link?: ResearchNoteLink; retry?: () => void; said?: boolean }; want?: ResearchHypothesesDecide; busy?: boolean;
+    /** The choice on its way (6.1: shown at once, dashed). */
+    sending?: ResearchHypothesesDecide;
+} = { rid: '' };
+
+/**
+ * "Task from a new reading" (spec 059 §4): the same parts as `hypos` — the note under the choices (the write on
+ * its way, the research's confirmation, a refusal), the value asked until the status says it (`want`), the group open.
+ */
+const readTask: { rid: string; note?: ReadTaskSettingNote; want?: ReadTaskSetting; busy?: boolean; open?: boolean; retry?: ReadTaskSetting; said?: boolean } = { rid: '' };
+/** The write states of the two choices (6.1, switch-pend). */
+const HYPOS_PEND = 'tree:hypos';
+const READ_TASK_PEND = 'tree:readtask';
+const STORIES_PEND = 'tree:stories';
+const CENSUS_PEND = 'tree:census';
+const HOUSES_PEND = 'tree:houses';
+const RUNS_PEND = 'tree:runs';
+
+/**
+ * "Agents at once, at most" (spec 126 U10 §5): the value asked until the research's status says it (`want`), the
+ * value on its way (`sending`), the sentence under it (a refusal; `command`: the terminal command that raises it),
+ * a research waiting for its agent (`away`: no row), a redraw held while the field is typed in (`stale`).
+ */
+const runsMax: { rid: string; want?: number; sending?: number; note?: { text: string; command?: string | null }; away?: boolean; stale?: boolean } = { rid: '' };
+const INTAKE_PEND = 'tree:intake';
+const SORT_CONFIRM_PEND = 'tree:sortconfirm';
+const RUN_CONFIRM_PEND = 'tree:runconfirm';
+/** How long the group stays highlighted when a link opens the dialog at it. */
+const READ_TASK_FLASH_MS = 1500;
+
+/**
+ * "Books" (spec 105 §4): the same parts as `readTask` — the settings the research confirmed until its status says
+ * them (`want`), the last write (`last`, for Try again), the number typed when it is not one (`invalid`), the group
+ * gone after the research said the tree is an archive (`gone`), a redraw held while the number field has the focus
+ * (`stale`) and the control a write came from (`focusId`).
+ */
+const books: {
+    rid: string; note?: BooksSettingNote; want?: LiveBooksSettings; last?: BooksSettingBody; busy?: boolean; open?: boolean;
+    invalid?: string; gone?: boolean; stale?: boolean; focusId?: string;
+} = { rid: '' };
+
+/**
+ * "Whole book to download" in Books (spec 105 K6.2, K6.4), by archive host: the archive as a switch's answer said
+ * it until the research's status says the same or WHOLE_WANT_MS passed (`want`: the research's status lags a few seconds
+ * behind a write that changes no commit — the word lives in the settings folder), the switch's write on its
+ * way (`busy`), its sentence (`note`), its last word (`last`, for Try again), the fix's preview (`fix`) and the
+ * control to focus after a redraw (`focus`).
+ */
+const whole: {
+    rid: string; want: Map<string, { a: LiveWholeArchive; at: number }>; busy: Set<string>;
+    note: Map<string, { text: string; ok?: boolean; retry?: boolean }>; last: Map<string, WholeHave>; fix: Map<string, WholeFixView>;
+    focus?: { host: string; sel: string };
+} = { rid: '', want: new Map(), busy: new Set(), note: new Map(), last: new Map(), fix: new Map() };
+
+/** How long a write's answer stands for the archive when the research's status still says the old state. */
+const WHOLE_WANT_MS = 20_000;
+
+/** The research's status says what the write's answer said (the person's word, the counts). */
+function wholeAgrees(a: LiveWholeArchive, b: LiveWholeArchive): boolean {
+    return a.have === b.have && (a.own === null) === (b.own === null) && (a.own?.have ?? null) === (b.own?.have ?? null)
+        && a.fix === b.fix && a.undoable === b.undoable;
+}
+
+function wantWhole(h: string, a: LiveWholeArchive): void {
+    whole.want.set(h, { a, at: Date.now() });
+}
+
+function resetWhole(rid: string): void {
+    whole.rid = rid;
+    whole.want.clear(); whole.busy.clear(); whole.note.clear(); whole.last.clear(); whole.fix.clear();
+    delete whole.focus;
+}
+
+/** The segment's choice as the bridge's `have`. */
+function wholeHaveOf(c: WholeChoice): WholeHave {
+    return c === 'default' ? 'default' : c === 'yes';
+}
+
+/** The day of a word given ("1. 12. 2026"), '' when not a date. */
+function wholeOwnDate(at: string): string {
+    const t = Date.parse(at);
+    if (!Number.isFinite(t)) return '';
+    try { return new Intl.DateTimeFormat(getCurrentLanguage(), { day: 'numeric', month: 'numeric', year: 'numeric' }).format(new Date(t)); } catch { return ''; }
+}
+
+const BOOKS_FOCUSABLE = ['research-books-min', 'research-books-same', 'research-books-min-reset', 'research-books-same-reset', 'research-books-retry'];
+
+/** The same four values (what the research keeps; its defaults aside). */
+function sameBooksSettings(a: LiveBooksSettings, b: LiveBooksSettings): boolean {
+    return a.minTasks === b.minTasks && a.minTasksOwn === b.minTasksOwn && a.sameBook === b.sameBook && a.sameBookOwn === b.sameBookOwn;
+}
+
+/** The settings as a write asks them (shown while it is on its way). */
+function booksSettingsAsked(s: LiveBooksSettings, body: BooksSettingBody): LiveBooksSettings {
+    if ('minTasks' in body) {
+        return body.minTasks === 'default'
+            ? { ...s, minTasks: s.minTasksDefault ?? BOOKS_MIN_TASKS_DEFAULT, minTasksOwn: false }
+            : { ...s, minTasks: body.minTasks, minTasksOwn: true };
+    }
+    return body.sameBook === 'default'
+        ? { ...s, sameBook: s.sameBookDefault ?? BOOKS_SAME_BOOK_DEFAULT, sameBookOwn: false }
+        : { ...s, sameBook: body.sameBook, sameBookOwn: true };
+}
 
 /** A phone-sized or touch screen: short card texts, and a note instead of the effect box and the status line. */
 function compactScreen(): boolean {
@@ -63,7 +246,7 @@ export function researchSendModeCardsHtml(current: ResearchSendMode, compact = c
     recommended: ResearchSendMode = 'manual'): string {
     const t = strings.treeSettings;
     const card = (value: ResearchSendMode, title: string, desc: string, recommended: boolean): string => `
-            <label class="research-transcripts-card research-send-card">
+            <label class="research-transcripts-card research-send-card sel-opt" data-sel-form="tile">
                 <input type="radio" name="${name}" value="${value}"${value === current ? ' checked' : ''}>
                 <span class="research-transcripts-text">
                     <span class="research-transcripts-title">${esc(title)}${recommended ? ` <span class="research-send-recommended">${esc(t.recommended)}</span>` : ''}${value === was ? ` <span class="research-send-was">${esc(t.askWas)}</span>` : ''}</span>
@@ -86,43 +269,6 @@ export function researchSendPrinciplesHtml(inDialog = false): string {
         + (inDialog ? `<p class="research-send-later">${esc(t.changeLater)}</p>` : '');
 }
 
-/** "trial" beside a title: a button that opens a short note (the research is in trial operation). */
-export function researchTrialTagHtml(menuItem = false): string {
-    return `<button type="button" class="research-trial-tag"${menuItem ? ' role="menuitem"' : ''} aria-expanded="false" aria-haspopup="true"`
-        + ` onclick="event.stopPropagation(); window.Strom.UI.toggleResearchTrialNote(this)">${esc(strings.treeSettings.trialTag)}</button>`;
-}
-
-const TRIAL_NOTE_ID = 'research-trial-note';
-
-function trialNoteOutside(e: Event): void {
-    const note = document.getElementById(TRIAL_NOTE_ID);
-    const target = e.target as Element | null;
-    if (!note || (target && (note.contains(target) || target.closest?.('.research-trial-tag')))) return;
-    closeTrialNote();
-}
-
-function trialNoteEsc(e: KeyboardEvent): void {
-    if (e.key !== 'Escape' || !document.getElementById(TRIAL_NOTE_ID)) return;
-    // Only the note closes, not the dialog or menu under it.
-    e.stopPropagation();
-    e.preventDefault();
-    closeTrialNote(true);
-}
-
-function closeTrialNote(refocus = false): void {
-    const note = document.getElementById(TRIAL_NOTE_ID);
-    if (!note) return;
-    const owner = document.querySelector<HTMLButtonElement>('.research-trial-tag[aria-expanded="true"]');
-    note.remove();
-    document.querySelectorAll('.research-trial-tag').forEach(b => b.setAttribute('aria-expanded', 'false'));
-    document.removeEventListener('pointerdown', trialNoteOutside, true);
-    document.removeEventListener('keydown', trialNoteEsc, true);
-    window.removeEventListener('resize', closeTrialNoteQuiet);
-    if (refocus) owner?.focus();
-}
-
-function closeTrialNoteQuiet(): void { closeTrialNote(); }
-
 /** The choice the cards hold now (each dialog has its own group: two open at once never share one). */
 export function researchSendModeChecked(root: ParentNode, name: string): ResearchSendMode | null {
     const v = root.querySelector<HTMLInputElement>(`input[name="${name}"]:checked`)?.value;
@@ -140,33 +286,6 @@ function sourcesAtSwitch(data: StromData, sent: Record<string, string> | undefin
 }
 
 export const researchTreeSettingsMethods = uiModule({
-    /** The "trial" tag: its note opens under it (click or Enter), Esc and a click outside close it. */
-    toggleResearchTrialNote(tag: HTMLElement): void {
-        const open = tag.getAttribute('aria-expanded') === 'true';
-        closeTrialNote();
-        if (open) return;
-        const note = document.createElement('div');
-        note.id = TRIAL_NOTE_ID;
-        note.className = 'research-trial-note';
-        note.setAttribute('role', 'note');
-        note.textContent = strings.treeSettings.trialSentence;
-        // A click in it is not a click outside the menu or dialog it belongs to.
-        note.addEventListener('click', e => e.stopPropagation());
-        document.body.appendChild(note);
-        const r = tag.getBoundingClientRect();
-        const width = note.offsetWidth;
-        note.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - width - 8))}px`;
-        note.style.top = `${r.bottom + 6}px`;
-        tag.setAttribute('aria-expanded', 'true');
-        document.addEventListener('pointerdown', trialNoteOutside, true);
-        document.addEventListener('keydown', trialNoteEsc, true);
-        window.addEventListener('resize', closeTrialNoteQuiet);
-    },
-
-    closeResearchTrialNote(): void {
-        closeTrialNote();
-    },
-
     /** ⋯ → Research → "Research for this tree…": the active tree. */
     researchActionTreeSettings(): void {
         this.closeActionsMenu();
@@ -174,8 +293,24 @@ export const researchTreeSettingsMethods = uiModule({
         if (id) void this.showResearchTreeSettings(id);
     },
 
-    /** The dialog for a tree tied to a research that knows how a transcript weighs. */
-    async showResearchTreeSettings(treeId: TreeId): Promise<void> {
+    /**
+     * Research for this tree has its group "Work outside the directions":
+     * a tree tied to a research that is not an archive and does not wait for
+     * its agent. The overview offers its link to that group only then.
+     */
+    offLineSettingsOffered(treeId: string | null): boolean {
+        const link = treeId ? TreeManager.getTreeMetadata(treeId as TreeId)?.research : undefined;
+        // The tree's mode outside the lines is a setting: the computer's (spec 157 K2.2: `offline-tree`).
+        if (!link || !researchDeviceAllows('offline-tree')) return false;
+        return this.researchModeOf(link.id, link) !== 'archive' && !this.researchAgentAway(link.id, link);
+    },
+
+    /**
+     * The dialog for a tree tied to a research that knows how a transcript weighs.
+     * `group: 'books'` opens it at "Books", open and highlighted for a moment (Faster by downloading › Settings…).
+     * `focus: 'runs-max'`: at "Most agents at once" (spec 126 U10), its field focused once the dialog has it.
+     */
+    async showResearchTreeSettings(treeId: TreeId, opts: { group?: 'books'; focus?: 'runs-max' } = {}): Promise<void> {
         const meta = TreeManager.getTreeMetadata(treeId);
         const link = meta?.research;
         if (!meta || !link) return;
@@ -183,14 +318,14 @@ export const researchTreeSettingsMethods = uiModule({
         const t = strings.treeSettings;
         const current: ResearchTranscripts = link.transcripts === 'evidence' ? 'evidence' : 'lead';
         const option = (value: ResearchTranscripts, title: string, desc: string, isDefault: boolean): string => `
-            <label class="research-transcripts-card">
+            <label class="research-transcripts-card sel-opt" data-sel-form="tile">
                 <input type="radio" name="research-transcripts" value="${value}"${value === current ? ' checked' : ''}>
                 <span class="research-transcripts-text">
                     <span class="research-transcripts-title">${esc(title)}${isDefault ? ` <span class="research-transcripts-default">${esc(t.default)}</span>` : ''}</span>
                     <span class="research-transcripts-desc">${esc(desc)}</span>
                 </span>
             </label>`;
-        const setup = onComputer() && this.researchLinkAvailable('setup') ? researchSchemeUrl('setup', { tree: link.id }, announcedResearchScheme()) : null;
+        const setup = researchHere() && this.researchLinkAvailable('setup') ? researchSchemeUrl('setup', { tree: link.id }, announcedResearchScheme()) : null;
         const s = strings.sync;
         const archive = this.researchModeOf(link.id, link) === 'archive';
         const modeLine = this.researchModeSinceLine(treeId);
@@ -205,7 +340,7 @@ export const researchTreeSettingsMethods = uiModule({
         const agentAway = !archive && this.researchAgentAway(link.id, link);
         const effect = archive || agentAway ? t.effectArchive : this.researchReviewOn(link.id) ? t.effectReview : t.effectAgent;
         // Where the mode is switched, both ways (in the research, in a terminal): one sentence, the research a click away.
-        const modeWhere = sendingShown && onComputer() ? (archive ? t.modeWhereArchive : agentAway ? t.modeWhereWaiting : t.modeWhereResearch) : '';
+        const modeWhere = sendingShown && researchHere() ? (archive ? t.modeWhereArchive : agentAway ? t.modeWhereWaiting : t.modeWhereResearch) : '';
         const openUrl = modeWhere && this.researchLinkAvailable('open') ? researchSchemeUrl('open', { tree: link.id }, announcedResearchScheme()) : null;
         const modeWhereHtml = modeWhere ? `
                 <p class="research-mode-where" id="research-mode-where"><span>${esc(modeWhere)}</span>${openUrl
@@ -251,14 +386,18 @@ export const researchTreeSettingsMethods = uiModule({
             <div class="modal modal--md research-tree-settings" role="dialog" data-dialog-kind="settings" aria-modal="true" aria-labelledby="research-tree-settings-title">
                 <div class="modal-header">
                     <div class="audit-log-heading">
-                        <div class="research-title-row"><h2 id="research-tree-settings-title">${esc(t.title)}${archive || agentAway ? ` <span class="research-sync-tag research-sync-tag--inline">${esc(s.archiveTag)}</span>` : ''}</h2>${researchTrialTagHtml()}</div>
+                        <div class="research-title-row"><h2 id="research-tree-settings-title">${esc(t.title)}${archive || agentAway ? ` <span class="research-sync-tag research-sync-tag--inline">${esc(s.archiveTag)}</span>` : ''}</h2></div>
                         <div class="audit-log-subtitle">${esc(t.subtitle(meta.name, researchDisplayName(link.id), meta.personCount))}</div>
-                        <div class="research-trial-sentence">${esc(t.trialSentence)}</div>
                         ${modeLine ? `<div class="research-mode-line">${esc(modeLine)}</div>` : ''}
                         ${betaChannel ? `<div class="research-mode-line research-channel-line">${esc(t.channelBeta)}</div>` : ''}
                     </div>
                     <button type="button" class="close-btn" id="research-tree-settings-x" aria-label="${esc(strings.buttons.close)}">&times;</button>
                 </div>
+                ${archive ? '' : `
+                <dl class="research-tree-agent" data-browser-research="${esc(link.id)}">
+                    <dt>${esc(strings.install.agentRowLabel)}</dt><dd class="install-ready-agent" data-row="agent"></dd>
+                </dl>
+                <p class="browser-live" role="status" aria-live="polite"></p>`}
                 ${archive || agentAway ? '' : `
                 <fieldset class="research-transcripts">
                     <legend>${esc(t.transcripts)}</legend>
@@ -269,8 +408,14 @@ export const researchTreeSettingsMethods = uiModule({
                 <button type="button" class="link-button research-older-sources" id="research-older-sources" hidden></button>`}
                 ${sendingHtml}
                 ${originalsHtml}
+                ${archive || agentAway ? '' : `<div class="research-intake-host" id="research-intake-host"></div>`}
                 <div class="research-images-host" id="research-images-host"></div>
                 <div class="research-stories-host" id="research-stories-host"></div>
+                ${archive || agentAway ? '' : `<div class="research-census-host" id="research-census-host"></div>`}
+                ${archive || agentAway ? '' : `<div class="research-hypos-host" id="research-hypos-host"></div>`}
+                ${archive || agentAway ? '' : `<div class="research-readtask-host" id="research-readtask-host"></div>`}
+                ${archive || agentAway ? '' : `<div class="research-books-host" id="research-books-host"></div>`}
+                ${this.offLineSettingsOffered(treeId) ? `<div class="research-offline-host" id="research-offline-host" data-research="${esc(link.id)}"></div>` : ''}
                 <button type="button" class="link-button research-read-history" id="research-read-history" hidden></button>
                 ${modeWhereHtml}
                 ${terminalWhereHtml}
@@ -281,6 +426,18 @@ export const researchTreeSettingsMethods = uiModule({
             </div>`;
         document.body.appendChild(overlay);
         this.pushDialog(SETTINGS_ID);
+        // The agent and its browser (spec 048 §11), kept up with each status of the research.
+        const agentDl = overlay.querySelector<HTMLElement>('dl.research-tree-agent');
+        if (agentDl) {
+            const st = this.researchStatusOf(link.id);
+            this.renderBrowserRows(agentDl, { name: st?.agentName ?? '', away: agentAway }, st?.browser);
+            this.watchBrowserRows();
+        }
+        // The most agents at once (spec 126 U10 §5): the last row of the agent's box.
+        runsMax.rid = link.id;
+        runsMax.away = agentAway;
+        delete runsMax.want; delete runsMax.sending; delete runsMax.note; delete runsMax.stale;
+        this.renderResearchRunsRow();
         // Source images the research left out of its file (filled once the tree's stored images are read).
         const imagesHost = overlay.querySelector<HTMLElement>('#research-images-host');
         if (imagesHost) void this.renderResearchImagesSettings(treeId, imagesHost);
@@ -394,14 +551,175 @@ export const researchTreeSettingsMethods = uiModule({
         stories.rid = link.id;
         delete stories.note; delete stories.want; delete stories.busy;
         this.renderResearchStoriesRow();
+        census.rid = link.id;
+        delete census.note; delete census.want; delete census.wantHeld; delete census.busy; delete census.sending; delete census.gone;
+        houses.rid = link.id;
+        houses.tree = treeId;
+        delete houses.note; delete houses.want; delete houses.wantHeld; delete houses.busy; delete houses.sending; delete houses.gone; delete houses.asking;
+        this.renderResearchCensusRow();
+        intake.rid = link.id;
+        delete intake.note; delete intake.want; delete intake.busy; delete intake.sending; delete intake.gone;
+        resetConfirmSwitch(sortConfirm, link.id);
+        resetConfirmSwitch(runConfirm, link.id);
+        this.renderResearchIntakeRow();
+        hypos.rid = link.id;
+        delete hypos.note; delete hypos.want; delete hypos.busy;
+        this.renderResearchHypothesesRow();
+        readTask.rid = link.id;
+        delete readTask.note; delete readTask.want; delete readTask.busy; delete readTask.open;
+        this.renderResearchReadTaskRow();
+        books.rid = link.id;
+        delete books.note; delete books.want; delete books.last; delete books.busy; delete books.open;
+        delete books.invalid; delete books.gone; delete books.stale; delete books.focusId;
+        resetWhole(link.id);
+        this.renderResearchBooksRow();
+        // Work outside the directions (§9.5): the same condition as the transcripts, with the research's branches.
+        this.startOffLineSettings(link.id);
         if (!storiesListening) {
             storiesListening = true;
-            onBridgeStatus((rid) => { if (rid === stories.rid) this.renderResearchStoriesRow(); });
+            onBridgeStatus((rid) => {
+                if (rid !== stories.rid) return;
+                this.renderResearchStoriesRow();
+                this.renderResearchCensusRow();
+                this.renderResearchIntakeRow();
+                this.renderResearchHypothesesRow();
+                this.renderResearchReadTaskRow();
+                this.renderResearchBooksRow();
+                this.renderResearchRunsRow();
+                this.renderOffLineSettings();
+            });
         }
         const historyBtn = overlay.querySelector<HTMLButtonElement>('#research-read-history');
         if (historyBtn) void this.fillReadHistoryRow(historyBtn, treeId);
         await renderOlder();
         overlay.querySelector<HTMLInputElement>('input[name="research-transcripts"]:checked')?.focus();
+        if (opts.group === 'books') {
+            this.flashResearchSettingsGroup('research-books-group', '#research-books-min', () => { books.open = true; });
+        }
+        if (opts.focus === 'runs-max') {
+            const field = overlay.querySelector<HTMLElement>('#research-runs-max, [data-focus="runs-max"]');
+            if (field) {
+                field.scrollIntoView?.({ block: 'nearest' });
+                field.focus();
+            }
+        }
+    },
+
+    /**
+     * Spec 126 U10 §5: "Agents at once, at most" — the last row of the agent's box, only with `run.limit` (not in
+     * an archive nor a research waiting for its agent). A stepper from 1 to the research's cap; lowering is written
+     * through the bridge at once (the runs at work go on), raising only in the research's terminal: its refusal puts
+     * the value back and gives the command to copy. Without the bridge inactive with its sentence. No mark: the
+     * write goes through the bridge.
+     */
+    renderResearchRunsRow(force = false): void {
+        const dl = document.querySelector<HTMLElement>(`#${SETTINGS_ID} dl.research-tree-agent`);
+        if (!dl) return;
+        const rid = runsMax.rid;
+        const ctx = this.historyManageContext();
+        const last = (ctx?.researchId === rid ? ctx.lastStatus : this.researchStatusOf(rid)) ?? lastBridgeStatus(rid);
+        const features = ctx?.researchId === rid ? ctx.features : last?.features ?? [];
+        let dt = dl.querySelector<HTMLElement>('dt[data-row="runs"]');
+        let dd = dl.querySelector<HTMLElement>('dd[data-row="runs"]');
+        if (runsMax.away || !runLimitOn(features) || (rid && this.researchAgentlessFor(rid))) {
+            dt?.remove();
+            dd?.remove();
+            return;
+        }
+        const active = document.activeElement as HTMLElement | null;
+        if (!force && dd && active?.id === 'research-runs-max' && dd.contains(active)) {
+            runsMax.stale = true;
+            return;
+        }
+        delete runsMax.stale;
+        const r = strings.research;
+        if (!dt || !dd) {
+            dt = el('dt', 'research-tree-runs-label');
+            dt.dataset.row = 'runs';
+            dt.innerHTML = `<label for="research-runs-max">${esc(r.runsMax)}</label>`;
+            dd = el('dd', 'research-tree-runs');
+            dd.dataset.row = 'runs';
+            dl.append(dt, dd);
+        }
+        const up = this.researchBridgeUp(rid);
+        const said = runLimit(last);
+        if (runsMax.want !== undefined && runsMax.want === said) delete runsMax.want;
+        const value = runsMax.sending ?? runsMax.want ?? said;
+        const cap = runLimitCap(last);
+        const pend = runsMax.sending !== undefined;
+        const note = !up ? { text: strings.history.storiesBridgeDown } : runsMax.note;
+        const focusId = active && dd.contains(active) ? active.id : '';
+        const off = !up ? ' disabled' : pend ? ' aria-disabled="true"' : '';
+        dd.innerHTML = `
+            <span class="research-tree-runs__stepper"${pend ? pendAttrs(RUNS_PEND).replace(' aria-disabled="true"', '') : ''}>
+                <button type="button" class="research-tree-runs__step" id="research-runs-less" aria-label="${esc(r.runsMaxLess)}"${value <= RUN_LIMIT_MIN ? ' disabled' : off}>−</button>
+                <input type="number" class="research-tree-runs__field" id="research-runs-max" inputmode="numeric" min="${RUN_LIMIT_MIN}" max="${cap}" step="1"
+                    value="${value}" aria-label="${esc(r.runsMaxAria)}"${off}>
+                <button type="button" class="research-tree-runs__step" id="research-runs-more" aria-label="${esc(r.runsMaxMore)}"${value >= cap ? ' disabled' : off}>+</button>
+            </span>${pend ? pendStatusHtml(RUNS_PEND) : ''}
+            <span class="research-tree-runs__hint">${esc(r.runsMaxHint)}</span>`;
+        if (note) {
+            const p = el('p', 'research-tree-runs__note');
+            p.id = 'research-runs-note';
+            p.appendChild(el('span', undefined, note.text));
+            if (note.command) p.append(' ', commandLine(note.command, c => this.copyResearchLiveCommand(c)));
+            dd.appendChild(p);
+        }
+        const field = dd.querySelector<HTMLInputElement>('#research-runs-max');
+        const take = (n: number): void => {
+            if (runsMax.sending !== undefined) { this.renderResearchRunsRow(true); return; }
+            if (!Number.isInteger(n) || n < RUN_LIMIT_MIN || n > cap || n === value) { this.renderResearchRunsRow(true); return; }
+            void this.setResearchRunsMax(n);
+        };
+        if (field) {
+            field.addEventListener('change', () => take(Number(field.value.trim())));
+            field.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); take(Number(field.value.trim())); } });
+            // A redraw held while typing comes when the field is left.
+            field.addEventListener('blur', () => {
+                window.setTimeout(() => { if (runsMax.stale && document.activeElement?.id !== 'research-runs-max') this.renderResearchRunsRow(); }, 0);
+            });
+        }
+        dd.querySelector<HTMLButtonElement>('#research-runs-less')?.addEventListener('click', () => take(value - 1));
+        dd.querySelector<HTMLButtonElement>('#research-runs-more')?.addEventListener('click', () => take(value + 1));
+        if (focusId) {
+            const again = dd.querySelector<HTMLElement>(`#${focusId}`);
+            // A stepper button at its end is disabled: the field keeps the focus.
+            (again && !(again as HTMLButtonElement).disabled ? again : field)?.focus({ preventScroll: true });
+        }
+    },
+
+    /**
+     * Spec 126 U10 §5: `POST /settings/runs {max}`. Lowering is the research's at once (its answer's `limits`);
+     * raising is refused (403 `runs.raise`): the value goes back and the sentence gives the terminal's command.
+     */
+    async setResearchRunsMax(n: number): Promise<void> {
+        const rid = runsMax.rid;
+        const ctx = this.historyManageContext();
+        const base = ctx?.researchId === rid ? ctx.base : null;
+        if (!base || runsMax.sending !== undefined) { this.renderResearchRunsRow(true); return; }
+        runsMax.sending = n;
+        delete runsMax.note;
+        startPend(RUNS_PEND, { redraw: () => this.renderResearchRunsRow(true) });
+        this.renderResearchRunsRow(true);
+        const r = await postRunLimit(base, n);
+        if (runsMax.rid !== rid) { dropPend(RUNS_PEND); return; }
+        await endPend(RUNS_PEND);
+        delete runsMax.sending;
+        const raise = runLimitRaise(r);
+        if (r.ok) {
+            runsMax.want = r.limits?.maxRuns ?? n;
+        } else if (raise) {
+            runsMax.note = { text: strings.research.runsMaxRaise, command: raise.command };
+        } else if (r.code === 'archive') {
+            runsMax.away = true;
+        } else if (r.code === 'busy') {
+            runsMax.note = { text: strings.history.errBusy };
+        } else if (r.code === 'network') {
+            runsMax.note = { text: strings.history.storiesBridgeDown };
+        } else {
+            runsMax.note = { text: r.reason || (r.held ? this.researchWriteHeldText(r.held, false).toast : strings.live.waitingWrite.writeFailed) };
+        }
+        this.renderResearchRunsRow(true);
     },
 
     /**
@@ -425,24 +743,30 @@ export const researchTreeSettingsMethods = uiModule({
         const up = this.researchBridgeUp(rid);
         const said = last?.storiesHistory === true;
         if (stories.want !== undefined && last?.storiesHistory === stories.want) delete stories.want;
-        const on = stories.want ?? said;
+        const on = stories.sending ?? stories.want ?? said;
         const note = !up ? { text: h.storiesBridgeDown } : stories.note;
         const focused = document.activeElement?.id === 'research-stories-history';
+        // On its way (6.1): the new state at once, dashed and locked (keeping its focus), its words after 120 ms.
+        const pend = !!stories.busy;
         host.innerHTML = `
             <fieldset class="research-transcripts research-stories">
                 <legend>${esc(h.storiesSection)}</legend>
-                <label class="settings-checkbox research-stories-row">
-                    <input type="checkbox" id="research-stories-history"${on ? ' checked' : ''}${up && !stories.busy ? '' : ' disabled'}>
+                <label class="settings-checkbox research-stories-row"${pend ? pendAttrs(STORIES_PEND).replace(' aria-disabled="true"', '') : ''}>
+                    <input type="checkbox" id="research-stories-history"${on ? ' checked' : ''}${!up ? ' disabled' : pend ? ' aria-disabled="true"' : ''}>
                     <span class="settings-text">
                         <span class="settings-name">${esc(h.storiesTitle)}</span>
-                        <span class="settings-desc">${esc(h.storiesDesc)}</span>
+                        <span class="settings-desc">${esc(h.storiesDesc)}</span>${pend ? pendStatusHtml(STORIES_PEND) : ''}
                     </span>
                 </label>
                 ${note ? `<p class="research-stories-note" id="research-stories-note"><span>${esc(note.text)}</span>${'link' in note && note.link
                     ? ` <button type="button" class="link-button" id="research-stories-note-link">${researchActionLabel(note.link.label, note.link.mark ?? 'none', { size: 12 })}</button>` : ''}</p>` : ''}
             </fieldset>`;
         const input = host.querySelector<HTMLInputElement>('#research-stories-history');
-        input?.addEventListener('change', () => { void this.setResearchStoriesHistory(input.checked); });
+        // Locked while on its way: a click changes nothing (the row drawn again as it stands).
+        input?.addEventListener('change', () => {
+            if (stories.busy) { this.renderResearchStoriesRow(); return; }
+            void this.setResearchStoriesHistory(input.checked);
+        });
         host.querySelector<HTMLButtonElement>('#research-stories-note-link')?.addEventListener('click', () => stories.note?.link?.run());
         if (focused) input?.focus({ preventScroll: true });
     },
@@ -455,12 +779,16 @@ export const researchTreeSettingsMethods = uiModule({
         if (!base || stories.busy) { this.renderResearchStoriesRow(); return; }
         const h = strings.history;
         stories.busy = true;
+        stories.sending = on;
         delete stories.note;
+        startPend(STORIES_PEND, { redraw: () => this.renderResearchStoriesRow() });
         this.renderResearchStoriesRow();
         const scheme = announcedResearchScheme();
         const r = await postBridgeStories(base, on, ctx!.features, { tree: rid, ...(scheme ? { scheme } : {}) });
-        if (stories.rid !== rid) return;
+        if (stories.rid !== rid) { dropPend(STORIES_PEND); return; }
+        await endPend(STORIES_PEND);
         delete stories.busy;
+        delete stories.sending;
         if (r.ok) {
             stories.want = on;
         } else if (r.link && (r.code === 'link' || r.code === 'off')) {
@@ -476,6 +804,1072 @@ export const researchTreeSettingsMethods = uiModule({
             stories.note = { text: r.reason || (r.held ? this.researchWriteHeldText(r.held, false).toast : strings.live.waitingWrite.writeFailed) };
         }
         this.renderResearchStoriesRow();
+    },
+
+    /**
+     * Spec 106 §4.1: "Census records" under Sources — only with `census` (not in an archive nor a research waiting
+     * for its agent: no host there, and gone once the research says so); the switch follows `/status.census`, the
+     * tasks it set aside said under it while off; without the bridge inactive with its sentence. No mark: the
+     * write goes through the bridge, no terminal.
+     */
+    renderResearchCensusRow(): void {
+        const host = document.querySelector<HTMLElement>(`#${SETTINGS_ID} #research-census-host`);
+        if (!host) return;
+        const rid = census.rid;
+        const ctx = this.historyManageContext();
+        const last = (ctx?.researchId === rid ? ctx.lastStatus : this.researchStatusOf(rid)) ?? lastBridgeStatus(rid);
+        const features = ctx?.researchId === rid ? ctx.features : last?.features ?? [];
+        const censusShown = !(census.gone || !features.includes(CENSUS_FEATURE) || (rid && this.researchAgentlessFor(rid)));
+        // "House history" (spec 030 §6) shares the group, in its own host under the census row.
+        const housesShown = this.researchHousesShown();
+        if (!censusShown && !housesShown) {
+            host.innerHTML = '';
+            return;
+        }
+        const active = document.activeElement?.id ?? '';
+        const h = strings.history;
+        const up = this.researchBridgeUp(rid);
+        // Null: the research has the feature but did not say a valid state (the row off, no sentence of tasks).
+        const said = last?.census ?? null;
+        if (census.want !== undefined && said?.on === census.want) { delete census.want; delete census.wantHeld; }
+        const on = census.sending ?? census.want ?? said?.on === true;
+        const held = census.want !== undefined ? census.wantHeld ?? null : said?.held ?? null;
+        const note = !up ? h.storiesBridgeDown
+            : census.note ?? (!on && census.sending === undefined && held !== null && held > 0 ? h.censusHeld(held) : '');
+        const focused = document.activeElement?.id === 'research-census-on';
+        // On its way (6.1): the new state at once, dashed and locked (keeping its focus), its words after 120 ms.
+        const pend = !!census.busy;
+        host.innerHTML = `
+            <fieldset class="research-transcripts research-census">
+                <legend>${esc(h.censusSection)}</legend>
+                ${censusShown ? `<label class="settings-checkbox research-census-row"${pend ? pendAttrs(CENSUS_PEND).replace(' aria-disabled="true"', '') : ''}>
+                    <input type="checkbox" id="research-census-on"${on ? ' checked' : ''}${!up ? ' disabled' : pend ? ' aria-disabled="true"' : ''}>
+                    <span class="settings-text">
+                        <span class="settings-name">${esc(h.censusTitle)}</span>
+                        <span class="settings-desc">${esc(h.censusDesc)}</span>${pend ? pendStatusHtml(CENSUS_PEND) : ''}
+                    </span>
+                </label>
+                ${note ? `<p class="research-stories-note research-census-note" id="research-census-note"><span>${esc(note)}</span></p>` : ''}` : ''}
+                ${housesShown ? '<div class="research-houses-host" id="research-houses-host"></div>' : ''}
+            </fieldset>`;
+        const input = host.querySelector<HTMLInputElement>('#research-census-on');
+        // Locked while on its way: a click changes nothing (the row drawn again as it stands).
+        input?.addEventListener('change', () => {
+            if (census.busy) { this.renderResearchCensusRow(); return; }
+            void this.setResearchCensus(input.checked);
+        });
+        if (focused) input?.focus({ preventScroll: true });
+        if (housesShown) {
+            this.renderResearchHousesRow();
+            if (active.startsWith('research-houses-')) host.querySelector<HTMLElement>(`#${active}`)?.focus({ preventScroll: true });
+        }
+    },
+
+    /** Whether "House history" is offered: `house.auto`, not an archive nor a research waiting for its agent, not gone. */
+    researchHousesShown(): boolean {
+        const rid = houses.rid;
+        if (!rid || houses.gone || houses.rid !== census.rid || this.researchAgentlessFor(rid)) return false;
+        const ctx = this.historyManageContext();
+        const last = (ctx?.researchId === rid ? ctx.lastStatus : this.researchStatusOf(rid)) ?? lastBridgeStatus(rid);
+        const features = ctx?.researchId === rid ? ctx.features : last?.features ?? [];
+        return houseFeature(features, 'house.auto');
+    },
+
+    /**
+     * Spec 030 §6 (K6.1): "House history" under Census records — only with `house.auto` (not in an archive nor a
+     * research waiting for its agent, like census records). Off: the estimate of what the setting gives the agent
+     * (`/status.houses.auto` + `estimate`; the price only once measured); on: the tasks by state and "Houses ›"
+     * (the open tree only) and, when the research says it (`houses.look`, spec 145 T1), whether the look of the houses
+     * is researched too — only said, switched in the research's terminal; switched off with tasks set aside: how many.
+     * Without the bridge inactive with its sentence. No mark: the write goes through the bridge, no terminal.
+     */
+    renderResearchHousesRow(): void {
+        const host = document.querySelector<HTMLElement>(`#${SETTINGS_ID} #research-houses-host`);
+        const shown = this.researchHousesShown();
+        // The group draws the host: drawn again when the row comes or goes.
+        if (!!host !== shown) { this.renderResearchCensusRow(); return; }
+        if (!host) return;
+        const rid = houses.rid;
+        const ctx = this.historyManageContext();
+        const last = (ctx?.researchId === rid ? ctx.lastStatus : this.researchStatusOf(rid)) ?? lastBridgeStatus(rid);
+        const said = houseStatus(last);
+        const a = strings.houses.auto;
+        const up = this.researchBridgeUp(rid);
+        if (houses.want !== undefined && said?.on === houses.want) { delete houses.want; delete houses.wantHeld; }
+        const on = houses.sending ?? houses.want ?? said?.on === true;
+        const held = houses.want !== undefined ? houses.wantHeld ?? null : said?.counts.held ?? null;
+        const pend = !!houses.busy;
+        const note = !up ? strings.history.storiesBridgeDown
+            : houses.note ?? (!on && !pend && held !== null && held > 0 ? a.held(held) : '');
+        const estimate = up && !on && !pend ? housesAutoEstimate(said) : null;
+        const atRest = up && on && !pend && houses.want === undefined && said?.on === true;
+        const openable = atRest && houses.tree !== undefined && TreeManager.getActiveTreeId() === houses.tree;
+        const focused = document.activeElement?.id ?? '';
+        host.innerHTML = `
+            <label class="settings-checkbox research-census-row research-houses-row"${pend ? pendAttrs(HOUSES_PEND).replace(' aria-disabled="true"', '') : ''}>
+                <input type="checkbox" id="research-houses-on"${on ? ' checked' : ''}${!up ? ' disabled' : pend ? ' aria-disabled="true"' : ''}>
+                <span class="settings-text">
+                    <span class="settings-name">${esc(a.title)}</span>
+                    <span class="settings-desc">${esc(a.desc)}</span>${estimate ? `<span class="research-houses-est" id="research-houses-est">${esc(estimate)}</span>` : ''}${pend ? pendStatusHtml(HOUSES_PEND) : ''}
+                </span>
+            </label>
+            ${atRest ? `<p class="research-houses-st" id="research-houses-st"><span>${esc(housesAutoSummary(said!.counts))}</span>${openable
+                ? `<button type="button" class="link-button research-houses-open" id="research-houses-open">${esc(a.housesLink)}</button>` : ''}</p>` : ''}
+            ${atRest && said!.look !== undefined ? `<p class="research-stories-note research-houses-look" id="research-houses-look"><span>${esc(said!.look ? a.lookOn : a.lookOff)}</span></p>` : ''}
+            ${note ? `<p class="research-stories-note research-houses-note" id="research-houses-note"><span>${esc(note)}</span></p>` : ''}`;
+        const input = host.querySelector<HTMLInputElement>('#research-houses-on');
+        input?.addEventListener('change', () => {
+            if (houses.busy || houses.asking) { this.renderResearchHousesRow(); return; }
+            void this.switchResearchHouses(input.checked);
+        });
+        host.querySelector<HTMLButtonElement>('#research-houses-open')?.addEventListener('click', () => {
+            this.closeResearchTreeSettings();
+            this.showHousesWindow({});
+        });
+        if (focused.startsWith('research-houses-')) host.querySelector<HTMLElement>(`#${focused}`)?.focus({ preventScroll: true });
+    },
+
+    /**
+     * Spec 030 §6: switching asks first, both ways (on: what the setting gives the agent and its cost; off: waiting
+     * tasks are set aside); Cancel writes nothing and the switch stays as the research says.
+     */
+    async switchResearchHouses(on: boolean): Promise<void> {
+        const rid = houses.rid;
+        const a = strings.houses.auto;
+        const ctx = this.historyManageContext();
+        const last = (ctx?.researchId === rid ? ctx.lastStatus : this.researchStatusOf(rid)) ?? lastBridgeStatus(rid);
+        houses.asking = true;
+        let ok = false;
+        try {
+            ok = await this.showConfirm(
+                on ? housesAutoConfirmOn(houseStatus(last)) : a.confirmOff,
+                on ? a.confirmOnTitle : a.confirmOffTitle,
+                { confirmLabel: on ? a.on : a.off },
+            );
+        } finally {
+            delete houses.asking;
+        }
+        if (!ok || houses.rid !== rid) { this.renderResearchHousesRow(); return; }
+        await this.setResearchHouses(on);
+    },
+
+    /**
+     * Spec 030 §6: `POST /houses {on}` at once, both ways (§4.5); a refusal says why under the row and the switch
+     * stays as the research says (an archive: the row goes), like census records.
+     */
+    async setResearchHouses(on: boolean): Promise<void> {
+        const rid = houses.rid;
+        const ctx = this.historyManageContext();
+        const base = ctx?.researchId === rid ? ctx.base : null;
+        if (!base || houses.busy) { this.renderResearchHousesRow(); return; }
+        houses.busy = true;
+        houses.sending = on;
+        delete houses.note;
+        startPend(HOUSES_PEND, { label: on ? strings.busy.turningOn : strings.busy.turningOff, redraw: () => this.renderResearchHousesRow() });
+        this.renderResearchHousesRow();
+        const r = await setHousesAuto(base, on, ctx!.features);
+        if (houses.rid !== rid) { dropPend(HOUSES_PEND); return; }
+        await endPend(HOUSES_PEND);
+        delete houses.busy;
+        delete houses.sending;
+        if (r.ok) {
+            houses.want = r.houses?.on ?? on;
+            houses.wantHeld = r.houses?.counts.held ?? null;
+        } else {
+            const W = strings.live.waitingWrite;
+            switch (r.code) {
+                case 'archive': houses.gone = true; break;
+                case 'busy': houses.note = strings.history.errBusy; break;
+                case 'held': houses.note = this.researchWriteHeldText(r.held!, false).toast; break;
+                case 'locked': houses.note = W.locked; break;
+                case 'full': houses.note = r.reason || W.fileFull; break;
+                default: houses.note = r.reason || W.writeFailed;
+            }
+        }
+        this.renderResearchHousesRow();
+    },
+
+    /**
+     * Spec 106 §4.1: `POST /census {on}` at once, both ways; a refusal says why under the row and the switch stays
+     * as the research says (an archive: the row goes).
+     */
+    async setResearchCensus(on: boolean): Promise<void> {
+        const rid = census.rid;
+        const ctx = this.historyManageContext();
+        const base = ctx?.researchId === rid ? ctx.base : null;
+        if (!base || census.busy) { this.renderResearchCensusRow(); return; }
+        census.busy = true;
+        census.sending = on;
+        delete census.note;
+        startPend(CENSUS_PEND, { redraw: () => this.renderResearchCensusRow() });
+        this.renderResearchCensusRow();
+        const r = await postBridgeCensus(base, on, ctx!.features);
+        if (census.rid !== rid) { dropPend(CENSUS_PEND); return; }
+        await endPend(CENSUS_PEND);
+        delete census.busy;
+        delete census.sending;
+        if (r.ok) {
+            census.want = r.census?.on ?? on;
+            census.wantHeld = r.census?.held ?? null;
+        } else {
+            const W = strings.live.waitingWrite;
+            switch (r.code) {
+                case 'archive': census.gone = true; break;
+                case 'busy': census.note = strings.history.errBusy; break;
+                case 'held': census.note = this.researchWriteHeldText(r.held!, false).toast; break;
+                case 'locked': census.note = W.locked; break;
+                case 'full': census.note = r.reason || W.fileFull; break;
+                default: census.note = r.reason || W.writeFailed;
+            }
+        }
+        this.renderResearchCensusRow();
+    },
+
+    /**
+     * Spec 130 K2.1: "The agent goes through files sent to the research by itself" — only with `intake.auto` and the
+     * research's `/status.intake` (neither in an archive nor a research waiting for its agent: no host there, and
+     * gone once the research says so); the switch follows `/status.intake.auto`; without the bridge inactive with
+     * its sentence. No mark: the write goes through the bridge, no terminal. The same group holds "Sort with the
+     * agent without asking" (spec 102 U8: `sort.confirm` and `/status.sort`, on the same conditions); under it its
+     * own group "Starting the agent" with "Start the agent without confirming" (spec 123 P2: `run.confirm` and
+     * `/status.work.confirm`). Switching either of those two on is never offered on a device (spec 123 K2.4).
+     */
+    renderResearchIntakeRow(): void {
+        const host = document.querySelector<HTMLElement>(`#${SETTINGS_ID} #research-intake-host`);
+        if (!host) return;
+        const rid = intake.rid;
+        const ctx = this.historyManageContext();
+        const last = (ctx?.researchId === rid ? ctx.lastStatus : this.researchStatusOf(rid)) ?? lastBridgeStatus(rid);
+        const features = ctx?.researchId === rid ? ctx.features : last?.features ?? [];
+        const agentless = !!rid && this.researchAgentlessFor(rid);
+        const said = last?.intake;
+        const showIntake = !intake.gone && features.includes(INTAKE_AUTO_FEATURE) && (!!said || intake.want !== undefined) && !agentless;
+        // Spec 102 U8: "Sort with the agent without asking" in the same group, on the same conditions.
+        const sortSaid = last?.sort?.confirm;
+        const showSort = sortConfirm.rid === rid && !sortConfirm.gone && features.includes(SORT_CONFIRM_FEATURE)
+            && (!!sortSaid || sortConfirm.want !== undefined) && !agentless;
+        // Spec 123 P2: "Start the agent without confirming", its value `/status.work.confirm`.
+        const runSaid = features.includes(RUN_CONFIRM_FEATURE) ? last?.work?.confirm : undefined;
+        const showRun = runConfirm.rid === rid && !runConfirm.gone && features.includes(RUN_CONFIRM_FEATURE)
+            && (!!runSaid || runConfirm.want !== undefined) && !agentless;
+        if (!showIntake && !showSort && !showRun) {
+            host.innerHTML = '';
+            return;
+        }
+        const h = strings.history;
+        const up = this.researchBridgeUp(rid);
+        const device = inDeviceMode();
+        const focusId = ['research-intake-auto', 'research-sort-confirm', 'research-run-confirm'].find(id => document.activeElement?.id === id) ?? '';
+        let intakeHtml = '';
+        if (showIntake) {
+            if (intake.want !== undefined && said?.auto === intake.want) delete intake.want;
+            const on = intake.sending ?? intake.want ?? said?.auto === true;
+            const note = !up ? h.storiesBridgeDown : intake.note ?? '';
+            // On its way (6.1): the new state at once, dashed and locked (keeping its focus), its words after 120 ms.
+            const pend = !!intake.busy;
+            intakeHtml = `
+                <label class="settings-checkbox research-intake-row"${pend ? pendAttrs(INTAKE_PEND).replace(' aria-disabled="true"', '') : ''}>
+                    <input type="checkbox" id="research-intake-auto"${on ? ' checked' : ''}${!up ? ' disabled' : pend ? ' aria-disabled="true"' : ''}>
+                    <span class="settings-text">
+                        <span class="settings-name">${esc(h.intakeTitle)}</span>
+                        <span class="settings-desc">${esc(h.intakeDesc)}</span>${pend ? pendStatusHtml(INTAKE_PEND) : ''}
+                    </span>
+                </label>
+                ${note ? `<p class="research-stories-note research-intake-note" id="research-intake-note"><span>${esc(note)}</span></p>` : ''}`;
+        }
+        // A "without asking" switch (sort, run): through the bridge, no terminal, so no mark (a refused switching on
+        // gives the terminal's command as text); on a device switching on is not offered, switching off is.
+        const confirmRow = (st: ConfirmSwitchState, saidNow: SortConfirm | undefined, o: {
+            id: string; rowClass: string; pendKey: string; title: string; desc: string;
+        }): { html: string; note?: { text: string; command?: string | null } } => {
+            if (st.want !== undefined && saidNow === st.want) delete st.want;
+            // Switched on in the terminal after a refusal: the command is not needed any more.
+            if (st.note?.raise && saidNow === 'no') delete st.note;
+            const on = (st.sending ?? st.want ?? saidNow) === 'no';
+            const locked = confirmSwitchLocked(on, device);
+            const note = !up ? { text: h.storiesBridgeDown } : st.note ?? (locked ? { text: h.confirmComputerOnly } : undefined);
+            const pend = !!st.busy;
+            return {
+                html: `
+                <label class="settings-checkbox research-intake-row ${o.rowClass}"${pend ? pendAttrs(o.pendKey).replace(' aria-disabled="true"', '') : ''}>
+                    <input type="checkbox" id="${o.id}"${on ? ' checked' : ''}${!up || locked ? ' disabled' : pend ? ' aria-disabled="true"' : ''}>
+                    <span class="settings-text">
+                        <span class="settings-name">${esc(o.title)}</span>
+                        <span class="settings-desc">${esc(o.desc)}</span>${pend ? pendStatusHtml(o.pendKey) : ''}
+                    </span>
+                </label>`,
+                ...(note ? { note } : {}),
+            };
+        };
+        // Spec 123 P2: with `sort.confirm.app` it is switched on here (after a confirmation); else only in the terminal.
+        const sortApp = features.includes(SORT_CONFIRM_APP_FEATURE);
+        const sort = showSort ? confirmRow(sortConfirm, sortSaid, {
+            id: 'research-sort-confirm', rowClass: 'research-sort-confirm-row', pendKey: SORT_CONFIRM_PEND,
+            title: h.sortConfirmTitle, desc: sortApp ? h.sortConfirmDesc : `${h.sortConfirmDesc} ${h.sortConfirmTerminalOnly}`,
+        }) : null;
+        const run = showRun ? confirmRow(runConfirm, runSaid, {
+            id: 'research-run-confirm', rowClass: 'research-run-confirm-row', pendKey: RUN_CONFIRM_PEND,
+            title: h.runConfirmTitle, desc: h.runConfirmDesc,
+        }) : null;
+        host.innerHTML = `${showIntake || sort ? `
+            <fieldset class="research-transcripts research-intake">
+                <legend>${esc(h.intakeSection)}</legend>${intakeHtml}${sort?.html ?? ''}
+            </fieldset>` : ''}${run ? `
+            <fieldset class="research-transcripts research-run-confirm">
+                <legend>${esc(h.runConfirmSection)}</legend>${run.html}
+            </fieldset>` : ''}`;
+        const addNote = (fieldset: string, id: string, note: { text: string; command?: string | null } | undefined): void => {
+            if (!note) return;
+            const p = el('p', `research-stories-note research-intake-note ${id}`);
+            p.id = id;
+            p.appendChild(el('span', undefined, note.text));
+            if (note.command) p.append(' ', commandLine(note.command, c => this.copyResearchLiveCommand(c)));
+            host.querySelector(fieldset)!.appendChild(p);
+        };
+        addNote('fieldset.research-intake', 'research-sort-confirm-note', sort?.note);
+        addNote('fieldset.research-run-confirm', 'research-run-confirm-note', run?.note);
+        const input = host.querySelector<HTMLInputElement>('#research-intake-auto');
+        // Locked while on its way: a click changes nothing (the row drawn again as it stands).
+        input?.addEventListener('change', () => {
+            if (intake.busy) { this.renderResearchIntakeRow(); return; }
+            void this.setResearchIntake(input.checked);
+        });
+        const sortInput = host.querySelector<HTMLInputElement>('#research-sort-confirm');
+        sortInput?.addEventListener('change', () => {
+            if (sortConfirm.busy || sortConfirm.asking) { this.renderResearchIntakeRow(); return; }
+            void this.switchResearchConfirm('sort', sortInput.checked, sortApp);
+        });
+        const runInput = host.querySelector<HTMLInputElement>('#research-run-confirm');
+        runInput?.addEventListener('change', () => {
+            if (runConfirm.busy || runConfirm.asking) { this.renderResearchIntakeRow(); return; }
+            void this.switchResearchConfirm('run', runInput.checked, true);
+        });
+        if (focusId) host.querySelector<HTMLInputElement>(`#${focusId}`)?.focus({ preventScroll: true });
+    },
+
+    /**
+     * Spec 123 K2.2: a "without asking" switch clicked. Switching on asks first in the app's confirmation dialog
+     * (`ask`: when the research lets the app write `no`; else the research refuses it with the terminal's command, as
+     * before); Cancel writes nothing and the switch stays off. Switching off is written at once.
+     */
+    async switchResearchConfirm(which: 'sort' | 'run', on: boolean, ask: boolean): Promise<void> {
+        const st = which === 'sort' ? sortConfirm : runConfirm;
+        const set = (c: SortConfirm) => which === 'sort' ? this.setResearchSortConfirm(c) : this.setResearchRunConfirm(c);
+        if (!on) { await set('ask'); return; }
+        if (!ask) { await set('no'); return; }
+        const h = strings.history;
+        const rid = st.rid;
+        st.asking = true;
+        let ok = false;
+        try {
+            ok = await this.showConfirm(
+                which === 'sort' ? h.sortConfirmAskText : h.runConfirmAskText,
+                which === 'sort' ? h.sortConfirmAskTitle : h.runConfirmAskTitle,
+                { confirmLabel: h.confirmSwitchOn },
+            );
+        } finally {
+            delete st.asking;
+        }
+        if (!ok || st.rid !== rid) { this.renderResearchIntakeRow(); return; }
+        await set('no');
+    },
+
+    /**
+     * Spec 130 K2.1: `POST /intake {"auto": bool}` at once, both ways; a refusal says why under the row and the
+     * switch stays as the research says (an archive: the row goes).
+     */
+    async setResearchIntake(auto: boolean): Promise<void> {
+        const rid = intake.rid;
+        const ctx = this.historyManageContext();
+        const base = ctx?.researchId === rid ? ctx.base : null;
+        if (!base || intake.busy) { this.renderResearchIntakeRow(); return; }
+        intake.busy = true;
+        intake.sending = auto;
+        delete intake.note;
+        startPend(INTAKE_PEND, { redraw: () => this.renderResearchIntakeRow() });
+        this.renderResearchIntakeRow();
+        const r = await postBridgeIntake(base, auto, ctx!.features);
+        if (intake.rid !== rid) { dropPend(INTAKE_PEND); return; }
+        await endPend(INTAKE_PEND);
+        delete intake.busy;
+        delete intake.sending;
+        if (r.ok) {
+            intake.want = r.intake?.auto ?? auto;
+        } else {
+            const W = strings.live.waitingWrite;
+            switch (r.code) {
+                case 'archive': intake.gone = true; break;
+                case 'busy': intake.note = strings.history.errBusy; break;
+                case 'held': intake.note = this.researchWriteHeldText(r.held!, false).toast; break;
+                case 'locked': intake.note = W.locked; break;
+                case 'full': intake.note = r.reason || W.fileFull; break;
+                default: intake.note = r.reason || W.writeFailed;
+            }
+        }
+        this.renderResearchIntakeRow();
+    },
+
+    /**
+     * Spec 102 U8: `POST /settings/sort {"confirm": …}`. `ask` is written at once; `no` is refused (403
+     * `sort.raise`): the switch stays off and the sentence gives the terminal's command, until the status says `no`.
+     * Other refusals as `intake` (an archive: the row goes).
+     */
+    async setResearchSortConfirm(confirm: SortConfirm): Promise<void> {
+        const rid = sortConfirm.rid;
+        const ctx = this.historyManageContext();
+        const base = ctx?.researchId === rid ? ctx.base : null;
+        if (!base || sortConfirm.busy) { this.renderResearchIntakeRow(); return; }
+        sortConfirm.busy = true;
+        sortConfirm.sending = confirm;
+        delete sortConfirm.note;
+        startPend(SORT_CONFIRM_PEND, { redraw: () => this.renderResearchIntakeRow() });
+        this.renderResearchIntakeRow();
+        const r = await postBridgeSortConfirm(base, confirm, ctx!.features);
+        if (sortConfirm.rid !== rid) { dropPend(SORT_CONFIRM_PEND); return; }
+        await endPend(SORT_CONFIRM_PEND);
+        delete sortConfirm.busy;
+        delete sortConfirm.sending;
+        if (r.ok) {
+            sortConfirm.want = r.sort?.confirm ?? confirm;
+        } else {
+            const W = strings.live.waitingWrite;
+            switch (r.code) {
+                case 'raise': sortConfirm.note = raiseNote(r.raiseReason, r.command); break;
+                case 'archive': sortConfirm.gone = true; break;
+                case 'busy': sortConfirm.note = { text: strings.history.errBusy }; break;
+                case 'held': sortConfirm.note = { text: this.researchWriteHeldText(r.held!, false).toast }; break;
+                case 'locked': sortConfirm.note = { text: W.locked }; break;
+                case 'full': sortConfirm.note = { text: r.reason || W.fileFull }; break;
+                case 'network': sortConfirm.note = { text: strings.history.storiesBridgeDown }; break;
+                default: sortConfirm.note = { text: r.reason || W.writeFailed };
+            }
+        }
+        this.renderResearchIntakeRow();
+    },
+
+    /**
+     * Spec 123 P2: `POST /settings/run {"confirm": …}` (the computer's setting, no commit): the value of the reply is
+     * kept until the status says it, and put into the status known here, so the dialog of the work on the queue says
+     * it at once. A refused switching on (403 `run.raise`) keeps the switch off with its sentence; an archive's
+     * refusal takes the row away.
+     */
+    async setResearchRunConfirm(confirm: SortConfirm): Promise<void> {
+        const rid = runConfirm.rid;
+        const ctx = this.historyManageContext();
+        const base = ctx?.researchId === rid ? ctx.base : null;
+        if (!base || runConfirm.busy) { this.renderResearchIntakeRow(); return; }
+        runConfirm.busy = true;
+        runConfirm.sending = confirm;
+        delete runConfirm.note;
+        startPend(RUN_CONFIRM_PEND, { redraw: () => this.renderResearchIntakeRow() });
+        this.renderResearchIntakeRow();
+        const r = await postBridgeRunConfirm(base, confirm, ctx!.features);
+        if (runConfirm.rid !== rid) { dropPend(RUN_CONFIRM_PEND); return; }
+        await endPend(RUN_CONFIRM_PEND);
+        delete runConfirm.busy;
+        delete runConfirm.sending;
+        if (r.ok) {
+            const now = r.confirm ?? confirm;
+            runConfirm.want = now;
+            const s = liveSession();
+            if (s?.researchId === rid && s.work) s.work = { ...s.work, confirm: now };
+            this.noteRunConfirm(rid, now);
+        } else {
+            const W = strings.live.waitingWrite;
+            switch (r.code) {
+                case 'raise': runConfirm.note = raiseNote(r.raiseReason, r.command); break;
+                case 'archive': runConfirm.gone = true; break;
+                case 'busy': runConfirm.note = { text: strings.history.errBusy }; break;
+                case 'network': runConfirm.note = { text: strings.history.storiesBridgeDown }; break;
+                default: runConfirm.note = { text: r.reason || W.writeFailed };
+            }
+        }
+        this.renderResearchIntakeRow();
+    },
+
+    /**
+     * Spec 060: "Who decides hypotheses" — only with `hypotheses.decide` and a
+     * value in `/status` (not in an archive nor a research waiting for its
+     * agent: no host there); the choice follows the research's status; without
+     * the bridge at rest with its sentence.
+     */
+    renderResearchHypothesesRow(): void {
+        const host = document.querySelector<HTMLElement>(`#${SETTINGS_ID} #research-hypos-host`);
+        if (!host) return;
+        const rid = hypos.rid;
+        const ctx = this.historyManageContext();
+        const last = ctx?.researchId === rid ? ctx.lastStatus : this.researchStatusOf(rid);
+        const features = ctx?.researchId === rid ? ctx.features : last?.features ?? [];
+        const up = this.researchBridgeUp(rid);
+        const said = up && last ? last.hypothesesDecide : last?.hypothesesDecide ?? lastBridgeStatus(rid)?.hypothesesDecide;
+        if (!features.includes(HYPOTHESES_DECIDE_FEATURE) || !said) {
+            host.innerHTML = '';
+            return;
+        }
+        const r = strings.research;
+        if (hypos.want !== undefined && said === hypos.want) delete hypos.want;
+        const value = hypos.sending ?? hypos.want ?? said;
+        const note = !up ? { text: strings.history.storiesBridgeDown } : hypos.note;
+        // A refusal is said as an alert once (a redraw does not say it again).
+        const alert = !!note && note === hypos.note && !!hypos.note.retry && !hypos.note.said;
+        if (alert) hypos.note!.said = true;
+        const focused = (document.activeElement as HTMLInputElement | null)?.name === 'research-hypos-decide'
+            ? (document.activeElement as HTMLInputElement).value : '';
+        // On its way (6.1): the chosen one dashed with its words after 120 ms, the others locked keeping their focus.
+        const off = !up ? ' disabled' : hypos.busy ? ' aria-disabled="true"' : '';
+        const option = (v: ResearchHypothesesDecide, label: string, ai: boolean): string => {
+            const pend = hypos.busy && v === value;
+            return `
+                <label class="settings-checkbox research-hypos-row"${pend ? pendAttrs(HYPOS_PEND).replace(' aria-disabled="true"', '') : ''}>
+                    <input type="radio" name="research-hypos-decide" value="${v}"${v === value ? ' checked' : ''}${off}>
+                    <span class="settings-text"><span class="settings-name">${esc(label)}${ai
+                        ? ` <span class="research-ai-badge" title="${esc(r.aiCostHint)}" aria-hidden="true">${esc(r.aiBadge)}</span>` : ''}</span>${pend ? pendStatusHtml(HYPOS_PEND) : ''}</span>
+                </label>`;
+        };
+        host.innerHTML = `
+            <fieldset class="research-transcripts research-hypos" id="research-hypos">
+                <legend>${esc(r.hypoDecideTitle)}</legend>
+                ${option('person', r.hypoDecidePerson, false)}
+                ${option('agent', r.hypoDecideAgent, true)}
+                <p class="research-hypos-desc">${esc(r.hypoDecideDesc)}</p>
+                <p class="research-not-retroactive"><span class="research-not-retroactive-icon" aria-hidden="true">i</span><span>${esc(r.hypoDecideNotRetro)}</span></p>
+                ${note ? `<p class="research-stories-note research-hypos-note${'retry' in note && note.retry ? ' is-err' : ''}" id="research-hypos-note"${alert ? ' role="alert"' : ''}><span>${esc(note.text)}</span>${'retry' in note && note.retry
+                    ? ` <button type="button" class="link-button research-hypos-retry" id="research-hypos-retry">${esc(strings.busy.retry)}</button>` : ''}${'link' in note && note.link
+                    ? ` <button type="button" class="link-button" id="research-hypos-note-link">${researchActionLabel(note.link.label, note.link.mark ?? 'none', { size: 12 })}</button>` : ''}</p>` : ''}
+            </fieldset>`;
+        host.querySelectorAll<HTMLInputElement>('input[name="research-hypos-decide"]').forEach(input => {
+            input.addEventListener('change', () => { if (input.checked) void this.setResearchHypothesesDecide(input.value as ResearchHypothesesDecide); });
+            // The choice as it stands taken again (no change): the answer to another choice under the row goes.
+            input.addEventListener('click', () => {
+                if (input.value !== value || !hypos.note || hypos.busy) return;
+                delete hypos.note;
+                this.renderResearchHypothesesRow();
+            });
+            if (focused && input.value === focused) input.focus({ preventScroll: true });
+        });
+        host.querySelector<HTMLButtonElement>('#research-hypos-note-link')?.addEventListener('click', () => hypos.note?.link?.run());
+        host.querySelector<HTMLButtonElement>('#research-hypos-retry')?.addEventListener('click', () => hypos.note?.retry?.());
+    },
+
+    /**
+     * Spec 060: `POST /hypotheses {decide}` — the person at once; the agent the research confirms in its
+     * terminal (the sentence and its link under the row); the choice stays as the research says.
+     */
+    async setResearchHypothesesDecide(decide: ResearchHypothesesDecide): Promise<void> {
+        const rid = hypos.rid;
+        const ctx = this.historyManageContext();
+        const base = ctx?.researchId === rid ? ctx.base : null;
+        if (!base || hypos.busy) { this.renderResearchHypothesesRow(); return; }
+        const r = strings.research;
+        hypos.busy = true;
+        hypos.sending = decide;
+        delete hypos.note;
+        startPend(HYPOS_PEND, { redraw: () => this.renderResearchHypothesesRow() });
+        this.renderResearchHypothesesRow();
+        const scheme = announcedResearchScheme();
+        const res = await postBridgeHypotheses(base, decide, ctx!.features, { tree: rid, ...(scheme ? { scheme } : {}) });
+        if (hypos.rid !== rid) { dropPend(HYPOS_PEND); return; }
+        await endPend(HYPOS_PEND);
+        delete hypos.busy;
+        delete hypos.sending;
+        const retry = (): void => void this.setResearchHypothesesDecide(decide);
+        if (res.ok) {
+            hypos.want = res.decide ?? decide;
+        } else if (res.code === 'link') {
+            const url = res.link;
+            hypos.note = {
+                text: r.hypoDecideConfirm,
+                ...(url ? { link: { label: r.hypoDecideConfirmLink, run: () => this.launchResearchLink(url, 'terminal'), mark: researchUrlMark(url) ?? 'terminal' } } : {}),
+            };
+        } else if (res.code === 'busy') {
+            hypos.note = { text: strings.history.errBusy, retry };
+        } else {
+            hypos.note = { text: res.reason || (res.held ? this.researchWriteHeldText(res.held, false).toast : strings.live.waitingWrite.writeFailed), retry };
+        }
+        this.renderResearchHypothesesRow();
+    },
+
+    /**
+     * Spec 059 §4: "Reading documents" — only with `read.sourceTask` (not in an archive nor a research waiting for
+     * its agent: no host there); the choice follows the research's status (no value said: `ask`); without the
+     * bridge the choices rest, dimmed, with its sentence.
+     */
+    renderResearchReadTaskRow(): void {
+        const host = document.querySelector<HTMLElement>(`#${SETTINGS_ID} #research-readtask-host`);
+        if (!host) return;
+        const rid = readTask.rid;
+        const ctx = this.historyManageContext();
+        const last = (ctx?.researchId === rid ? ctx.lastStatus : this.researchStatusOf(rid)) ?? lastBridgeStatus(rid);
+        const features = ctx?.researchId === rid ? ctx.features : last?.features ?? [];
+        if (!features.includes(READ_SOURCE_TASK_FEATURE)) {
+            host.innerHTML = '';
+            return;
+        }
+        const was = host.querySelector<HTMLDetailsElement>('#research-readtask-group');
+        if (was) readTask.open = was.open;
+        const up = this.researchBridgeUp(rid);
+        const said: ReadTaskSetting = last?.accepts?.read?.sourceTask ?? 'ask';
+        if (readTask.want !== undefined && said === readTask.want) delete readTask.want;
+        const value = readTask.want ?? said;
+        let note: ReadTaskSettingNote | undefined = readTask.busy ? { kind: 'busy', words: pendStatusHtml(READ_TASK_PEND) }
+            : !up ? { kind: 'text', text: strings.history.storiesBridgeDown } : readTask.note;
+        // A refusal is said as an alert once (a redraw does not say it again).
+        if (note && note === readTask.note && note.kind === 'text' && note.retry && !readTask.said) {
+            readTask.said = true;
+            note = { ...note, alert: true };
+        }
+        const focused = (document.activeElement as HTMLInputElement | null)?.name === 'research-read-task'
+            ? (document.activeElement as HTMLInputElement).value : '';
+        host.innerHTML = readTaskSettingHtml({ value, open: !!readTask.open, up, note });
+        host.querySelector<HTMLDetailsElement>('#research-readtask-group')?.addEventListener('toggle', (e) => {
+            readTask.open = (e.currentTarget as HTMLDetailsElement).open;
+        });
+        host.querySelectorAll<HTMLInputElement>('input[name="research-read-task"]').forEach(input => {
+            input.addEventListener('change', () => { if (input.checked) void this.setResearchReadTask(input.value as ReadTaskSetting); });
+            if (focused && input.value === focused) input.focus({ preventScroll: true });
+        });
+        host.querySelector<HTMLButtonElement>('#research-readtask-retry')?.addEventListener('click', () => {
+            if (readTask.retry) void this.setResearchReadTask(readTask.retry);
+        });
+    },
+
+    /** Spec 059 §4: `POST /sourceTask {sourceTask}` — written at once; the choice stays as the research says. */
+    async setResearchReadTask(value: ReadTaskSetting): Promise<void> {
+        const rid = readTask.rid;
+        const ctx = this.historyManageContext();
+        const base = ctx?.researchId === rid ? ctx.base : null;
+        if (!base || readTask.busy) { this.renderResearchReadTaskRow(); return; }
+        readTask.busy = true;
+        readTask.want = value;
+        delete readTask.note;
+        delete readTask.retry;
+        startPend(READ_TASK_PEND, { redraw: () => this.renderResearchReadTaskRow() });
+        this.renderResearchReadTaskRow();
+        const res = await postBridgeReadTask(base, value, ctx!.features, { tree: rid });
+        if (readTask.rid !== rid) { dropPend(READ_TASK_PEND); return; }
+        await endPend(READ_TASK_PEND);
+        delete readTask.busy;
+        if (res.ok) {
+            readTask.want = res.value ?? value;
+            readTask.note = { kind: 'ok' };
+        } else {
+            delete readTask.want;
+            readTask.retry = value;
+            readTask.said = false;
+            readTask.note = {
+                kind: 'text',
+                text: res.code === 'busy' ? strings.history.errBusy
+                    : res.reason || (res.held ? this.researchWriteHeldText(res.held, false).toast : strings.live.waitingWrite.writeFailed),
+                retry: true,
+            };
+        }
+        this.renderResearchReadTaskRow();
+    },
+
+    /**
+     * "Change in the research settings ›" (the reading's footer, spec 059 §1 C/D): the dialog opens with
+     * "Reading documents" open, scrolled into view in the dialog (its own scroll, not the page's) and
+     * highlighted for a moment.
+     */
+    openReadTaskSettings(): void {
+        this.closeActionsMenu();
+        const id = TreeManager.getActiveTreeId();
+        if (!id) return;
+        void this.showResearchTreeSettings(id).then(() => {
+            this.flashResearchSettingsGroup('research-readtask-group', 'input[name="research-read-task"]:checked', () => { readTask.open = true; });
+        });
+    },
+
+    /** A group of the dialog opened, scrolled into view in the dialog (its own scroll, not the page's), highlighted for a moment and focused. */
+    flashResearchSettingsGroup(groupId: string, focusSelector: string, opened: () => void): void {
+        const group = document.querySelector<HTMLDetailsElement>(`#${SETTINGS_ID} #${groupId}`);
+        if (!group) return;
+        group.open = true;
+        opened();
+        let box: HTMLElement | null = group.parentElement;
+        while (box && box.scrollHeight <= box.clientHeight + 1) box = box.parentElement;
+        if (box) box.scrollTop += group.getBoundingClientRect().top - box.getBoundingClientRect().top - 12;
+        group.classList.add('is-flash');
+        window.setTimeout(() => group.classList.remove('is-flash'), READ_TASK_FLASH_MS);
+        group.querySelector<HTMLElement>(focusSelector)?.focus({ preventScroll: true });
+    },
+
+    /**
+     * Spec 105 §4: "Books" — only with `books` and its part said (not in an archive nor a research waiting for its
+     * agent: no host there); the values follow the research's status, also when they change in its terminal, but
+     * never under a number being typed (`force`: a redraw of this group's own write). Without the bridge the controls
+     * rest, dimmed, with its sentence.
+     */
+    renderResearchBooksRow(force = false): void {
+        const host = document.querySelector<HTMLElement>(`#${SETTINGS_ID} #research-books-host`);
+        if (!host) return;
+        const rid = books.rid;
+        const ctx = this.historyManageContext();
+        const last = (ctx?.researchId === rid ? ctx.lastStatus : this.researchStatusOf(rid)) ?? lastBridgeStatus(rid);
+        const features = ctx?.researchId === rid ? ctx.features : last?.features ?? [];
+        if (books.gone || !booksOn({ features, books: last?.books })) {
+            host.innerHTML = '';
+            return;
+        }
+        const active = document.activeElement as HTMLElement | null;
+        if (!force && active?.id === 'research-books-min' && host.contains(active)) {
+            books.stale = true;
+            return;
+        }
+        delete books.stale;
+        const was = host.querySelector<HTMLDetailsElement>('#research-books-group');
+        if (was) books.open = was.open;
+        const up = this.researchBridgeUp(rid);
+        const said = last!.books!.settings;
+        if (books.want && sameBooksSettings(said, books.want)) delete books.want;
+        const settings = books.want ?? said;
+        const note: BooksSettingNote | undefined = books.busy ? { kind: 'busy' }
+            : !up ? { kind: 'text', text: strings.history.storiesBridgeDown } : books.note;
+        const focusId = books.focusId ?? (active && host.contains(active) && BOOKS_FOCUSABLE.includes(active.id) ? active.id : '');
+        const wholeFocus = whole.focus ?? this.wholeFocusOf(active, host);
+        delete whole.focus;
+        host.innerHTML = booksSettingHtml({ settings, open: !!books.open, up, note, invalid: books.invalid ?? null, archives: this.wholeArchiveRows(last!.books!, features ?? []) });
+        this.bindWholeArchives(host);
+        host.querySelector<HTMLDetailsElement>('#research-books-group')?.addEventListener('toggle', (e) => {
+            books.open = (e.currentTarget as HTMLDetailsElement).open;
+        });
+        const min = host.querySelector<HTMLInputElement>('#research-books-min');
+        if (min) {
+            const take = (): void => {
+                const text = min.value.trim();
+                if (!text && !min.validity.badInput) {
+                    // An empty field takes the research's value back.
+                    delete books.invalid;
+                    this.renderResearchBooksRow(true);
+                    return;
+                }
+                const n = booksMinTasksInput(text);
+                if (n === null) {
+                    books.invalid = text;
+                    books.focusId = 'research-books-min';
+                    this.renderResearchBooksRow(true);
+                    delete books.focusId;
+                    return;
+                }
+                delete books.invalid;
+                if (n === settings.minTasks) { this.renderResearchBooksRow(true); return; }
+                void this.setResearchBooks({ minTasks: n }, 'research-books-min');
+            };
+            min.addEventListener('change', take);
+            min.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); take(); } });
+            // A redraw held while typing comes when the field is left.
+            min.addEventListener('blur', () => {
+                window.setTimeout(() => { if (books.stale && document.activeElement?.id !== 'research-books-min') this.renderResearchBooksRow(); }, 0);
+            });
+        }
+        const same = host.querySelector<HTMLInputElement>('#research-books-same');
+        same?.addEventListener('change', () => { void this.setResearchBooks({ sameBook: same.checked ? 'yes' : 'no' }, 'research-books-same'); });
+        host.querySelector<HTMLButtonElement>('#research-books-min-reset')?.addEventListener('click', () => {
+            delete books.invalid;
+            void this.setResearchBooks({ minTasks: 'default' }, 'research-books-min');
+        });
+        host.querySelector<HTMLButtonElement>('#research-books-same-reset')?.addEventListener('click', () => {
+            void this.setResearchBooks({ sameBook: 'default' }, 'research-books-same');
+        });
+        host.querySelector<HTMLButtonElement>('#research-books-retry')?.addEventListener('click', () => {
+            if (books.last) void this.setResearchBooks(books.last, books.focusId ?? 'research-books-min');
+        });
+        if (focusId) {
+            const el = host.querySelector<HTMLElement>(`#${focusId}`) ?? (focusId.endsWith('-reset') ? host.querySelector<HTMLElement>(`#${focusId.replace('-reset', '')}`) : null);
+            if (el && !(el as HTMLInputElement).disabled) el.focus({ preventScroll: true });
+        }
+        if (wholeFocus) {
+            const row = host.querySelector<HTMLElement>(`.research-books-archive[data-archive="${CSS.escape(wholeFocus.host)}"]`);
+            const target = row?.querySelector<HTMLElement>(wholeFocus.sel)
+                ?? row?.querySelector<HTMLElement>('[data-whole][aria-checked="true"]');
+            if (target && !(target as HTMLButtonElement).disabled) target.focus({ preventScroll: true });
+            else if (target) row?.querySelector<HTMLElement>('[data-whole][aria-checked="true"]')?.focus({ preventScroll: true });
+        }
+    },
+
+    /** The control of an archive's row that has the focus, as a selector found again after a redraw. */
+    wholeFocusOf(active: HTMLElement | null, host: HTMLElement): { host: string; sel: string } | undefined {
+        const row = active && host.contains(active) ? active.closest<HTMLElement>('.research-books-archive') : null;
+        const h = row?.dataset.archive;
+        if (!h || !active) return undefined;
+        if (active.dataset.whole) return { host: h, sel: `[data-whole="${active.dataset.whole}"]` };
+        if (active.dataset.wholeAct) return { host: h, sel: `[data-whole-act="${active.dataset.wholeAct}"]` };
+        if (active.classList.contains('waiting-audit__preview-title')) return { host: h, sel: '.waiting-audit__preview-title' };
+        return undefined;
+    },
+
+    /** The rows of "Whole book to download": each archive as the research said it (or a switch's answer until the next status). */
+    wholeArchiveRows(books: LiveBooks, features: readonly string[]): WholeArchiveRow[] {
+        for (const [h, w] of whole.want) {
+            const said = books.archives?.find(x => x.host === h);
+            if (!said || wholeAgrees(said, w.a) || Date.now() - w.at > WHOLE_WANT_MS) whole.want.delete(h);
+        }
+        const fixAllowed = features.includes(BOOKS_FIX_FEATURE) && researchDeviceAllows('waiting-fix');
+        const title = (id: string): string => {
+            const b = books.list.find(x => x.id === id);
+            return b ? bookTitle(b) : '';
+        };
+        return (books.archives ?? []).map(said => {
+            const a = whole.want.get(said.host)?.a ?? said;
+            return {
+                archive: a, busy: whole.busy.has(a.host), note: whole.note.get(a.host) ?? null, fixAllowed,
+                fix: fixAllowed ? whole.fix.get(a.host) ?? null : null, ownDate: a.own ? wholeOwnDate(a.own.at) : '', bookTitle: title,
+            };
+        });
+    },
+
+    /** The archives' controls: the segment (a click or the arrows), Try again, Fix, Cancel, Fix in the preview, Undo; Escape in a preview is Cancel. */
+    bindWholeArchives(host: HTMLElement): void {
+        const box = host.querySelector<HTMLElement>('#research-books-whole');
+        if (!box) return;
+        const rowOf = (t: HTMLElement): string => t.closest<HTMLElement>('.research-books-archive')?.dataset.archive ?? '';
+        box.addEventListener('click', (e) => {
+            const t = (e.target as HTMLElement).closest<HTMLElement>('[data-whole], [data-whole-act]');
+            const h = t ? rowOf(t) : '';
+            if (!t || !h || (t as HTMLButtonElement).disabled) return;
+            if (t.dataset.whole) {
+                if (t.getAttribute('aria-checked') !== 'true') void this.setWholeArchive(h, wholeHaveOf(t.dataset.whole as WholeChoice));
+                return;
+            }
+            switch (t.dataset.wholeAct) {
+                case 'retry': { const w = whole.last.get(h); if (w !== undefined) void this.setWholeArchive(h, w); break; }
+                case 'fix': void this.openWholeFix(h); break;
+                case 'cancel': this.cancelWholeFix(h); break;
+                case 'apply': void this.applyWholeFix(h); break;
+                case 'undo': void this.undoWholeFix(h); break;
+            }
+        });
+        box.addEventListener('keydown', (e) => {
+            const t = e.target as HTMLElement;
+            const h = rowOf(t);
+            if (!h) return;
+            if (e.key === 'Escape' && t.closest('.research-books-whole-preview') && whole.fix.get(h)?.phase !== 'busy') {
+                // The preview closes, not the dialog.
+                e.preventDefault();
+                e.stopPropagation();
+                this.cancelWholeFix(h);
+                return;
+            }
+            if (!t.dataset.whole) return;
+            const step = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
+            if (!step) return;
+            e.preventDefault();
+            const opts = [...t.parentElement!.querySelectorAll<HTMLButtonElement>('[data-whole]')];
+            const next = opts[(opts.indexOf(t as HTMLButtonElement) + step + opts.length) % opts.length];
+            if (!next || next.disabled) return;
+            whole.focus = { host: h, sel: `[data-whole="${next.dataset.whole}"]` };
+            void this.setWholeArchive(h, wholeHaveOf(next.dataset.whole as WholeChoice));
+        });
+    },
+
+    /** Why a write of an archive's whole book did not go, said (an archive tree: the group goes). */
+    wholeRefusalText(res: WholeWriteRefusal): string {
+        const W = strings.live.waitingWrite;
+        const T = strings.treeSettings;
+        switch (res.code) {
+            case 'gone': return T.whole.gone;
+            case 'none': return T.whole.none;
+            case 'changed': return T.whole.changed;
+            case 'busy': return T.booksBusyErr;
+            case 'locked': return W.locked;
+            case 'held': return res.reason || this.researchWriteHeldText(res.held!, false).toast;
+            case 'full': return res.reason || W.fileFull;
+            case 'network': return strings.history.storiesBridgeDown;
+            default: return res.reason || W.writeFailed;
+        }
+    },
+
+    /** The research's status asked again after a write (the dialog redraws from it). */
+    wholeStatusSoon(base: string): void {
+        void this.askResearchBridge(whole.rid, BRIDGE_ANSWER_MS, base);
+    },
+
+    /**
+     * The person's word on an archive's whole book (spec 105 K6.2, `POST /books/whole`): only from this segment,
+     * the person's click; it applies to every book of the archive on this computer. The answer's archive is shown
+     * until the next status, and "N tasks say the other way" with Fix comes with it.
+     */
+    async setWholeArchive(h: string, have: WholeHave): Promise<void> {
+        const rid = whole.rid;
+        const ctx = this.historyManageContext();
+        const base = ctx?.researchId === rid ? ctx.base : null;
+        if (!base || whole.busy.has(h)) return;
+        whole.busy.add(h);
+        whole.last.set(h, have);
+        whole.note.delete(h);
+        whole.fix.delete(h);
+        whole.focus ??= { host: h, sel: `[data-whole="${have === 'default' ? 'default' : have ? 'yes' : 'no'}"]` };
+        const focus = whole.focus;
+        this.renderResearchBooksRow(true);
+        const res = await postBridgeBooksWhole(base, h, have, ctx!.features);
+        if (whole.rid !== rid) return;
+        whole.busy.delete(h);
+        if (res.ok) {
+            if (res.archive) {
+                // The answer's archive carries no counts (the research says `fix` beside it): its fix, the undoable as known.
+                const known = whole.want.get(h)?.a ?? this.historyManageContext()?.lastStatus?.books?.archives?.find(x => x.host === h);
+                wantWhole(h, { ...res.archive, fix: res.fix, undoable: known?.undoable ?? res.archive.undoable });
+            }
+            whole.note.set(h, { text: strings.treeSettings.whole.ok, ok: true });
+            this.wholeStatusSoon(base);
+        } else if (res.code === 'archive') {
+            books.gone = true;
+        } else {
+            whole.note.set(h, { text: this.wholeRefusalText(res), retry: res.code === 'busy' || res.code === 'network' });
+        }
+        whole.focus = focus;
+        this.renderResearchBooksRow(true);
+    },
+
+    /** Fix the archive's tasks (spec 105 K6.4): the research's preview read (nothing written), shown in the row. */
+    async openWholeFix(h: string): Promise<void> {
+        const rid = whole.rid;
+        const ctx = this.historyManageContext();
+        const base = ctx?.researchId === rid ? ctx.base : null;
+        // Not while the archive's word is being written: its answer would take the preview's place (1201 N3).
+        if (!base || whole.fix.has(h) || whole.busy.has(h)) return;
+        whole.note.delete(h);
+        whole.fix.set(h, { phase: 'loading' });
+        this.renderResearchBooksRow(true);
+        await this.readWholeFix(h, base, ctx!.features);
+    },
+
+    /** The preview read (again): shown and its title focused; nothing to fix: said; refused: said under the row. */
+    async readWholeFix(h: string, base: string, features: readonly string[] | null | undefined, error?: string): Promise<void> {
+        const rid = whole.rid;
+        const res = await postBridgeBooksFixPreview(base, h, features);
+        if (whole.rid !== rid || !whole.fix.has(h)) return;
+        if (res.ok && (res.preview.changes.length > 0 || res.preview.left.length > 0)) {
+            whole.fix.set(h, { phase: 'preview', preview: res.preview, ...(error ? { error } : {}) });
+            whole.focus = { host: h, sel: '.waiting-audit__preview-title' };
+        } else {
+            whole.fix.delete(h);
+            whole.note.set(h, { text: res.ok ? strings.treeSettings.whole.none : this.wholeRefusalText(res) });
+            whole.focus = { host: h, sel: '[data-whole-act="fix"]' };
+            if (res.ok || res.code === 'none' || res.code === 'gone') this.wholeStatusSoon(base);
+            if (!res.ok && res.code === 'archive') books.gone = true;
+        }
+        this.renderResearchBooksRow(true);
+    },
+
+    /** Cancel (or Escape): the preview closes, the focus back on Fix. */
+    cancelWholeFix(h: string): void {
+        const st = whole.fix.get(h);
+        if (!st || st.phase === 'busy') return;
+        whole.fix.delete(h);
+        whole.focus = { host: h, sel: '[data-whole-act="fix"]' };
+        this.renderResearchBooksRow(true);
+    },
+
+    /**
+     * Fix in the preview (the person's confirmation, one operation): `{do: apply, stamp}` as the preview gave it.
+     * Written: the row says how many, Undo stands beside it; changed meanwhile: the preview read again and said so.
+     */
+    async applyWholeFix(h: string): Promise<void> {
+        const rid = whole.rid;
+        const ctx = this.historyManageContext();
+        const base = ctx?.researchId === rid ? ctx.base : null;
+        const st = whole.fix.get(h);
+        if (!base || !st || st.phase !== 'preview' || st.preview.changes.length === 0) return;
+        whole.fix.set(h, { phase: 'busy', preview: st.preview });
+        whole.focus = { host: h, sel: '[data-whole-act="apply"]' };
+        this.renderResearchBooksRow(true);
+        const res = await postBridgeBooksFixApply(base, h, st.preview.stamp, ctx!.features);
+        if (whole.rid !== rid) return;
+        if (res.ok) {
+            whole.fix.delete(h);
+            const a = whole.want.get(h)?.a ?? this.historyManageContext()?.lastStatus?.books?.archives?.find(x => x.host === h);
+            const n = res.done.length || st.preview.changes.length;
+            if (a) {
+                wantWhole(h, { ...a, fix: Math.max(0, a.fix - n), undoable: a.undoable + n });
+            }
+            whole.note.set(h, { text: strings.treeSettings.whole.fixed(n), ok: true });
+            whole.focus = { host: h, sel: '[data-whole-act="undo"]' };
+            this.wholeStatusSoon(base);
+            this.renderResearchBooksRow(true);
+            return;
+        }
+        if (res.code === 'changed') {
+            // The tasks changed since the preview: it is read again, and the row says why.
+            whole.fix.set(h, { phase: 'loading' });
+            this.renderResearchBooksRow(true);
+            await this.readWholeFix(h, base, ctx!.features, strings.treeSettings.whole.changed);
+            return;
+        }
+        if (res.code === 'none' || res.code === 'gone' || res.code === 'archive') {
+            whole.fix.delete(h);
+            whole.note.set(h, { text: this.wholeRefusalText(res) });
+            if (res.code === 'archive') books.gone = true;
+            this.wholeStatusSoon(base);
+        } else {
+            whole.fix.set(h, { phase: 'preview', preview: st.preview, error: this.wholeRefusalText(res) });
+        }
+        this.renderResearchBooksRow(true);
+    },
+
+    /** Undo the fix (`{do: undo}`): the tasks set right before as they were; those changed since stay, said so. */
+    async undoWholeFix(h: string): Promise<void> {
+        const rid = whole.rid;
+        const ctx = this.historyManageContext();
+        const base = ctx?.researchId === rid ? ctx.base : null;
+        if (!base || whole.busy.has(h)) return;
+        whole.busy.add(h);
+        whole.note.delete(h);
+        this.renderResearchBooksRow(true);
+        const res = await postBridgeBooksFixUndo(base, h, ctx!.features);
+        if (whole.rid !== rid) return;
+        whole.busy.delete(h);
+        const W = strings.treeSettings.whole;
+        if (res.ok) {
+            const a = whole.want.get(h)?.a ?? this.historyManageContext()?.lastStatus?.books?.archives?.find(x => x.host === h);
+            if (a) {
+                wantWhole(h, { ...a, fix: a.fix + res.undone.length, undoable: Math.max(0, a.undoable - res.undone.length - res.changed.length) });
+            }
+            whole.note.set(h, { text: res.changed.length > 0 ? `${W.undone} ${W.undoChanged(res.changed.length)}` : W.undone, ok: true });
+            whole.focus = { host: h, sel: '[data-whole-act="fix"]' };
+            this.wholeStatusSoon(base);
+        } else {
+            if (res.code === 'archive') books.gone = true;
+            whole.note.set(h, { text: this.wholeRefusalText(res), retry: false });
+            whole.focus = { host: h, sel: '[data-whole-act="undo"]' };
+        }
+        this.renderResearchBooksRow(true);
+    },
+
+    /** Spec 105 §4: `POST /books` — written at once; the values stay as the research says. */
+    async setResearchBooks(body: BooksSettingBody, from: string): Promise<void> {
+        const rid = books.rid;
+        const ctx = this.historyManageContext();
+        const base = ctx?.researchId === rid ? ctx.base : null;
+        if (!base || books.busy) { this.renderResearchBooksRow(true); return; }
+        const status = ctx!.lastStatus?.books?.settings;
+        books.busy = true;
+        books.last = body;
+        if (status) books.want = booksSettingsAsked(books.want ?? status, body);
+        delete books.note;
+        this.renderResearchBooksRow(true);
+        const res = await postBridgeBooks(base, body, ctx!.features);
+        if (books.rid !== rid) return;
+        delete books.busy;
+        if (res.ok) {
+            if (res.settings) books.want = res.settings;
+            books.note = { kind: 'ok' };
+        } else {
+            delete books.want;
+            const W = strings.live.waitingWrite;
+            switch (res.code) {
+                case 'archive': books.gone = true; break;
+                case 'busy': books.note = { kind: 'text', text: strings.treeSettings.booksBusyErr, retry: true }; break;
+                case 'invalid': books.note = { kind: 'text', text: strings.treeSettings.minTasksInvalid }; break;
+                case 'locked': books.note = { kind: 'text', text: W.locked }; break;
+                case 'held': books.note = { kind: 'text', text: res.reason || this.researchWriteHeldText(res.held!, false).toast }; break;
+                case 'full': books.note = { kind: 'text', text: res.reason || W.fileFull }; break;
+                default: books.note = { kind: 'text', text: res.reason || W.writeFailed };
+            }
+        }
+        books.focusId = from;
+        this.renderResearchBooksRow(true);
+        delete books.focusId;
     },
 
     /** Save the choice at once (it goes with the next send). */
@@ -505,7 +1899,7 @@ export const researchTreeSettingsMethods = uiModule({
      */
     maybeAskResearchSendMode(treeId: TreeId): void {
         const link = TreeManager.getTreeMetadata(treeId)?.research;
-        if (!link || link.copy || !onComputer() || DataManager.getCurrentTreeId() !== treeId || DataManager.isReadOnly()) return;
+        if (!link || link.copy || !researchHere() || DataManager.getCurrentTreeId() !== treeId || DataManager.isReadOnly()) return;
         if (researchAutoState(treeId).modeAsked || askLater.has(treeId) || document.getElementById(ASK_ID)) return;
         if (document.querySelector('.modal-overlay.active, #research-changes-panel, .actions-menu-dropdown.active, #actions-menu-dropdown.active')
             || this.isFollowingActiveResearch()) return;

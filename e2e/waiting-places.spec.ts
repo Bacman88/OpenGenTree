@@ -95,7 +95,7 @@ async function setGeos(page: Page): Promise<void> {
         S.DataManager.getData().places = {
             lhota: { lat: 49.6, lon: 15.4, label: 'Lhota' },
             lhotinek: { lat: 49.63, lon: 15.46, label: 'Lhotínek' },
-            lhotov: { lat: 49.57, lon: 15.36, label: 'Lhotov', origin: 'hand' },
+            lhotov: { lat: 49.57, lon: 15.36, label: 'Lhotov, Lhotov District, Czechia', origin: 'hand' },
             jinov: { lat: 50.3, lon: 16.9, label: 'Jinov' },
         };
         S.TreeRenderer.render();
@@ -105,8 +105,9 @@ async function setGeos(page: Page): Promise<void> {
 }
 
 /** The research tree, its bridge announcing `features`, its questions read. */
-async function research(page: Page, features: string[] = ALL): Promise<FakeBridge> {
-    const b = await fakeBridge(page, { features, treeGed: GED, places: fakePlaces({ reply: placesReply() }), waiting: questions() });
+/** `strom`: the research's version (from 1.26.0-beta.7 it takes Don't know for a conflict and a form too). */
+async function research(page: Page, features: string[] = ALL, waiting = questions(), strom = '1.26.0-beta.7'): Promise<FakeBridge> {
+    const b = await fakeBridge(page, { features, treeGed: GED, places: fakePlaces({ reply: placesReply() }), waiting, strom });
     await openResearch(page, { ged: GED });
     await poll(page);
     await setGeos(page);
@@ -120,6 +121,8 @@ const toast = (page: Page): Locator => page.locator('.toast');
 const openWin = async (page: Page, place?: string): Promise<void> => {
     await page.evaluate((p) => window.Strom.UI.showWaitingPlaces(p), place);
     await expect(win(page)).toBeVisible();
+    // The window reads the research's status as it opens and draws its cards again then: a card found before that is gone.
+    await expect(win(page)).toHaveAttribute('data-status', 'read');
 };
 
 /** Nothing wider than the screen: the window's content, the page and every visible element of the cards. */
@@ -201,14 +204,19 @@ test.describe('questions about places in Awaiting action', () => {
     });
 
     test('a conflict: Keep; a written place: Yes; a suggestion: Don\'t know — each with its toast', async ({ page }) => {
+        // The 3 s each toast with its Undo stands to be read run on Playwright's clock (it ticks as ever).
+        await page.clock.install();
         const b = await research(page);
         await openWin(page);
 
         // Lhotov placed by hand, Jinov from the research: each says who gave its location now.
         await expect(cardOf(page, 'L0020').locator('.waiting-place-cand.is-current')).toContainText('Now: Lhotov');
-        await expect(cardOf(page, 'L0020').locator('.waiting-place-cand.is-current .waiting-place-cand-where')).toHaveText('Placed by hand');
+        // Where it is now and how far from the suggestion: the geocoder's name without the place's own, else the coordinates.
+        await expect(cardOf(page, 'L0020').locator('.waiting-place-cand.is-current .waiting-place-cand-where'))
+            .toHaveText(['Lhotov District, Czechia · 48 km from the suggestion', 'Placed by hand']);
         const j = cardOf(page, 'L0021');
-        await expect(j.locator('.waiting-place-cand.is-current .waiting-place-cand-where')).toHaveText('From the research');
+        await expect(j.locator('.waiting-place-cand.is-current .waiting-place-cand-where'))
+            .toHaveText(['50.3100, 16.9100 · 125 km from the suggestion', 'From the research']);
         await expect(j.locator('.waiting-place-cand[data-cand="c1"] .waiting-place-cand-name')).toHaveText('Suggested: Jinov');
         await expect(j.locator('.waiting-place-pick')).toHaveCount(0);
         await expect(j.locator('.waiting-place-choice')).toHaveText(['Move to Jinov (Jinov District)', 'Keep', 'Don’t know']);
@@ -223,13 +231,23 @@ test.describe('questions about places in Awaiting action', () => {
         await expect(f.locator('.waiting-place-choice')).toHaveText(['Yes', 'No', 'Don’t know']);
         await f.getByRole('button', { name: 'Yes' }).click();
         await expect.poll(() => b.places!.answers.at(-1)).toEqual({ place: 'L0030', take: 'yes' });
+        await page.clock.runFor(3000);   // the toast before it stands its 3 s
         await expect(toast(page)).toContainText('Entry changed to “Lhota, house 16” (1 fact).');
 
         await cardOf(page, 'L0013').getByRole('button', { name: 'Don’t know' }).click();
         await expect.poll(() => b.places!.answers.at(-1)).toEqual({ place: 'L0013', take: 'unknown' });
+        await page.clock.runFor(3000);
         await expect(toast(page)).toContainText('Noted: not known. The place stays off the map.');
         await expect.poll(() => cards(page)).toEqual(['L0012', 'L0020']);
         expect(b.places!.answers).toHaveLength(3);
+    });
+
+    test('an older research (before 1.26.0-beta.7): no Don\'t know for a conflict and a written place, a suggestion keeps it', async ({ page }) => {
+        await research(page, ALL, questions(), '1.26.0-beta.6');
+        await openWin(page);
+        await expect(cardOf(page, 'L0021').locator('.waiting-place-choice')).toHaveText(['Move to Jinov (Jinov District)', 'Keep']);
+        await expect(cardOf(page, 'L0030').locator('.waiting-place-choice')).toHaveText(['Yes', 'No']);
+        await expect(cardOf(page, 'L0013').locator('.waiting-place-choice')).toHaveText(['None of them', 'Don’t know']);
     });
 
     test('Accept all suggested: the preview with the research\'s counts, one step, one toast, one Undo; a hand-placed conflict stays out', async ({ page }) => {
@@ -261,6 +279,38 @@ test.describe('questions about places in Awaiting action', () => {
         await expect.poll(() => b.places!.undos).toEqual([{ undo: 'U1' }]);
         await expect.poll(() => cards(page)).toHaveLength(5);
         await expect(win(page).locator('.waiting-places-accept')).toHaveText('Accept all suggested (3)');
+    });
+
+    test('It is A and Accept n say Sending… on the button clicked until the research answers; the others stay locked, a second click sends nothing', async ({ page }) => {
+        const b = await research(page);
+        await openWin(page);
+        let release!: () => void;
+        let held = new Promise<void>(r => { release = r; });
+        await page.route(url => url.pathname.endsWith('/places/answer'), async route => {
+            const body = route.request().postDataJSON() as { dry?: boolean } | null;
+            if (route.request().method() === 'POST' && !body?.dry) await held;
+            await route.fallback();
+        });
+        const pick = cardOf(page, 'L0012').locator('.waiting-place-pick').first();
+        await pick.click();
+        await expect(pick).toHaveAttribute('data-busy', 'busy');
+        await expect(pick).toContainText('Sending…');
+        await expect(cardOf(page, 'L0013').locator('.waiting-place-pick').first()).toBeDisabled();
+        await pick.click({ force: true });
+        release();
+        await expect.poll(() => cards(page)).toEqual(['L0013', 'L0020', 'L0021', 'L0030']);
+        expect(b.places!.answers.filter(a => !(a as { dry?: boolean }).dry)).toHaveLength(1);
+
+        held = new Promise<void>(r => { release = r; });
+        await win(page).locator('.waiting-places-keep').click();
+        const go = win(page).locator('.waiting-places-go');
+        await go.click();
+        await expect(go).toHaveAttribute('data-busy', 'busy');
+        await expect(go).toContainText('Sending…');
+        await go.click({ force: true });
+        release();
+        await expect(win(page).locator('.waiting-places-preview')).toHaveCount(0);
+        expect(b.places!.answers.filter(a => !(a as { dry?: boolean }).dry)).toHaveLength(2);
     });
 
     test('By area: the chip previews only its area\'s suggestions and accepts only them; Escape closes the preview first', async ({ page }) => {
@@ -375,6 +425,42 @@ test.describe('questions about places in Awaiting action', () => {
         await expect(cardOf(page, 'L0012')).not.toHaveClass(/is-focus/);
     });
 });
+
+/**
+ * A conflict's small map shows its two points, not every place of the family
+ * (Jinov, 120 km off, is no dot at Lhotov's); the location now and a
+ * suggestion on the same spot stand side by side, both in the map.
+ */
+for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+    test(`${size.width}: a conflict's small map is its two points, both seen, the location now never under the letter`, async ({ page }) => {
+        await page.setViewportSize(size);
+        const same = questions().map(q => q.id === 'L0021'
+            ? { ...q, candidates: [{ id: 'c1', name: 'Jinov', district: 'Jinov District', country: 'Czechia', lat: 50.31, lon: 16.91 }] } : q);
+        await research(page, ALL, same);
+        await openWin(page);
+        const pins = async (id: string) => cardOf(page, id).locator('.waiting-place-map').evaluate((map) => {
+            const box = map.getBoundingClientRect();
+            const at = [...map.querySelectorAll<HTMLElement>('.place-mini-pin')].map(p => {
+                const r = p.getBoundingClientRect();
+                return { cand: p.dataset.cand, x: r.left + r.width / 2, y: r.top + r.height / 2, inside: r.left >= box.left - 0.5 && r.right <= box.right + 0.5 && r.top >= box.top - 0.5 && r.bottom <= box.bottom + 0.5 };
+            });
+            const dots = [...map.querySelectorAll<HTMLElement>('.place-mini-dot')].map(d => d.title);
+            return { at, dots, apart: at.length === 2 ? Math.hypot(at[0]!.x - at[1]!.x, at[0]!.y - at[1]!.y) : 0 };
+        });
+        const l = cardOf(page, 'L0020');
+        await l.scrollIntoViewIfNeeded();
+        await expect.poll(async () => (await pins('L0020')).at.map(p => [p.cand, p.inside])).toEqual([['now', true], ['c1', true]]);
+        const lhotov = await pins('L0020');
+        expect(lhotov.dots).not.toContain('Jinov');
+        expect(lhotov.apart).toBeGreaterThan(22);
+        const j = cardOf(page, 'L0021');
+        await j.scrollIntoViewIfNeeded();
+        await expect(j.locator('.waiting-place-now-where')).toHaveText('50.3100, 16.9100 · Less than 1 km from the suggestion');
+        await expect.poll(async () => (await pins('L0021')).at.map(p => [p.cand, p.inside])).toEqual([['now', true], ['c1', true]]);
+        expect((await pins('L0021')).apart).toBeGreaterThanOrEqual(22);
+        await noSideScroll(page);
+    });
+}
 
 /** A phone upright: the map above the candidates; sideways: behind Show on the map. Nothing wider than the screen, 44 px targets. */
 for (const size of [{ width: 390, height: 844 }, { width: 844, height: 390 }]) {

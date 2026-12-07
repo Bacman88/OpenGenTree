@@ -1,7 +1,7 @@
 import { test, expect, Page } from '@playwright/test';
 import { card } from './helpers.js';
 import {
-    BRIDGE, BRIDGE2, UUID, HEAD, NEW_HEAD, block, dot, editJan, fakeBridge, links, openResearch, openResearchMenu, poll, researchGed, FakeBridge, acceptLoad,
+    BRIDGE, BRIDGE2, UUID, HEAD, NEW_HEAD, block, dot, editJan, fakeBridge, links, openResearch, openResearchMenu, pauseClock, poll, pollUntilStuck, researchGed, FakeBridge, acceptLoad,
 } from './research-bridge.js';
 
 /**
@@ -14,6 +14,17 @@ import {
  */
 
 const QUIET = 120_000;
+/** A clock start for the cases that read a time of day (never near midnight, where the time gets a date). */
+const MIDDAY = new Date('2026-11-13T10:30:00Z');
+/**
+ * "Changes will be sent at …" for an edit made in the first minute after MIDDAY: the quiet time
+ * after it, as the page's clock shows a time of the same day (its own time zone and language).
+ */
+async function sentAt(page: Page): Promise<RegExp> {
+    const times = await page.evaluate(([start, quiet]) => [0, 60_000].map(d =>
+        new Intl.DateTimeFormat('en', { hour: '2-digit', minute: '2-digit' }).format(new Date(start + quiet + d))), [MIDDAY.getTime(), QUIET]);
+    return new RegExp(`^Changes will be sent at (${times.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})$`);
+}
 const WRITE = { status: 200, body: { ok: true, inbox: false, changes: 6, applied: 6, input: 'I0042' } };
 
 /** The research writes at once and makes a new version (with `extra` lines on Jan, e.g. a conflict). */
@@ -27,9 +38,13 @@ function writesAtOnce(bridge: FakeBridge, extra: string[] = []): void {
     };
 }
 
-/** A research tree that sends by itself (the default), its bridge running. */
-async function autoTree(page: Page, init: Partial<FakeBridge> = {}): Promise<FakeBridge> {
-    await page.clock.install();
+/**
+ * A research tree that sends by itself (the default), its bridge running.
+ * `at`: the clock starts there (a case that reads a time of day: never "now", which may be just
+ * before midnight); otherwise at the real time.
+ */
+async function autoTree(page: Page, init: Partial<FakeBridge> = {}, at?: Date): Promise<FakeBridge> {
+    await page.clock.install(at ? { time: at } : undefined);
     await openResearch(page, { auto: true });
     const bridge = await fakeBridge(page, { accepts: { mode: 'research', sync: { auto: 'write' }, sources: true, verified: true, media: null }, ...init });
     // The first start's note is not what these tests are about.
@@ -94,6 +109,27 @@ test.describe('sending by itself', () => {
         expect(bridge.posts).toHaveLength(1);
     });
 
+    test('two sends asked at the same moment while the window holds the research\'s lock: one POST, the other finds it going', async ({ page }) => {
+        const bridge = await autoTree(page);
+        writesAtOnce(bridge);
+        await editJan(page);
+        // Asked while this window holds the research's lock (as its quiet load after a send does), both go past
+        // the lock, wait on the same question to the bridge and go on in one turn: only one may post.
+        await page.evaluate(async () => {
+            const ui = window.Strom.UI as unknown as {
+                postResearchSend(id: string, o: { auto: boolean }): Promise<void>;
+                researchWindowLock(id: string, ifAvailable: boolean, fn: () => Promise<void>): Promise<boolean>;
+            };
+            const id = window.Strom.TreeManager.getActiveTreeId()!;
+            await ui.researchWindowLock(id, false, async () => {
+                await Promise.all([ui.postResearchSend(id, { auto: true }), ui.postResearchSend(id, { auto: true })]);
+            });
+        });
+        await expect.poll(() => bridge.posts.length).toBe(1);
+        await page.clock.fastForward(QUIET + 1000);
+        expect(bridge.posts).toHaveLength(1);
+    });
+
     test('switching trees and leaving the page send at once', { tag: '@smoke' }, async ({ page }) => {
         const bridge = await autoTree(page);
         writesAtOnce(bridge);
@@ -109,6 +145,48 @@ test.describe('sending by itself', () => {
         await hide(page);
         await expect.poll(() => bridge.posts.length).toBe(2);
         expect(bridge.posts[1]).toContain('2 PLAC Kolín');
+    });
+
+    test('switching back to the research tree: nothing goes while it is read, then that tree with its own people (1115)', async ({ page }) => {
+        const bridge = await autoTree(page);
+        writesAtOnce(bridge);
+        const linked = await treeId(page);
+        await editJan(page);
+        const other = await page.evaluate(() => window.Strom.DataManager.importAsNewTree({ version: 11, persons: {
+            d1: { id: 'd1', firstName: 'Ukazek', lastName: 'Vzorovy', gender: 'male', partnerships: [], parentIds: [], childIds: [] },
+        }, partnerships: {} } as never, 'Example'));
+        await page.evaluate((id) => window.Strom.UI.switchToTree(id), other);
+        await expect.poll(() => bridge.posts.length).toBe(1);
+        // Reading the research tree is held until the test lets it go.
+        await page.evaluate((id) => {
+            const w = window as unknown as { __reading?: boolean; __open?: () => void; __switching?: Promise<void> };
+            const tm = window.Strom.TreeManager;
+            const read = tm.getTreeData.bind(tm);
+            const gate = new Promise<void>(resolve => { w.__open = resolve; });
+            tm.getTreeData = async (t: string) => {
+                if (t === id) { w.__reading = true; await gate; }
+                return read(t as never);
+            };
+            w.__switching = window.Strom.UI.switchToTree(id);
+        }, linked);
+        await expect.poll(() => page.evaluate(() => !!(window as unknown as { __reading?: boolean }).__reading)).toBe(true);
+        // An answer of the bridge and the page left while it is read: nothing goes.
+        await poll(page);
+        await page.evaluate(() => window.Strom.UI.researchAutoLeave());
+        expect(bridge.posts).toHaveLength(1);
+        await page.evaluate(() => {
+            const w = window as unknown as { __open: () => void; __switching: Promise<void> };
+            w.__open();
+            return w.__switching;
+        });
+        await expect(card(page, 'Jan')).toBeVisible();
+        // Read: the tree's own edit goes, with its own people.
+        await editJan(page, 'Kolín');
+        await page.evaluate(() => window.Strom.UI.researchAutoLeave());
+        await expect.poll(() => bridge.posts.length).toBe(2);
+        expect(bridge.posts[1]).toContain(`1 _STROM_APP_TREE ${linked}`);
+        expect(bridge.posts[1]).toContain('2 PLAC Kolín');
+        for (const post of bridge.posts) expect(post).not.toContain('Vzorovy');
     });
 
     test('the bridge not running: nothing fetched or opened; "not running" only after the quiet time; sent when it is back', async ({ page }) => {
@@ -281,9 +359,9 @@ test('a window narrower than the toolbar\'s mark (1100 px): a new conflict is to
 });
 
 test('waiting for the quiet time: the mark and the block say when the changes go', async ({ page }) => {
-    await autoTree(page);
+    await autoTree(page, {}, MIDDAY);
     await editJan(page);
-    await expect(mark(page)).toHaveAttribute('title', /^Changes will be sent at \d{1,2}:\d{2}/);
+    await expect(mark(page)).toHaveAttribute('title', await sentAt(page));
     await openResearchMenu(page);
     await expect(block(page)).toHaveAttribute('data-state', 'autoWaiting');
     await expect(block(page)).toContainText(/sent at \d{1,2}:\d{2}/);
@@ -863,8 +941,10 @@ test('a send taken back before this page knew (not its last write) is shown with
 test('the rc.22 round: a stuck bridge says it does not respond (B5), an old address that it turned down (B4), both in the pill', async ({ page }) => {
     const bridge = await autoTree(page);
     bridge.statusHang = true;
-    void page.evaluate(() => window.Strom.UI.pollResearchBridge());
-    await page.clock.fastForward(4000);
+    // Three asks in a row without an answer (one slow answer is no "not responding", 1104).
+    await pollUntilStuck(page, async (i) => {
+        if (i < 3) await expect(pill(page)).not.toContainText("The research doesn't respond");
+    });
     await expect(pill(page)).toContainText("The research doesn't respond");
     await openResearchMenu(page);
     await expect(block(page)).toContainText('strom live stop');
@@ -1073,8 +1153,10 @@ test('V-E: the conflict decided in the research (its record: none open) — no "
 test('the rc.23 round: beside an open conflict, a stuck bridge, a refused address and a stopped one are each said (A1); a send by hand then never the old way (A2)', async ({ page }) => {
     const bridge = await conflictLeft(page);
     bridge.statusHang = true;
-    void page.evaluate(() => window.Strom.UI.pollResearchBridge());
-    await page.clock.fastForward(4000);
+    // Three asks in a row without an answer (one slow answer is no "not responding", 1104).
+    await pollUntilStuck(page, async (i) => {
+        if (i < 3) await expect(pill(page)).not.toContainText("The research doesn't respond");
+    });
     await expect(pill(page)).toContainText("The research doesn't respond");
     await openResearchMenu(page);
     await expect(block(page)).toContainText('strom live stop');
@@ -1085,6 +1167,8 @@ test('the rc.23 round: beside an open conflict, a stuck bridge, a refused addres
     await page.clock.fastForward(4000);
     await expect(page.locator('.toast', { hasText: "doesn't respond" }).getByRole('button', { name: 'Try again' })).toBeVisible();
     await expect(page.locator('.modal-overlay.active')).toHaveCount(0);
+    // The send's ask of the stuck bridge is still on its way: it ends at its own limit (one ask at a time).
+    await page.clock.fastForward(16_000);
     bridge.statusHang = false;
     bridge.statusCode = 404;
     await poll(page);
@@ -1301,7 +1385,7 @@ test.describe('the toolbar', () => {
         bridge.syncDelayMs = 1500;
         await editJan(page);
         void page.evaluate(() => window.Strom.UI.researchAutoLeave()).catch(() => undefined);
-        const spinner = mark(page).locator('.research-sync-spinner');
+        const spinner = mark(page).locator('.busy-spin');
         await expect(spinner).toBeVisible();
         expect(await spinner.evaluate(el => getComputedStyle(el).animationName)).toBe('none');
     });
@@ -1640,6 +1724,10 @@ test.describe('the research as an archive', () => {
         const where = page.locator('#research-tree-settings-modal #research-mode-where');
         await page.evaluate(() => window.Strom.UI.researchActionTreeSettings());
         await expect(where).toHaveText('The research is switched to a Strom archive in the research: Settings → “Research, or only a Strom archive”. Open the research, opens in the research');
+        // From the click on, the page's time moves only by the steps below: the open's working look comes 120 ms
+        // after the click, on the button drawn again if it is there by then (else in a toast); a busy machine
+        // reopening the dialog later would find the state gone to the toast.
+        await pauseClock(page);
         await where.locator('#research-mode-where-open').click();
         await expect(page.locator('#research-tree-settings-modal')).toHaveCount(0);
         expect(await links(page)).toEqual([`strom-research://open?tree=${UUID}`]);
@@ -1647,6 +1735,13 @@ test.describe('the research as an archive', () => {
         await poll(page);
         await page.evaluate(() => window.Strom.UI.researchActionTreeSettings());
         await expect(where).toHaveText('The Strom archive is switched to research in the research, with the first item of its menu: “Switch research on”. Open the research, opens in the research');
+        // A person's next step, not the second click of a double click (the same link within 400 ms hands nothing over).
+        // The button drawn again shows the first open's "Opening the research…" until its 10 s limit (no proof
+        // comes from this bridge): the limit passes on the page's clock.
+        await page.clock.runFor(150);
+        await expect(where.locator('#research-mode-where-open')).toHaveAttribute('aria-busy', 'true');
+        await page.clock.fastForward(10_500);
+        await expect(where.locator('#research-mode-where-open')).not.toHaveAttribute('aria-busy', 'true');
         await where.locator('#research-mode-where-open').click();
         expect(await links(page)).toEqual([`strom-research://open?tree=${UUID}`, `strom-research://open?tree=${UUID}`]);
     });
@@ -2140,6 +2235,49 @@ test.describe('the one-time question: how should changes go', () => {
         await expect(ask(page)).toHaveCount(0);
         expect(await asked()).toBe(false);
     });
+
+    test('following the research: not asked meanwhile; asked right when following stops, not at a later answer of the bridge; once (063 U3 A7)', async ({ page }) => {
+        await autoTree(page);
+        // Following live; the research's events stay quiet (nothing else asks the bridge meanwhile).
+        await page.route(`${BRIDGE}/events`, () => new Promise<void>(() => { /* never answers */ }));
+        await page.evaluate(base => window.Strom.UI.startLiveFollow(base, { follow: true }), BRIDGE);
+        await expect(page.locator('#live-panel')).toBeVisible();
+        expect(await page.evaluate(() => window.Strom.UI.isFollowingActiveResearch())).toBe(true);
+        await forget(page);
+        await poll(page);
+        await expect(ask(page)).toHaveCount(0);
+        // Stopped from the person menu's link: the question comes now.
+        await page.evaluate(() => {
+            const jan = window.Strom.DataManager.getAllPersons().find(p => p.firstName === 'Jan')!;
+            window.Strom.UI.runPersonMenuAction(jan.id, 'live-stop');
+        });
+        await expect(ask(page)).toBeVisible();
+        expect(await page.evaluate(() => window.Strom.UI.isFollowingActiveResearch())).toBe(false);
+        await ask(page).getByRole('button', { name: 'Keep' }).click();
+        await expect(ask(page)).toHaveCount(0);
+        // Answered: following and stopping again asks nothing.
+        await page.evaluate(base => window.Strom.UI.startLiveFollow(base, { follow: true }), BRIDGE);
+        await expect(page.locator('#live-panel')).toBeVisible();
+        await page.evaluate(() => window.Strom.UI.stopLiveFollow());
+        await poll(page);
+        await expect(ask(page)).toHaveCount(0);
+    });
+
+    test('following stops while the research does not run: not asked then, asked once it answers (063 U3 A7)', async ({ page }) => {
+        const bridge = await autoTree(page);
+        await page.route(`${BRIDGE}/events`, () => new Promise<void>(() => { /* never answers */ }));
+        await page.evaluate(base => window.Strom.UI.startLiveFollow(base, { follow: true }), BRIDGE);
+        await expect(page.locator('#live-panel')).toBeVisible();
+        await forget(page);
+        bridge.down = true;
+        await poll(page);
+        await page.evaluate(() => window.Strom.UI.stopLiveFollow());
+        await expect(page.locator('.toast', { hasText: 'Stopped following the research.' })).toBeVisible();
+        await expect(ask(page)).toHaveCount(0);
+        bridge.down = false;
+        await poll(page);
+        await expect(ask(page)).toBeVisible();
+    });
 });
 
 test.describe('"What will be sent" before sending by hand', () => {
@@ -2448,9 +2586,9 @@ test.describe('the research not running, at rest (audit 017 a-D6)', () => {
     });
 
     test('sent by itself, the browser started again with the research not running: never "will be sent at" — the changes wait, said with their number', async ({ page }) => {
-        const bridge = await autoTree(page);
+        const bridge = await autoTree(page, {}, MIDDAY);
         await editJan(page);
-        await expect(mark(page)).toHaveAttribute('title', /^Changes will be sent at \d{1,2}:\d{2}/);
+        await expect(mark(page)).toHaveAttribute('title', await sentAt(page));
         await page.evaluate(() => window.Strom.TreeManager.flush());
         bridge.down = true;
         await page.reload();
@@ -2517,4 +2655,55 @@ test.describe('the research not running, on tablet and phone (audit 017 a-D6)', 
         await poll(page);
         await expect(moreCount(page)).toBeHidden();
     });
+});
+
+test('following the research: Add to list in the person menu, a Table row and Lists of people; its undo goes; nothing waits to be sent, nothing goes (N2)', async ({ page }) => {
+    const bridge = await autoTree(page, {}, MIDDAY);
+    await page.route(`${BRIDGE}/events`, () => new Promise<void>(() => { /* never answers */ }));
+    await page.evaluate(base => window.Strom.UI.startLiveFollow(base, { follow: true }), BRIDGE);
+    await expect(page.locator('#live-panel')).toBeVisible();
+    expect(await page.evaluate(() => window.Strom.DataManager.isLiveFollowing())).toBe(true);
+    const posts = bridge.posts.length;
+    const jan = await page.evaluate(() => window.Strom.DataManager.getAllPersons().find(p => p.firstName === 'Jan')!.id);
+    const listIds = () => page.evaluate(() => {
+        const l = window.Strom.DataManager.getPersonLists().find(x => x.name === 'Letters to write');
+        return l ? window.Strom.DataManager.getPersonListIds(l.id) : null;
+    });
+
+    // Lists of people: no "read only", New list… offered.
+    await page.evaluate(() => window.Strom.UI.showPersonLists());
+    const lists = page.locator('#person-lists-modal');
+    await expect(lists.locator('.pl-head')).toBeVisible();
+    await expect(lists.locator('.pl-ro')).toHaveCount(0);
+    await expect(lists.locator('.pl-new').first()).toBeVisible();
+    await lists.locator('.pl-close').click();
+    await page.evaluate(() => window.Strom.DataManager.createPersonList({ name: 'Letters to write', dynamic: false }));
+
+    // The person menu: Add to list ›, and Undo on its toast takes it back.
+    await card(page, 'Jan').click();
+    await page.locator('.context-menu [data-menu="add-to-list"]').click();
+    await page.locator('.context-submenu [data-action^="list-toggle:"]').click();
+    const added = page.locator('.undo-toast', { hasText: 'Jan Fíšek added to “Letters to write”.' });
+    await expect(added).toBeVisible();
+    expect(await listIds()).toEqual([jan]);
+    await added.locator('.undo-toast-btn').click();
+    await expect.poll(listIds).toEqual([]);
+    await expect(page.locator('.toast', { hasText: 'locked' })).toHaveCount(0);
+    // The undone toast is gone before the Table's own toast is looked for.
+    await expect(added).toHaveCount(0);
+
+    // A Table row's menu.
+    await page.locator('#view-mode-table').click();
+    await page.locator(`#table-container .tv-body .tv-row[data-key="p:${jan}"] .tv-name`).click({ button: 'right' });
+    await page.locator('.tv-menu .tv-menu-item', { hasText: 'Add to list' }).click();
+    await page.locator('.tv-menu .tv-menu-item', { hasText: 'Letters to write' }).click();
+    await expect(page.locator('.undo-toast', { hasText: 'Jan Fíšek added to “Letters to write”.' })).toBeVisible();
+    expect(await listIds()).toEqual([jan]);
+
+    // Nothing for the research: no edit counted, nothing sent after the quiet time.
+    const auto = await page.evaluate((id) => JSON.parse(localStorage.getItem(`strom-research-auto:${id}`) ?? '{}'), await treeId(page));
+    expect(auto.edits).toBeUndefined();
+    expect(auto.unsentSince).toBeUndefined();
+    await page.clock.fastForward(QUIET + 1000);
+    expect(bridge.posts.length).toBe(posts);
 });

@@ -18,8 +18,12 @@ import {
 } from '../place-identity.js';
 import {
     fetchBridgePlaces, postPlacesIdentify, placeCheckFlag, withBridgePlace, PLACES_IDENTIFY_FEATURE,
-    type BridgePlace, type BridgePlaces, type PlacesIdentifyBody, type PlacesIdentifyOk, type PlacesWriteRefusal, type PlaceCheckFlag,
+    PLACES_READ_TIMEOUT_MS, PLACES_WRITE_TIMEOUT_MS,
+    type BridgePlace, type BridgePlaces, type PlacesIdentifyBody, type PlacesIdentifyOk, type PlacesIdentifyResult,
+    type PlacesReadResult, type PlacesWriteRefusal, type PlaceCheckFlag,
 } from '../places-bridge.js';
+import { PLACES_LIVE_ACTION, PLACES_QUEUE_ACTION, satResearchForward } from '../windows/window-sat-research.js';
+import type { PlacesResearchContext } from './places-research-ui.js';
 import { checkPlacesCached } from '../place-check.js';
 import { placeGeoHash } from '../place-records.js';
 import { patchResearchAutoState, researchAutoState, storedResearchWaiting } from '../research-device.js';
@@ -30,9 +34,16 @@ import { placeAliasMap, placeVariantGroups } from '../place-groups.js';
 import { researchLinkMark, type ResearchActionMark } from '../research-link.js';
 import { researchActionLabel, researchLinkFlags } from './research-open-mark.js';
 import { uiModule } from './module.js';
+import { helpMark } from './help-mark.js';
+import { runBusy, type BusyCtl, type BusyEnd } from './busy.js';
+import type { ToastWorkEnd } from './toast.js';
 
 /** How long the toasts of the research's steps stand. */
 const TOAST_MS = 6000;
+/** A queueing step's working state at most (the bridge's own limit is 15 s, §10.3). */
+export const PLACES_STEP_MS = 20_000;
+/** Taking out of the queue: the step and the read of the places after it (15 s + 20 s). */
+export const PLACES_UNQUEUE_MS = 40_000;
 /** How long the offer after an import or a link stands (it stays while the keyboard or pointer is on it). */
 const OFFER_MS = 15000;
 /** The offer is being counted (one at a time). */
@@ -41,6 +52,32 @@ let offerBusy = false;
 function dialogOpen(): boolean {
     return !!document.querySelector('.modal-overlay.active');
 }
+/** A satellite waits this long for the main window's bridge to answer a step or a read (the bridge's own limit and a little). */
+const RELAY_WRITE_MS = PLACES_WRITE_TIMEOUT_MS + 3000;
+const RELAY_READ_MS = PLACES_READ_TIMEOUT_MS + 3000;
+
+const asObject = (v: unknown): Record<string, unknown> | null =>
+    v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null;
+
+/** No answer from the bridge (or from the main window that writes to it). */
+const NO_ANSWER: PlacesWriteRefusal = { ok: false, code: 'network', status: 0, reason: '', bridgeCode: '', retryAfter: null };
+
+/** A step's reply as the main window passed it on (anything else: no answer). */
+function relayedIdentify(v: unknown): PlacesIdentifyResult {
+    const r = asObject(v);
+    if (r?.ok === true && typeof r.queued === 'number' && Array.isArray(r.skipped)) return r as unknown as PlacesIdentifyOk;
+    if (r?.ok === false && typeof r.code === 'string' && typeof r.reason === 'string') return r as unknown as PlacesWriteRefusal;
+    return NO_ANSWER;
+}
+
+/** The research's places as the main window read them (anything else: no answer). */
+function relayedRead(v: unknown): PlacesReadResult {
+    const r = asObject(v);
+    const p = r?.ok === true ? asObject(r.payload) : null;
+    if (p && typeof p.rev === 'string' && asObject(p.places) && asObject(p.forms) && asObject(p.formsByKey)) return r as unknown as PlacesReadResult;
+    return { ok: false, code: 'network', status: 0, retryAfter: null };
+}
+
 /** A press this long on a row (touch) starts the selection. */
 const LONG_PRESS_MS = 500;
 
@@ -67,6 +104,8 @@ export const placesView = {
     bulk: null as 'look' | 'check' | null,
     /** Rows with "Why here" open. */
     why: new Set<string>(),
+    /** Rows in Check with their location shown on the small map. */
+    checkMap: new Set<string>(),
 };
 
 /** A fresh open: no selection, menu, preview or open "Why here". */
@@ -76,6 +115,7 @@ export function resetPlacesView(): void {
     placesView.menu = false;
     placesView.bulk = null;
     placesView.why = new Set();
+    placesView.checkMap = new Set();
 }
 
 /** The texts of a place as the facts write them (what the bridge's `forms` take). */
@@ -121,24 +161,32 @@ export const placesIdentifyMethods = uiModule({
      * Read the research's places when its bridge here announces them (also
      * with the dialog closed: the map and the person card show the states).
      * One read at a time, none when the last one is younger than `maxAgeMs`;
-     * true when what the research says changed.
+     * true when what the research says changed. `fresh`: a read that starts
+     * now (after a write), not one already on its way, which may have been
+     * answered before the write.
      */
-    loadPlacesLive(maxAgeMs = 0): Promise<boolean> {
-        if (liveLoading) return liveLoading;
+    loadPlacesLive(maxAgeMs = 0, fresh = false): Promise<boolean> {
+        if (liveLoading) return fresh ? liveLoading.then(() => this.loadPlacesLive(0, true)) : liveLoading;
         const ctx = this.placesResearchContext();
         const { researchId, base } = ctx;
-        if (!researchId || !base || !ctx.features.includes(PLACES_IDENTIFY_FEATURE)) return Promise.resolve(false);
+        // A satellite (no bridge address) reads them through the main window's bridge.
+        const main = ctx.viaMain ? satResearchForward() : null;
+        if (!researchId || !base && !main || !ctx.features.includes(PLACES_IDENTIFY_FEATURE)) return Promise.resolve(false);
         if (maxAgeMs > 0 && liveReadAt && liveReadAt.researchId === researchId && Date.now() - liveReadAt.at < maxAgeMs) {
             return Promise.resolve(false);
         }
         liveLoading = (async () => {
             const prev = placesView.live?.researchId === researchId ? placesView.live.payload : null;
-            const res = await fetchBridgePlaces(base, { rev: prev?.rev });
+            // Only what was queued before this read asked is in its answer: a place queued meanwhile stays queued here.
+            const queuedBefore = [...placesView.queuedLocal];
+            const res = main
+                ? relayedRead(await main.ask(PLACES_LIVE_ACTION, prev?.rev ? { rev: prev.rev } : {}, RELAY_READ_MS))
+                : await fetchBridgePlaces(base!, { rev: prev?.rev });
             if (!res.ok) return false;
             liveReadAt = { researchId, at: Date.now() };
-            const hadLocal = placesView.queuedLocal.size > 0;
+            const hadLocal = queuedBefore.some(k => placesView.queuedLocal.has(k));
             placesView.live = { researchId, payload: res.payload };
-            placesView.queuedLocal = new Set();
+            for (const k of queuedBefore) placesView.queuedLocal.delete(k);
             return hadLocal || JSON.stringify(prev) !== JSON.stringify(res.payload);
         })().finally(() => { liveLoading = null; });
         return liveLoading;
@@ -150,10 +198,10 @@ export const placesIdentifyMethods = uiModule({
      * stays otherwise), the open map and person card. Without a bridge
      * everything keeps what the tree knows.
      */
-    async refreshPlacesLive(maxAgeMs = 0): Promise<void> {
+    async refreshPlacesLive(maxAgeMs = 0, fresh = false): Promise<void> {
         const before = JSON.stringify([...placesView.ids]);
         const prevCounts = JSON.stringify(this.placesLivePayload()?.counts);
-        const changed = await this.loadPlacesLive(maxAgeMs);
+        const changed = await this.loadPlacesLive(maxAgeMs, fresh);
         if (!changed) return;
         if (document.getElementById('places-modal')) {
             const after = JSON.stringify([...this.computePlaceIdentities(placesView.usages.keys())]);
@@ -207,13 +255,13 @@ export const placesIdentifyMethods = uiModule({
         const ctx = this.placesResearchContext();
         const f = this.placesFilter.state;
         const chips = placeSummaryChips(summary, !!ctx.researchId).map(c => `
-            <button type="button" class="places-chip" data-filter="${c}" aria-pressed="${f === c}">
+            <button type="button" class="places-chip sel-opt" data-filter="${c}" aria-pressed="${f === c}">
                 <span class="places-chip-icon ${placeGlyphClass(CHIP_GLYPHS[c])}" aria-hidden="true">${CHIP_GLYPHS[c]}</span>${this.escapeHtml(d.chip[c])}
                 <span class="places-chip-n">${summary[c]}</span>
             </button>`).join('');
         const counts = bulkCounts(this.placesCountedIds(), this.placesLivePayload());
         const acts = ctx.canResearch ? `
-            <button type="button" class="places-select-btn" aria-pressed="${placesView.selecting}">${this.escapeHtml(placesView.selecting ? d.selectDone : d.select)}</button>
+            <button type="button" class="places-select-btn sel-opt" aria-pressed="${placesView.selecting}">${this.escapeHtml(placesView.selecting ? d.selectDone : d.select)}</button>
             <button type="button" class="places-more-btn" aria-haspopup="menu" aria-expanded="${placesView.menu}"
                 title="${this.escapeHtml(d.more)}" aria-label="${this.escapeHtml(d.more)}"><span aria-hidden="true">⋯</span></button>
             <div class="places-more" role="menu"${placesView.menu ? '' : ' hidden'}>
@@ -255,7 +303,7 @@ export const placesIdentifyMethods = uiModule({
     async maybeOfferPlaces(): Promise<void> {
         const treeId = DataManager.getCurrentTreeId();
         if (offerBusy || !treeId || researchAutoState(treeId).placesOffer !== 'armed') return;
-        const step = placesOfferStep(true, this.placesResearchContext().access);
+        const step = placesOfferStep(true, this.placesResearchContext().stepAccess);
         if (step === 'drop') patchResearchAutoState(treeId, { placesOffer: 'done' });
         // Over a dialog it waits for the research's next status.
         if (step !== 'ask' || dialogOpen()) return;
@@ -306,7 +354,7 @@ export const placesIdentifyMethods = uiModule({
         const r = strings.places.research;
         const ctx = this.placesResearchContext();
         const queued = this.placesCountedIds().filter(id => id.state === 'queued').length;
-        const kind = placeContextLine({ access: ctx.access, filter: this.placesFilter.state, summary, queued });
+        const kind = placeContextLine({ access: ctx.stepAccess, filter: this.placesFilter.state, summary, queued });
         if (!kind) return '';
         const counts = bulkCounts(this.placesCountedIds(), this.placesLivePayload());
         // An action of the research carries its group's mark (Run now: the terminal and the agent); the bridge's steps none.
@@ -317,7 +365,7 @@ export const placesIdentifyMethods = uiModule({
                 ${act ? `<button type="button" class="places-context-act ${act.cls}"${act.title ? ` title="${this.escapeHtml(act.title)}"` : ''}>${researchActionLabel(act.label, act.mark ?? 'none')}</button>` : ''}
             </div>`;
         switch (kind) {
-            case 'elsewhere': return line('ⓘ', 'muted', d.elsewhere);
+            case 'elsewhere': return line('ⓘ', 'muted', this.placesResearchNote('elsewhere'));
             case 'phone': return line('ⓘ', 'muted', d.phoneLine);
             case 'old': return line('ⓘ', 'muted', r.oldResearch);
             case 'confirm': return line('?', 'warn', d.ctxConfirm, { label: d.openWaiting(summary.confirm), cls: 'is-primary' });
@@ -359,7 +407,7 @@ export const placesIdentifyMethods = uiModule({
         }
         return `
             <div class="places-bulk" role="group" data-bulk="${kind}" aria-label="${this.escapeHtml(head)}">
-                <p class="places-bulk-head">${this.escapeHtml(head)}</p>
+                <div class="places-bulk-headrow"><p class="places-bulk-head">${this.escapeHtml(head)}</p></div>
                 <div class="places-bulk-lines">
                     ${lines.map(l => `<p class="places-bulk-line"><span class="places-bulk-icon" data-tone="${l.tone}" aria-hidden="true">${l.icon}</span><span>${this.escapeHtml(l.text)}</span></p>`).join('')}
                 </div>
@@ -384,6 +432,8 @@ export const placesIdentifyMethods = uiModule({
         if (ctxHost) ctxHost.innerHTML = this.placesContextHtml(summary);
         const bulkHost = top.querySelector<HTMLElement>('.places-bulk-host');
         if (bulkHost) bulkHost.innerHTML = this.placesBulkHtml();
+        // Looking up places off the map in the research: its rule (A6.5.2), "?" last in the preview's heading row.
+        bulkHost?.querySelector('.places-bulk[data-bulk="look"] .places-bulk-headrow')?.append(helpMark('mapLookup'));
         this.bindPlacesTopDynamic(top);
     },
 
@@ -426,11 +476,12 @@ export const placesIdentifyMethods = uiModule({
             if (kind === 'check') { this.openPlacesBulk('check'); return; }
             if (kind === 'queue') {
                 const url = this.placesRunLink();
-                if (url) this.launchResearchLink(url);
+                if (url) this.launchPlacesLink(url);
             }
         };
         const go = top.querySelector<HTMLButtonElement>('.places-bulk-go');
-        if (go) go.onclick = () => void this.runPlacesBulk();
+        // "Queue N places": one working state from the click (B149), a second click queues nothing more.
+        if (go) go.onclick = () => void runBusy(go, ctl => this.runPlacesBulk(ctl), { label: strings.busy.sending, timeoutMs: PLACES_STEP_MS });
         const cancel = top.querySelector<HTMLButtonElement>('.places-bulk-cancel');
         if (cancel) cancel.onclick = () => { placesView.bulk = null; this.refreshPlacesTop(); };
     },
@@ -451,7 +502,7 @@ export const placesIdentifyMethods = uiModule({
     },
 
     /** "Queue N places" in the preview: everything off the map, or every location to check. */
-    async runPlacesBulk(): Promise<void> {
+    async runPlacesBulk(ctl?: BusyCtl): Promise<void> {
         const kind = placesView.bulk;
         if (!kind) return;
         const ids = placesView.ids;
@@ -462,7 +513,7 @@ export const placesIdentifyMethods = uiModule({
         const body: PlacesIdentifyBody = kind === 'look'
             ? { do: 'queue', all: 'offmap' }
             : { do: 'queue', all: 'placed', check: true, ...this.placeCheckFlags(keys) };
-        const ok = await this.sendPlacesIdentify(body, keys, kind === 'check');
+        const ok = await this.sendPlacesIdentify(body, keys, kind === 'check', ctl);
         if (ok) placesView.bulk = null;
         this.refreshPlacesTop();
     },
@@ -479,8 +530,8 @@ export const placesIdentifyMethods = uiModule({
         return Object.keys(flags).length ? { flags } : {};
     },
 
-    /** Look up / Check for these places (a row, or the selection). */
-    async queuePlaces(keys: readonly string[], check: boolean): Promise<boolean> {
+    /** Look up / Check for these places (a row, or the selection); `ctl`: a refusal is said at its element. */
+    async queuePlaces(keys: readonly string[], check: boolean, ctl?: BusyCtl): Promise<boolean> {
         if (!document.getElementById('places-modal')) this.preparePlacesOutside(keys);
         const take = keys.filter(k => { const id = placesView.ids.get(k); return !!id && (check ? canCheck(id) : canLookUp(id)); });
         const forms = formsOf(take);
@@ -488,7 +539,17 @@ export const placesIdentifyMethods = uiModule({
         const body: PlacesIdentifyBody = check
             ? { do: 'queue', forms, check: true, ...this.placeCheckFlags(take) }
             : { do: 'queue', forms };
-        return this.sendPlacesIdentify(body, take, check);
+        return this.sendPlacesIdentify(body, take, check, ctl);
+    },
+
+    /**
+     * Look up / Check from a button that has no state of its own yet (the selection bar, the map's bubble, a
+     * notice on the map): working from the click until the bridge answers, a refusal said under it, a second
+     * click queues nothing more (B150).
+     */
+    async queuePlacesFrom(el: HTMLElement | null, keys: readonly string[], check: boolean): Promise<void> {
+        if (!el) { await this.queuePlaces(keys, check); return; }
+        await runBusy(el, async ctl => { await this.queuePlaces(keys, check, ctl); }, { label: strings.busy.sending, timeoutMs: PLACES_STEP_MS });
     },
 
     /**
@@ -502,9 +563,9 @@ export const placesIdentifyMethods = uiModule({
     },
 
     /** "Remove from the queue" from outside the dialog: every text of the place. */
-    async unqueuePlace(key: string): Promise<void> {
+    async unqueuePlace(key: string, ctl?: BusyCtl): Promise<void> {
         const forms = [...(collectPlaces(DataManager.getData()).get(key)?.variants.keys() ?? [])];
-        await this.unqueuePlaceForms(forms, [key]);
+        await this.unqueuePlaceForms(forms, [key], { ctl });
     },
 
     /**
@@ -512,12 +573,13 @@ export const placesIdentifyMethods = uiModule({
      * the queue what this step put there) and a second line with what was
      * skipped. A refusal says why; nothing changes then and a selection stays.
      */
-    async sendPlacesIdentify(body: PlacesIdentifyBody, keys: readonly string[], check: boolean): Promise<boolean> {
+    async sendPlacesIdentify(body: PlacesIdentifyBody, keys: readonly string[], check: boolean, ctl?: BusyCtl): Promise<boolean> {
         const ctx = this.placesResearchContext();
-        if (!ctx.canResearch || !ctx.base) return false;
-        const res = await postPlacesIdentify(ctx.base, body, ctx.features, ctx.linkCheck ?? undefined);
+        if (!ctx.canResearch || !ctx.base && !ctx.viaMain) return false;
+        const res = await this.placesIdentifyWrite(ctx, body);
         if (!res.ok) {
-            this.showPlacesRefusal(res);
+            if (ctl) ctl.end(this.placesRefusalEnd(res, () => void this.sendPlacesIdentify(body, keys, check)));
+            else this.showPlacesRefusal(res);
             return false;
         }
         const skippedForms = new Set(res.skipped.map(s => s.form));
@@ -533,13 +595,47 @@ export const placesIdentifyMethods = uiModule({
         if (main) {
             this.showToast(sub || main, TOAST_MS, {
                 ...(sub ? { title: main } : {}),
-                ...(undoForms.length ? { action: { label: r.undo, run: () => void this.unqueuePlaceForms(undoForms, queuedKeys) } } : {}),
+                // Undo works in the toast (B152): "Undoing…", then its end there.
+                ...(undoForms.length ? { action: { label: r.undo, run: () => this.unqueuePlaceForms(undoForms, queuedKeys, { inToast: true }),
+                    work: { label: strings.busy.reverting, timeoutMs: PLACES_UNQUEUE_MS } } } : {}),
             });
         } else if (sub) {
             this.showToast(sub, TOAST_MS);
         }
-        void this.refreshPlacesLive();
+        // A read after the step (one on its way may have been answered before it).
+        void this.refreshPlacesLive(0, true);
         return true;
+    },
+
+    /**
+     * A step written to the research's bridge: this window's own, or in a satellite (no bridge address) through
+     * the main window's bridge, its reply as the bridge gave it (no answer in time: as a bridge that did not answer).
+     */
+    async placesIdentifyWrite(ctx: PlacesResearchContext, body: PlacesIdentifyBody): Promise<PlacesIdentifyResult> {
+        if (ctx.viaMain) {
+            const main = satResearchForward();
+            return main ? relayedIdentify(await main.ask(PLACES_QUEUE_ACTION, { body }, RELAY_WRITE_MS)) : NO_ANSWER;
+        }
+        return ctx.base ? postPlacesIdentify(ctx.base, body, ctx.features, ctx.linkCheck ?? undefined) : NO_ANSWER;
+    },
+
+    /**
+     * A satellite's step written through this (the main) window's bridge: the bridge's reply goes back to it; this
+     * window's map, Places and person card read the new states. Null: no bridge here (the satellite hears no answer).
+     */
+    async placesIdentifyHere(body: PlacesIdentifyBody): Promise<PlacesIdentifyResult | null> {
+        const ctx = this.placesResearchContext();
+        if (ctx.viaMain || !ctx.canResearch || !ctx.base) return null;
+        const res = await postPlacesIdentify(ctx.base, body, ctx.features, ctx.linkCheck ?? undefined);
+        if (res.ok) void this.refreshPlacesLive(0, true);
+        return res;
+    },
+
+    /** The research's places read through this (the main) window's bridge for a satellite (null: no bridge here). */
+    async placesLiveHere(rev?: string): Promise<PlacesReadResult | null> {
+        const ctx = this.placesResearchContext();
+        if (ctx.viaMain || !ctx.base || !ctx.features.includes(PLACES_IDENTIFY_FEATURE)) return null;
+        return fetchBridgePlaces(ctx.base, rev ? { rev } : {});
     },
 
     /** The skipped places of a reply, in one line ('' none). */
@@ -559,6 +655,27 @@ export const placesIdentifyMethods = uiModule({
     /** Why a step did not go, as a toast; a place changed meanwhile reads the places again. */
     showPlacesRefusal(res: PlacesWriteRefusal): void {
         const r = strings.places.research;
+        const text = this.placesRefusalText(res);
+        const link = res.code === 'link' ? res.link : undefined;
+        this.showToast(text, TOAST_MS, link ? { action: { label: r.runNow, run: () => this.launchPlacesLink(link), ...researchLinkFlags(link) } } : {});
+    },
+
+    /** Why a step did not go, as the end of its element's working state (§4): the sentence, Try again where it helps. */
+    placesRefusalEnd(res: PlacesWriteRefusal, retry: () => void): Extract<BusyEnd, { ok: false }> {
+        const r = strings.places.research;
+        const text = this.placesRefusalText(res);
+        const link = res.code === 'link' ? res.link : undefined;
+        const again = res.code === 'busy' || res.code === 'network' || res.code === 'locked' || res.code === 'unknown';
+        return {
+            ok: false, kind: res.code === 'busy' ? 'busy' : res.code === 'network' ? 'offline' : 'error', text,
+            ...(again ? { retry } : {}),
+            ...(link ? { alt: { label: r.runNow, run: () => this.launchPlacesLink(link), ...researchLinkFlags(link) } } : {}),
+        };
+    },
+
+    /** The words of a refused step (a place changed meanwhile reads the places again). */
+    placesRefusalText(res: PlacesWriteRefusal): string {
+        const r = strings.places.research;
         let text: string;
         switch (res.code) {
             case 'busy': text = r.errBusy; break;
@@ -566,27 +683,38 @@ export const placesIdentifyMethods = uiModule({
             case 'archive': text = res.reason || r.errArchive; break;
             case 'network': text = r.errNetwork; break;
             case 'later': text = r.errUndoLater; break;
-            case 'changed': text = r.errChanged; void this.refreshPlacesLive(); break;
+            case 'changed': text = r.errChanged; void this.refreshPlacesLive(0, true); break;
             default: text = res.reason || r.errFailed;
         }
-        const link = res.code === 'link' ? res.link : undefined;
-        this.showToast(text, TOAST_MS, link ? { action: { label: r.runNow, run: () => this.launchResearchLink(link), ...researchLinkFlags(link) } } : {});
+        return text;
     },
 
-    /** Take these forms out of the research's queue (a step's Undo, or "Remove from the queue"). */
-    async unqueuePlaceForms(forms: readonly string[], keys: readonly string[]): Promise<void> {
+    /**
+     * Take these forms out of the research's queue (a step's Undo, or "Remove from the queue"). `ctl`: its
+     * element's working state takes a refusal (§4); `inToast`: the toast's Undo (B152), its end given back to it.
+     */
+    async unqueuePlaceForms(forms: readonly string[], keys: readonly string[],
+        opts: { ctl?: BusyCtl; inToast?: boolean } = {}): Promise<ToastWorkEnd | undefined> {
         const ctx = this.placesResearchContext();
-        if (!ctx.canResearch || !ctx.base || !forms.length) return;
-        const res = await postPlacesIdentify(ctx.base, { do: 'cancel', forms }, ctx.features, ctx.linkCheck ?? undefined);
+        if (!ctx.canResearch || !ctx.base && !ctx.viaMain || !forms.length) return undefined;
+        const res = await this.placesIdentifyWrite(ctx, { do: 'cancel', forms });
         if (!res.ok) {
-            this.showPlacesRefusal(res);
-            return;
+            if (opts.inToast) return { ok: false, text: this.placesRefusalText(res), retry: res.code !== 'link' && res.code !== 'archive' };
+            if (opts.ctl) opts.ctl.end(this.placesRefusalEnd(res, () => void this.unqueuePlaceForms(forms, keys)));
+            else this.showPlacesRefusal(res);
+            return undefined;
         }
         for (const k of keys) placesView.queuedLocal.delete(k);
+        if (opts.inToast) {
+            // The toast says its end at once; the places are read again after it.
+            void this.refreshPlacesLive(0, true).then(() => { this.redrawPlacesKeepingSearch(); this.placesLiveChanged(); });
+            return { ok: true, text: strings.places.research.unqueued };
+        }
         this.showToast(strings.places.research.unqueued, TOAST_MS);
-        await this.refreshPlacesLive();
+        await this.refreshPlacesLive(0, true);
         this.redrawPlacesKeepingSearch();
         this.placesLiveChanged();
+        return undefined;
     },
 
     /** "Keep" on a check mark: the location stays and the mark goes until the location changes (undoable). */
@@ -612,7 +740,7 @@ export const placesIdentifyMethods = uiModule({
                 const date = row.at ? ` <span class="place-why-date">${this.escapeHtml(formatPlaceDate(row.at, lang))}</span>` : '';
                 value = `${placeOriginBadge(row.origin, lang, row.origin === 'research' ? row.at : undefined)}${row.origin === 'research' ? '' : date}`;
             } else if (row.url) {
-                value = `${this.escapeHtml(row.text)} <a class="place-why-link" href="${this.escapeHtml(row.url)}" target="_blank" rel="noopener noreferrer"><span aria-hidden="true">↗</span></a>`;
+                value = `${this.escapeHtml(row.text)} <a class="place-why-link" href="${this.escapeHtml(row.url)}" target="_blank" rel="noopener noreferrer" aria-label="${this.escapeHtml(strings.places.dialog.dSourceOpen)}"><span aria-hidden="true">↗</span></a>`;
             } else {
                 value = this.escapeHtml(row.text);
             }
@@ -722,8 +850,10 @@ export const placesIdentifyMethods = uiModule({
         }
         const bar = modal.querySelector<HTMLElement>('.places-selbar');
         if (!bar) return;
-        (bar.querySelector('.places-selbar-look') as HTMLButtonElement).onclick = () => void this.queuePlaces([...placesView.selected], false);
-        (bar.querySelector('.places-selbar-check') as HTMLButtonElement).onclick = () => void this.queuePlaces([...placesView.selected], true);
+        const look = bar.querySelector<HTMLButtonElement>('.places-selbar-look')!;
+        const check = bar.querySelector<HTMLButtonElement>('.places-selbar-check')!;
+        look.onclick = () => void this.queuePlacesFrom(look, [...placesView.selected], false);
+        check.onclick = () => void this.queuePlacesFrom(check, [...placesView.selected], true);
         (bar.querySelector('.places-selbar-clear') as HTMLButtonElement).onclick = () => this.setPlacesSelecting(false);
         this.setPlacesSelecting(placesView.selecting);
     },

@@ -1,6 +1,7 @@
 {
   "name": "strom",
-  "version": "3.21.2",
+  "version": "3.36.0",
+  "stromDoc": "6f04c51862d983fa983aa085abeb08f0805956a6",
   "description": "Family tree application",
   "main": "dist/bundle.js",
   "scripts": {
@@ -18,7 +19,8 @@
     "gen:devel-demo": "tsx scripts/generate-devel-demo.ts",
     "test:e2e": "sh scripts/e2e.sh",
     "test:e2e:smoke": "sh scripts/e2e.sh --grep @smoke",
-    "test:quick": "sh scripts/e2e.sh --quick"
+    "test:quick": "sh scripts/e2e.sh --quick",
+    "help:pin": "node scripts/pin-strom-doc.mjs"
   },
   "keywords": [
     "family-tree",
@@ -31,6 +33,8 @@
   "license": "AGPL-3.0-or-later",
   "type": "module",
   "devDependencies": {
+    "@noble/ciphers": "2.4.0",
+    "@noble/hashes": "2.4.0",
     "@playwright/test": "^1.61.1",
     "@types/node": "^25.0.10",
     "esbuild": "^0.27.2",

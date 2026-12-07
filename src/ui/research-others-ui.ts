@@ -24,7 +24,7 @@ import {
     agoShort, BridgeAnswer, elsewhereTrees, otherBridgeTargets, OtherBridgesPoller, OtherBridgesTimings, OTHER_BRIDGES_TIMINGS,
     researchTreesDot, researchTreeState, ResearchTreeState,
 } from '../research-others.js';
-import { el, liveSession, onComputer } from './research-ui.js';
+import { el, liveSession, researchHere } from './research-ui.js';
 import { researchBridgesAskable, researchPageVisible } from './research-sync-ui.js';
 import { uiModule } from './module.js';
 
@@ -135,7 +135,7 @@ export const researchOthersMethods = uiModule({
 
     /** Marks apply on this device: a computer (not a phone), not Safari, research links on, not a shared file. */
     otherResearchEnabled(): boolean {
-        return !DataManager.isViewMode() && onComputer() && researchLinksEnabled() && researchBridgesAskable();
+        return !DataManager.isViewMode() && researchHere() && researchLinksEnabled() && researchBridgesAskable();
     },
 
     /** Ask the other trees now unless their answers are fresh (the switcher opened). */
@@ -400,7 +400,7 @@ export const researchOthersMethods = uiModule({
         // The open list: each row's marks and hover sentence, the blocked sentence.
         const dropdown = document.getElementById('tree-switcher-dropdown');
         if (dropdown && !DataManager.isViewMode()) {
-            dropdown.classList.toggle('with-research', this.treeSwitcherMarksShown());
+            dropdown.classList.toggle('with-research', this.treeSwitcherWide());
             dropdown.querySelectorAll<HTMLElement>('.tree-switcher-item[data-tree-id]').forEach(row => {
                 const tree = byId.get(row.dataset.treeId ?? '');
                 if (!tree) return;
@@ -433,6 +433,8 @@ export const researchOthersMethods = uiModule({
         if (document.getElementById('live-panel') || document.getElementById('research-overview')) {
             if (this.researchPanelMarksKey(this.researchElsewhere()) !== elsewhereDrawn) this.renderLivePanel();
         }
+        // The switches "Research on" (spec 064) follow the same answers.
+        this.refreshResearchLiveSwitches();
     },
 
     /** The panel is being drawn with the marks as they are now (a change later draws it again). */

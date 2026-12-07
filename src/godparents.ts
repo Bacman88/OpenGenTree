@@ -59,6 +59,11 @@ const NAME_PREFIXES = new Set([
 
 const foldWord = (t: string): string => fold(t).replace(/\./g, '');
 
+/** A name folded the way participantName's key is: no case, no diacritics, no dots, single spaces. */
+export function foldName(text: string): string {
+    return foldWord(text);
+}
+
 /**
  * The name a participant is compared by (spec 021 K1.2), and the rest of what
  * the register wrote with it.
@@ -307,8 +312,9 @@ export function godparentLeads(data: StromData): RecurringParticipant[] {
 /** Roles a file names that the app has no own role for: kept as 'other' with the word in front of the note. */
 export type ExtraParticipantRole = 'midwife' | 'informant';
 const EXTRA_ROLE_WORDS: Record<ExtraParticipantRole, RegExp> = {
-    midwife: /^(midwife|hebamme|porodn[ií] b[aá]ba)$/i,
-    informant: /^(informant|oznamovatel|anzeigender?)$/i,
+    midwife: /^(midwife|hebamme|porodn[ií] b[aá]ba|akuszerka)$/i,
+    // Both the masculine and the feminine form, as the app itself names a woman informant.
+    informant: /^(informant|oznamovatel(ka)?|anzeigender?|zg[łl]aszaj[aą]c[ya])$/i,
 };
 
 /**

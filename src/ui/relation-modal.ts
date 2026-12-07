@@ -14,14 +14,14 @@ import {
     PersonId,
     PartnershipId,
     PartnershipStatus,
-    Gender, isGender, oppositeGender,
+    Gender, 
     RelationType,
     RelationContext,
     StromData,
     TreeId,
-    LAST_FOCUSED,
     LastFocusedMarker
 } from '../types.js';
+import { isGender, oppositeGender, LAST_FOCUSED } from '../model-values.js';
 import { strings } from '../strings.js';
 import { normalizeDateInput } from '../dates.js';
 import { bindDeceasedAutoTick } from './deceased-autotick.js';
@@ -47,9 +47,14 @@ import { uiModule } from './module.js';
 
 import { chainLinkSvg } from '../icons.js';
 import { shownNameOrEmpty } from '../person-name.js';
+import { viewLinkChildOf } from '../view-links.js';
+import { dialogScopeSource } from './search-scope-ui.js';
+import { guardEdit } from './browse-mode-ui.js';
 export const relationModalMethods = uiModule({
     // ---- RELATION MODAL ----
     addRelation(personId: PersonId, relationType: RelationType, gender?: Gender): void {
+        // View mode (spec 153 §0): the tree does not change.
+        if (!guardEdit('edit')) return;
         const person = DataManager.getPerson(personId);
         if (!person || DataManager.isReadOnly()) return;
 
@@ -300,7 +305,7 @@ export const relationModalMethods = uiModule({
         btn.type = 'button';
         btn.className = 'secondary rel-view-link-note__link';
         btn.innerHTML = chainLinkSvg({ size: 13 });
-        btn.append(` ${v.linkShown(v.names(shown.islandIds.map(id => shownNameOrEmpty(DataManager.getPerson(id)!))))}`);
+        btn.append(` ${v.linkShown(v.names(viewLinkChildOf(shown)!.parents.map(id => shownNameOrEmpty(DataManager.getPerson(id)!))))}`);
         btn.onclick = () => {
             if (!this.linkShownParents(personId)) return;
             this.closeRelationModal();
@@ -350,7 +355,9 @@ export const relationModalMethods = uiModule({
                 }
             },
             placeholder: strings.relationModal.selectPerson,
-            persons: filteredPersons
+            persons: filteredPersons,
+            // Whole tree / Direct line of the dialog's person / In view (spec 137 §1.5).
+            scope: dialogScopeSource(() => personId),
         });
     },
 

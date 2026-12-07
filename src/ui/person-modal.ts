@@ -3,7 +3,11 @@
  * see src/ui/module.ts for the composition pattern.
  */
 
+import { imgSrcAttr } from '../image-src.js';
 import { DataManager, auditPersonName } from '../data.js';
+import { emailsFromInput } from '../person-contact.js';
+import { shownEvents } from './person-events.js';
+import { readFormFields, writeFormFields, type PersonDraft } from '../windows/window-drafts.js';
 import { placeKey } from '../places.js';
 import { TreeManager } from '../tree-manager.js';
 import { TreeRenderer } from '../renderer.js';
@@ -15,21 +19,25 @@ import {
     PartnershipId,
     PartnershipStatus,
     Gender,
-    GENDERS,
-    isGender,
+    
     LifeEvent,
     Story,
     RelationType,
     RelationContext,
     StromData,
     TreeId,
-    LAST_FOCUSED,
-    LastFocusedMarker
+    LastFocusedMarker,
+    PortraitCrop,
+    PortraitSource
 } from '../types.js';
+import { GENDERS, isGender, LAST_FOCUSED } from '../model-values.js';
 import { coupleEventLabel, newestLifeEvent } from '../events.js';
 import { strings, getCurrentLanguage } from '../strings.js';
+import { storyFactText } from '../story-sources.js';
 import { isLivingPerson, inferBirthUpperBounds } from '../privacy.js';
-import { compressPhoto, dataUrlByteSize, rotatePhotoDataUrl } from '../photo.js';
+import { dataUrlByteSize } from '../photo.js';
+import { openPortraitEditor } from './portrait-editor.js';
+import { PendingPortrait, PortraitFileLink, PortraitOrigin, portraitCropOf, portraitOriginOf, portraitOriginImage, canEditPortrait, linkPortraitFile, portraitLinkImage } from './portrait-actions-ui.js';
 import { personInitials } from '../initials.js';
 import { shownName, nameHtml } from '../person-name.js';
 import { parseGedcom, convertToStrom, GedcomConversionResult } from '../ged-parser.js';
@@ -46,7 +54,8 @@ import { PersonPicker } from '../person-picker.js';
 import { AppExporter } from '../export.js';
 import { SettingsManager } from '../settings.js';
 import { lifelineChips, setLifelineChip, newLifelineCard } from '../lifeline-view.js';
-import { ThemeMode, LanguageSetting, AppMode, AuditLog, personSourceIds, isPrimaryName } from '../types.js';
+import { ThemeMode, LanguageSetting, AppMode, AuditLog, MediaOriginal } from '../types.js';
+import { personSourceIds, isPrimaryName } from '../model-values.js';
 import { CryptoSession, isEncrypted, encrypt, decrypt, EncryptedData } from '../crypto.js';
 import { validateTreeData, ValidationResult as TreeValidationResult, ValidationIssue } from '../validation.js';
 import * as CrossTree from '../cross-tree.js';
@@ -57,16 +66,30 @@ import { suggestMarriedSurname, MarriedSurnameSuggestion } from '../married-sugg
 import { isValidDateInput, normalizeDateInput, formatDateForInput, yearOf } from '../dates.js';
 import { autoGrowAll } from './autogrow.js';
 import { computePersonLifeline, LifelinePoint } from '../timeline.js';
+import { kinPointHtml, kinCoupleEventHtml, twinNames, type KinRowCtx } from '../chronology-kin.js';
 import { lifelineGlyph } from '../lifeline-glyphs.js';
 import { buildLineages, rodLabels, RodId } from '../lineage.js';
 import { familyFirstNames, familyHasWindowPage } from '../family-pages.js';
 import { partnershipsInOrder } from '../story-text.js';
 import { personRodRowValue } from '../lineage-row.js';
+import { lastPersonHouse, personHouses, treeHouseIndex, type PersonHouse } from '../person-houses.js';
+import { houseLabel } from '../houses.js';
 import { clearRodSelection, getSelectedRod, setRodSelection } from './rod-view.js';
 import { interleaveHistory } from '../history.js';
 import { storyWithDraft } from './story-compare-ui.js';
-import { offeredDetails, resetDetailGroup, renderAgeCheck, ageBirthDate, eventDetailLine } from './event-details-ui.js';
+import { offeredDetails, resetDetailGroup, renderAgeCheck, ageBirthDate, eventDetailLineHtml } from './event-details-ui.js';
 import { bindDeceasedAutoTick } from './deceased-autotick.js';
+import { TreeEditLock } from './tree-edit-lock.js';
+import { IMAGES_ARRIVED_EVENT, IMAGES_STATE_EVENT, imageLoads, type ImagesArrivedDetail } from '../image-loads.js';
+import { setImgState, type ImgState } from './image-slot.js';
+import { busySpinHtml } from './busy.js';
+import {
+    openPhotoModel, setModelPhoto, photoModelState, photoArrived, photoFollowsData, photoSaveFields, photoSaved,
+    photoChanged, canRecropPhoto, personPhotoKey,
+} from './person-photo-model.js';
+import { guardEdit } from './browse-mode-ui.js';
+import { selectionPersonIds } from '../view-selection.js';
+import { selectionIndex } from './view-selection-ui.js';
 
 /**
  * Delete person sits in the footer, except on a phone (T24): there the footer
@@ -115,6 +138,8 @@ const PERSON_DETAIL_FIELDS = [
 
 export const personModalMethods = uiModule({
     showAddPersonModal(): void {
+        // View mode (spec 153 §0): the tree does not change.
+        if (!guardEdit('edit')) return;
         // Block adding persons when the tree is locked or read-only
         if (DataManager.isTreeLocked() || DataManager.isReadOnly()) return;
 
@@ -168,6 +193,8 @@ export const personModalMethods = uiModule({
         if (refnClear) refnClear.value = '';
         const questionClear = document.getElementById('input-question') as HTMLInputElement | null;
         if (questionClear) questionClear.value = '';
+        const emailsClear = document.getElementById('input-emails') as HTMLInputElement | null;
+        if (emailsClear) emailsClear.value = '';
         const addDeceased = document.getElementById('input-is-deceased') as HTMLInputElement;
         if (addDeceased) addDeceased.checked = false;
         bindDeceasedAutoTick('input-is-deceased', ['input-deathdate', 'input-deathplace']);
@@ -176,13 +203,16 @@ export const personModalMethods = uiModule({
         const residenceClear = document.getElementById('input-residence') as HTMLInputElement | null;
         if (residenceClear) { residenceClear.value = ''; residenceClear.readOnly = false; }
         this.fillStoryFields(null);
-        this.setPhotoPreview(undefined);
+        this.pendingPortrait = null;
+        this.photoModel = openPhotoModel(null, undefined);
+        this.showPhotoModel();
 
         // Header LAST — it reads the name inputs and the photo preview, so it
         // must run after they are reset, or it shows the previous person.
         // The big title is "New person" until a name is typed (then the typed
         // name, live); no mode subtitle — it would just repeat the title.
         this.updatePersonModalHeader(null, '');
+        this.renderPersonReliability(null);
 
         this.applyAdvancedFieldVisibility(null);
 
@@ -190,7 +220,7 @@ export const personModalMethods = uiModule({
         this.personModalSnapshot = {
             firstName: '', lastName: '', gender: 'unknown',
             birthDate: '', birthPlace: '', deathDate: '', deathPlace: '', notes: '',
-            nameVariants: '', refn: '', question: '',
+            nameVariants: '', refn: '', question: '', emails: '',
             occupation: '', residence: '',
             storyTitle: '', storyText: '',
             deceased: false, photo: '', details: this.personDetailsSnapshot(),
@@ -246,7 +276,7 @@ export const personModalMethods = uiModule({
     setPersonFormReadOnly(readOnly: boolean): void {
         for (const id of ['input-firstname', 'input-lastname', 'input-birthdate', 'input-birthplace',
             'input-deathdate', 'input-deathplace', 'input-notes', 'input-name-variants', 'input-refn',
-            'input-question', 'input-occupation', 'input-residence', 'input-story-title', 'input-story',
+            'input-question', 'input-emails', 'input-occupation', 'input-residence', 'input-story-title', 'input-story',
             ...PERSON_DETAIL_FIELDS.map(([inputId]) => inputId)]) {
             const el = document.getElementById(id) as HTMLInputElement | HTMLTextAreaElement | null;
             if (el) el.readOnly = readOnly;
@@ -349,9 +379,12 @@ export const personModalMethods = uiModule({
             ctxEl.textContent = [modeTitle, summary].filter(Boolean).join(' · ');
             ctxEl.style.display = ctxEl.textContent ? '' : 'none';
         }
+        this.updatePortraitOffer();
         this.bindLivePersonModalName();
         this.updatePersonModalName();
         this.updatePersonModalRod(person);
+        // Spec 038 §5.1 b: the directions the person is in, under the lineage row.
+        this.renderPersonInLine(person && DataManager.getPerson(person.id) ? person.id : null);
     },
 
     /**
@@ -364,9 +397,12 @@ export const personModalMethods = uiModule({
         const el = document.getElementById('pm-rod');
         if (!el) return;
         this.closePersonModalRodMenu();
-        const index = person && DataManager.getPerson(person.id) ? buildLineages(DataManager.getData()) : null;
+        const saved = !!person && !!DataManager.getPerson(person.id);
+        const index = saved ? buildLineages(DataManager.getData()) : null;
         const value = index && person ? personRodRowValue(index, rodLabels(index), person.id, getCurrentLanguage()) : null;
-        if (!value) {
+        // The person's houses (1 Dec 2026): only in a tree with houses and for a person with a house (as the person page).
+        const houses: PersonHouse[] = saved ? personHouses(treeHouseIndex(DataManager.getData()), person!.id) : [];
+        if (!value && !houses.length) {
             el.hidden = true;
             el.innerHTML = '';
             delete el.dataset.rod;
@@ -374,7 +410,7 @@ export const personModalMethods = uiModule({
         }
         const esc = (s: string): string => this.escapeHtml(s);
         const R = strings.lineage.row;
-        const parts = value.parts.map(p => 'rodId' in p
+        const parts = (value?.parts ?? []).map(p => 'rodId' in p
             ? `<a href="#" class="pm-rod-link" data-rod="${esc(p.rodId)}">${esc(p.label)}</a>`
             : `<span class="pm-rod-join">${esc(p.text)}</span>`).join('');
         const followed = DataManager.isLiveFollowing();
@@ -386,8 +422,20 @@ export const personModalMethods = uiModule({
         // 026 §7: the person's families with a page; several under one item that unfolds them.
         const data = DataManager.getData();
         const FP = strings.familyPages;
-        const families = partnershipsInOrder(data, person!.partnerships.map(id => data.partnerships[id])
-            .filter((u): u is NonNullable<typeof u> => !!u && familyHasWindowPage(data, index!, u)));
+        const families = !value ? [] : partnershipsInOrder(data, person!.partnerships.map(id => data.partnerships[id])
+            .filter((u): u is NonNullable<typeof u> => !!u && familyHasWindowPage(data, index!, u)), person!.id);
+        const houseText = (h: PersonHouse): string => `${strings.houses.integration.houseTip(houseLabel(h.text))}, ${h.town}`;
+        const last = lastPersonHouse(houses);
+        // In the header the house lived in last, "+N" for the others (all of them in the menu).
+        const houseHtml = last
+            ? `<span class="pm-rod-house">${value ? '<span class="pm-rod-join" aria-hidden="true">\u00b7</span>' : ''}`
+                + `<a href="#" class="pm-rod-link pm-rod-house-link" data-house="${esc(last.id)}" title="${esc(houseText(last))}">${esc(houseText(last))}</a>`
+                + (houses.length > 1 ? `<span class="pm-rod-join pm-rod-house-more" title="${esc(houses.filter(h => h !== last).map(houseText).join(', '))}">+${houses.length - 1}</span>` : '')
+                + '</span>'
+            : '';
+        const houseItems = houses.length > 1
+            ? houses.map(h => `<button type="button" role="menuitem" class="pm-rod-item" data-rod-act="house" data-house="${esc(h.id)}">${esc(houseText(h))}</button>`).join('')
+            : '';
         const famItem = (uid: string, label: string): string =>
             `<button type="button" role="menuitem" class="pm-rod-item" data-rod-act="family" data-fam="${esc(uid)}">${esc(label)}</button>`;
         const famLabel = (u: typeof families[number]): string => FP.fam.menu(familyFirstNames(data, u, getCurrentLanguage()));
@@ -404,17 +452,21 @@ export const personModalMethods = uiModule({
                 ? `<button type="button" role="menuitem" class="pm-rod-item pm-rod-item--sub" data-rod-act="families" aria-haspopup="menu" aria-expanded="false">${esc(FP.fam.menuMany)}</button>`
                     + `<div class="pm-rod-sub" role="menu" aria-label="${esc(FP.fam.menuMany)}" hidden>${families.map(u => famItem(u.id, subLabel(u))).join('')}</div>`
                 : '';
-        el.dataset.rod = value.row.rodId;
-        el.innerHTML = `<span class="pm-rod-label">${esc(value.label)}</span>`
-            + `<span class="pm-rod-value">${parts}</span>`
+        if (value) el.dataset.rod = value.row.rodId;
+        else delete el.dataset.rod;
+        const menuLabel = value ? R.menu : R.menuPerson;
+        el.innerHTML = (value ? `<span class="pm-rod-label">${esc(value.label)}</span>` : '')
+            + `<span class="pm-rod-value">${value ? `<span class="pm-rod-names">${parts}</span>` : ''}${houseHtml}</span>`
             + `<span class="pm-rod-more"><button type="button" class="pm-rod-more-btn" aria-haspopup="menu" aria-expanded="false"`
-            + ` aria-label="${esc(R.menu)}" title="${esc(R.menu)}">⋯</button>`
-            + `<div class="pm-rod-menu" role="menu" aria-label="${esc(R.menu)}" hidden>`
-            // 026 §7, 1102 §3.2: Show in tree · Family line page · Family page (…) · Family book… · Pages for selected people… · Edit… · Start…
-            + item('show', getSelectedRod() === value.row.rodId ? strings.rodView.whole : R.showInTree) + item('page', strings.familyPages.rodPage) + famHtml + item('book', R.book)
-            + item('selpages', strings.familyPages.selPersonsAction)
-            + item('edit', R.edit, locked) + item('split', R.split, locked)
-            + (locked ? `<p class="pm-rod-menu-note">${esc(hint)}</p>` : '')
+            + ` aria-label="${esc(menuLabel)}" title="${esc(menuLabel)}">⋯</button>`
+            + `<div class="pm-rod-menu" role="menu" aria-label="${esc(menuLabel)}" hidden>`
+            // Person page first (1 Dec 2026), the person's houses when more than one, then 026 §7, 1102 §3.2:
+            // Show in tree · Family line page · Family page (…) · Family book… · Pages for selected people… · Edit… · Start…
+            + item('person', strings.personPage.menu) + this.personModalFamilyItem(saved ? person!.id : null) + houseItems
+            + (value ? item('show', getSelectedRod() === value.row.rodId ? strings.selection.clear : R.showInTree) + item('page', strings.familyPages.rodPage) + famHtml + item('book', R.book)
+                + item('selpages', strings.familyPages.selPersonsAction)
+                + item('edit', R.edit, locked) + item('split', R.split, locked)
+                + (locked ? `<p class="pm-rod-menu-note">${esc(hint)}</p>` : '') : '')
             + `</div></span>`;
         el.hidden = false;
         if (!el.dataset.bound) {
@@ -422,6 +474,21 @@ export const personModalMethods = uiModule({
             el.addEventListener('click', (e) => this.onPersonModalRodClick(e));
             el.addEventListener('keydown', (e) => this.onPersonModalRodKey(e));
         }
+    },
+
+    /**
+     * "Family" under the person page in ⋯ (spec 166 C30): the card menu's and
+     * the person page's action, selecting the person's family (circle 1) in
+     * the view under the dialog; only when there is someone besides the person.
+     */
+    personModalFamilyItem(personId: PersonId | null): string {
+        if (!personId) return '';
+        const { index } = selectionIndex();
+        const ids = selectionPersonIds(index.data, index, { kind: 'family', personId });
+        if (!ids || ids.size - (ids.has(personId) ? 1 : 0) <= 0) return '';
+        return `<button type="button" role="menuitem" class="pm-rod-item pm-rod-item--fam" data-rod-act="person-family">`
+            + `<span class="pm-rod-item-t">${this.escapeHtml(strings.personPage.familySel)}</span>`
+            + `<span class="pm-rod-item-n" aria-hidden="true">${ids.size}</span></button>`;
     },
 
     /** A click in the row: a lineage's name, the ⋯ button or an item of its menu. */
@@ -434,6 +501,11 @@ export const personModalMethods = uiModule({
         const personId = this.currentId;
         const treeId = DataManager.getCurrentTreeId();
         if (!el || !personId || !treeId) return;
+        if (link?.dataset.house) {
+            const house = link.dataset.house;
+            this.leavePersonModalThen(() => this.openHouse(house));
+            return;
+        }
         if (link?.dataset.rod) {
             const rodId = link.dataset.rod as RodId;
             this.leavePersonModalThen(() => void this.showTreeOverviewRod(treeId, rodId));
@@ -447,6 +519,19 @@ export const personModalMethods = uiModule({
         }
         const itemEl = target.closest<HTMLElement>('.pm-rod-item');
         if (!itemEl || itemEl.getAttribute('aria-disabled') === 'true') return;
+        // The person's own items (1 Dec 2026), also for a person without a lineage.
+        if (itemEl.dataset.rodAct === 'person' || itemEl.dataset.rodAct === 'house') {
+            this.closePersonModalRodMenu();
+            const house = itemEl.dataset.house;
+            this.leavePersonModalThen(() => house ? this.openHouse(house) : this.showPersonPage(personId));
+            return;
+        }
+        if (itemEl.dataset.rodAct === 'person-family') {
+            // As the card's menu and the person page (spec 166 C30): the dialog closes, the family selected in the view under it.
+            this.closePersonModalRodMenu();
+            this.leavePersonModalThen(() => this.selectPersonFamily(personId, { ring: 1 }, 'person'));
+            return;
+        }
         const rodId = el.dataset.rod as RodId | undefined;
         if (!rodId) return;
         if (itemEl.dataset.rodAct === 'families') {
@@ -592,13 +677,16 @@ export const personModalMethods = uiModule({
         for (const g of GENDERS) avatar.classList.toggle(g, g === gender);
         const first = (document.getElementById('input-firstname') as HTMLInputElement | null)?.value.trim() || '';
         const last = (document.getElementById('input-lastname') as HTMLInputElement | null)?.value.trim() || '';
-        const photo = (document.querySelector('#photo-preview img') as HTMLImageElement | null)?.getAttribute('src');
+        const photo = this.photoModel.value;
         if (photo) {
-            avatar.innerHTML = `<img src="${this.escapeHtml(photo)}" alt="">`;
+            avatar.innerHTML = `<img ${imgSrcAttr(photo)} alt="">`;
         } else {
             const initials = personInitials(first, last);
             avatar.innerHTML = `<span class="pm-avatar-initials">${this.escapeHtml(initials || '?')}</span>`;
         }
+        // The same state as the preview while a photo is on its way (one that did not come: calm, as without one).
+        const state = photoModelState(this.photoModel);
+        setImgState(avatar, state === 'loading' || state === 'refresh' ? state : 'none');
     },
 
     /** Fill the small copper section summaries from the person's data. */
@@ -618,13 +706,13 @@ export const personModalMethods = uiModule({
 
         const deathParts: string[] = [];
         if (person.deathDate) deathParts.push(S.sumDeceased);
-        const eventCount = person.events?.length || 0;
+        const eventCount = shownEvents(person).length;
         if (eventCount) deathParts.push(S.sumEvents(eventCount));
         set('pm-sum-deathevents', deathParts);
 
         const sourceParts: string[] = [];
         const citeCount = personSourceIds(person).length;
-        const scanCount = person.attachments?.length || 0;
+        const scanCount = DataManager.personMedia(person.id).length;
         if (citeCount) sourceParts.push(S.sumCitations(citeCount));
         if (scanCount) sourceParts.push(S.sumScans(scanCount));
         set('pm-sum-sources', sourceParts);
@@ -632,6 +720,7 @@ export const personModalMethods = uiModule({
         const photoNoteParts: string[] = [];
         if (person.photo) photoNoteParts.push(S.sumPhoto);
         if (person.notes?.trim()) photoNoteParts.push(S.sumNote);
+        if (person.emails?.length) photoNoteParts.push(S.sumEmail);
         set('pm-sum-photonotes', photoNoteParts);
 
         const storyParts: string[] = [];
@@ -667,7 +756,10 @@ export const personModalMethods = uiModule({
         const factsGroup = document.getElementById('story-facts-group');
         const facts = document.getElementById('story-facts');
         if (factsGroup && facts) {
-            const lines = [...(story?.facts ?? []), ...(story?.note ? [story.note] : [])];
+            // The facts readable (never the raw GEDCOM lines), each once, then the caveat.
+            const lang = getCurrentLanguage();
+            const read = [...new Set((story?.facts ?? []).map(f => storyFactText(f, strings, lang)).filter(Boolean))];
+            const lines = [...read, ...(story?.note ? [story.note] : [])];
             facts.innerHTML = lines.map(f => `<div>${this.escapeHtml(f)}</div>`).join('');
             factsGroup.style.display = lines.length > 0 ? '' : 'none';
         }
@@ -722,6 +814,7 @@ export const personModalMethods = uiModule({
             text,
             ...(existing?.facts?.length ? { facts: existing.facts } : {}),
             ...(existing?.note ? { note: existing.note } : {}),
+            ...(existing?.sources?.length ? { sources: existing.sources } : {}),
             // The research's waiting new version: its state, not the form's.
             ...(existing?.draft ? { draft: existing.draft } : {}),
         };
@@ -760,8 +853,9 @@ export const personModalMethods = uiModule({
             'name-variants-group': !!person?.nameVariants?.length,
             'refn-group': !!person?.refn?.trim(),
             'question-group': !!person?.question?.trim(),
+            'emails-group': !!person?.emails?.length,
             'person-sources-section': !!person?.sourceIds?.length,
-            'attachments-section': !!person?.attachments?.length,
+            'attachments-section': !!person && DataManager.personMedia(person.id).length > 0,
         };
         for (const [id, hasValue] of Object.entries(filled)) {
             const el = document.getElementById(id);
@@ -845,6 +939,13 @@ export const personModalMethods = uiModule({
     showEditPersonModal(id: PersonId): void {
         const person = DataManager.getPerson(id);
         if (!person) return;
+        // View mode (spec 153 §3): the form opens from nowhere; the person's page to read instead.
+        if (DataManager.isBrowse()) {
+            this.dialogStack = this.dialogStack.filter(d => d !== 'person-modal');
+            this.showPersonPage(id);
+            return;
+        }
+        document.querySelectorAll('#person-modal .pm-window-conflict').forEach(n => n.remove());
 
         this.currentId = id;
         // A new card: the timeline's chips start from the tree's default (K4.5).
@@ -893,6 +994,8 @@ export const personModalMethods = uiModule({
         if (refnInput) refnInput.value = person.refn || '';
         const questionInput = document.getElementById('input-question') as HTMLInputElement | null;
         if (questionInput) questionInput.value = person.question || '';
+        const emailsInput = document.getElementById('input-emails') as HTMLInputElement | null;
+        if (emailsInput) emailsInput.value = (person.emails ?? []).join(', ');
 
         // Quick-entry event fields: the newest occupation/residence event —
         // the same one the detailed card density displays.
@@ -917,8 +1020,11 @@ export const personModalMethods = uiModule({
 
         this.fillStoryFields(person);
 
-        // Photo preview
-        this.setPhotoPreview(person.photo);
+        // Photo preview: the portrait as a value of its own (a photo still on its way shows as such, spec 116 I2).
+        this.pendingPortrait = null;
+        this.photoModel = openPhotoModel(person.id, person.photo);
+        this.wirePersonModalImages();
+        this.showPhotoModel();
 
         // Header LAST — it reads the name inputs and the photo preview, so it
         // must run after they are filled, or it shows the PREVIOUS person.
@@ -939,6 +1045,7 @@ export const personModalMethods = uiModule({
             nameVariants: (document.getElementById('input-name-variants') as HTMLInputElement | null)?.value || '',
             refn: (document.getElementById('input-refn') as HTMLInputElement | null)?.value || '',
             question: (document.getElementById('input-question') as HTMLInputElement | null)?.value || '',
+            emails: (document.getElementById('input-emails') as HTMLInputElement | null)?.value || '',
             occupation: occupationInput?.value || '',
             residence: residenceInput?.value || '',
             ...this.storySnapshot(),
@@ -1024,6 +1131,7 @@ export const personModalMethods = uiModule({
         this.disableDuplicateSuggest('person');
         // "conflict ›" at the fields the research has an open conflict about.
         this.markResearchConflicts(id);
+        this.renderPersonReliability(id);
 
         placePersonDeleteLink();
         modal.classList.add('active');
@@ -1080,24 +1188,39 @@ export const personModalMethods = uiModule({
         this.prepareLifelinePlaces(points.map(pt => pt.place));
         // A couple's event opens its editor (over this dialog) unless the tree is locked.
         const editable = !DataManager.isTreeLocked();
+        const person = DataManager.getPerson(id);
         const layer = historyView?.chipOn && historyView.history ? this.lifelineHistoryLayer(historyView.history) : null;
         body.classList.toggle('has-ranges', points.some(pt => pt.yearLabel));
         // A redraw keeps the focus on the layer's button it was on (or the head when that row went).
         const focusKey = (document.activeElement as HTMLElement | null)?.closest?.('#pm-lifeline-body [data-hfocus]')?.getAttribute('data-hfocus');
+        // An address at a house of the tree is the link to the house (spec 030 §5).
+        const houseOf = this.eventHouseFinder();
+        // Another person's row says what they are to the person (spec 164 §12).
+        const data = DataManager.getData();
+        const kin: KinRowCtx = {
+            data, xId: id, lang: getCurrentLanguage(), S: strings, esc: t => this.escapeHtml(t),
+            twins: twinNames(points, data), nameHtml: (pid, name) => this.lifelinePersonHtml(name, pid),
+        };
         const rows = points.map(pt => {
-            const desc = this.lifelineDescription(pt);
-            let extra = eventDetailLine(pt.details, true);
+            const desc = this.lifelineDescription(pt, kin);
+            let extra = eventDetailLineHtml(pt.details, true, address => {
+                const house = houseOf(pt.place, address);
+                return house ? this.houseLinkHtml(house, address) : null;
+            });
             if (pt.kind === 'coupleEvent' && pt.participants?.length) {
-                extra = [extra, strings.partnerEvents.witnesses(pt.participants.join(', '))].filter(Boolean).join(' · ');
+                extra = [extra, this.escapeHtml(strings.partnerEvents.witnesses(pt.participants.join(', ')))].filter(Boolean).join(' · ');
             }
             const link = pt.kind === 'coupleEvent' && editable && pt.partnershipId && pt.eventId
                 ? ` is-link" role="button" tabindex="0" data-partnership-id="${this.escapeHtml(pt.partnershipId)}" data-event-id="${this.escapeHtml(pt.eventId)}`
                 : '';
+            // A shared event: "with Terezie, Bohumil, Anežka" under it (spec 085 §2).
+            const ev = pt.kind === 'event' && pt.eventId ? person?.events?.find(e => e.id === pt.eventId) : undefined;
+            const shared = ev ? this.sharedLineHtml(id, ev, editable && !DataManager.isPersonLocked(id)) : '';
             return `<div class="pm-lifeline-row k-${pt.kind}${link}">`
                 + `<span class="pm-lifeline-year">${this.escapeHtml(pt.yearLabel ?? String(pt.year))}</span>`
                 + `<span class="pm-lifeline-glyph k-${pt.kind}">${this.lifelineGlyph(pt)}</span>`
-                + `<span class="pm-lifeline-desc">${desc}${extra
-                    ? `<span class="event-details-line">${this.escapeHtml(extra)}</span>` : ''}</span>`
+                + `<span class="pm-lifeline-desc">${desc}${shared}${extra
+                    ? `<span class="event-details-line">${extra}</span>` : ''}</span>`
                 + `</div>`;
         });
         // Spec 020 K1.6: without the layer, a line when the research does not search yet.
@@ -1111,6 +1234,7 @@ export const personModalMethods = uiModule({
             this.relinkLifelineHistoryPopup(body);
         }
         if (strip) this.bindLifelineHistoryStrip(body);
+        this.bindSharedLines(body);
         if (focusKey) {
             const again = body.querySelector<HTMLElement>(`[data-hfocus="${CSS.escape(focusKey)}"]`)
                 ?? document.getElementById('pm-lifeline-head');
@@ -1118,7 +1242,7 @@ export const personModalMethods = uiModule({
         }
         // A name or a place inside a row is its own link (T17); it must not
         // also open the row's couple event.
-        const fromLink = (e: Event): boolean => !!(e.target as HTMLElement).closest('.pm-lifeline-link, .pm-place-badge');
+        const fromLink = (e: Event): boolean => !!(e.target as HTMLElement).closest('.pm-lifeline-link, .pm-place-badge, .pm-house-link');
         body.querySelectorAll<HTMLElement>('.pm-lifeline-row.is-link').forEach(row => {
             const open = () => this.showEditCoupleEventModal(
                 row.dataset.partnershipId as PartnershipId, row.dataset.eventId ?? '');
@@ -1133,6 +1257,13 @@ export const personModalMethods = uiModule({
                 e.stopPropagation();
                 if (btn.dataset.personId) this.openLifelinePerson(btn.dataset.personId as PersonId);
                 else if (btn.dataset.place !== undefined) this.openLifelinePlace(btn.dataset.place, btn);
+            });
+        });
+        body.querySelectorAll<HTMLButtonElement>('.pm-house-link[data-house]').forEach(btn => {
+            btn.addEventListener('click', (e: MouseEvent) => {
+                e.stopPropagation();
+                const house = btn.dataset.house ?? '';
+                this.leavePersonModalThen(() => this.openHouse(house));
             });
         });
         // The state badge of a place without a location opens the same menu as its name.
@@ -1232,36 +1363,21 @@ export const personModalMethods = uiModule({
         if (head) head.setAttribute('aria-expanded', String(!collapsed));
     },
 
-    /** Localized description (HTML, escaped) for one life-timeline point. */
-    lifelineDescription(pt: LifelinePoint): string {
+    /** Localized description (HTML, escaped) for one life-timeline point; another person with the relation (spec 164 §12). */
+    lifelineDescription(pt: LifelinePoint, kin: KinRowCtx): string {
         const pm = strings.personModal;
         const place = this.lifelinePlaceHtml(pt.place);
-        const who = pt.relatedName ? this.lifelinePersonHtml(pt.relatedName, pt.relatedId) : '';
+        const text = kinPointHtml(kin, pt);
+        if (text !== null) return `${text}${pt.kind === 'child' ? '' : place}`;
         switch (pt.kind) {
             case 'birth':
                 return `${pm.lifelineBorn}${place}`;
             case 'death':
                 return `${pm.lifelineDied}${place}`;
-            case 'marriage':
-                return `${pt.relatedName ? pm.lifelineMarried(who) : pm.lifelineMarriedUnknown}${place}`;
-            case 'divorce':
-                if (pt.unmarried) {
-                    return `${pt.relatedName ? pm.lifelineRelationEnded(who) : pm.lifelineRelationEndedUnknown}${place}`;
-                }
-                return `${pt.relatedName ? pm.lifelineDivorced(who) : pm.lifelineDivorcedUnknown}${place}`;
-            case 'child':
-                return pt.relatedName ? pm.lifelineChild(who) : pm.lifelineChildUnknown;
-            case 'childEvent': {
-                // "Marie Nováková: marriage · Praha" — the child named first.
-                const types = pm.lifelineChildEventTypes;
-                const what = pt.childEvent === 'divorce' && pt.unmarried ? types.relationEnded
-                    : types[pt.childEvent ?? 'death'];
-                return `${pm.lifelineChildEvent((who || '?'), what)}${place}`;
-            }
             case 'coupleEvent': {
-                // "Banns — Marie Dvořáková · Dolní Lhota"; witnesses and house go below.
+                // "Banns — wife Marie Dvořáková · Dolní Lhota"; witnesses and house go below.
                 const label = this.escapeHtml(coupleEventLabel({ type: pt.coupleType ?? 'custom', customLabel: pt.customLabel }));
-                return `${pt.relatedName ? pm.lifelinePartnerEvent(label, who) : label}${place}`;
+                return `${kinCoupleEventHtml(kin, pt, label)}${place}`;
             }
             default: {
                 const label = pt.eventType === 'custom'
@@ -1311,55 +1427,355 @@ export const personModalMethods = uiModule({
         hint.appendChild(btn);
     },
 
-    /** Update the modal's photo preview, remove button and size label. */
-    setPhotoPreview(dataUrl: string | undefined): void {
+    /** The dialog's portrait (photoModel) in the preview, in the state the evidence gives it; `arrived`: it just came (fades in). */
+    showPhotoModel(arrived = false): void {
+        this.setPhotoPreview(this.photoModel.value, arrived ? 'loaded' : photoModelState(this.photoModel));
+    },
+
+    /**
+     * Update the modal's photo preview, its buttons, size label and the
+     * sentence of a photo still on its way (spec 116 §4.1): loading (the
+     * initials under the veil), refresh (the stored one under it), failed
+     * (with Try again; a kept older photo works as always), loaded (the one
+     * that came, fading in). Edit crop and Remove wait while it comes.
+     * The preview only shows: Save takes the portrait from photoModel.
+     */
+    setPhotoPreview(dataUrl: string | undefined, state: ImgState = 'none'): void {
         const preview = document.getElementById('photo-preview');
         const removeBtn = document.getElementById('photo-remove-btn');
         const sizeEl = document.getElementById('photo-size');
+        const waiting = state === 'loading' || state === 'refresh';
         if (preview) {
-            // Note: this slot's <img> IS the person's photo when saving, so
-            // nothing decorative may be put here — it would be saved as theirs.
-            preview.innerHTML = dataUrl ? `<img src="${this.escapeHtml(dataUrl)}" alt="">` : '';
+            preview.dataset.look = state === 'loaded' ? 'none' : state;
+            if (state === 'loaded' && dataUrl) {
+                setImgState(preview, 'loaded', dataUrl);
+            } else {
+                const initials = () => {
+                    const value = (id: string) => (document.getElementById(id) as HTMLInputElement | null)?.value.trim() || '';
+                    return personInitials(value('input-firstname'), value('input-lastname')) || '?';
+                };
+                preview.innerHTML = dataUrl ? `<img ${imgSrcAttr(dataUrl)} alt="">`
+                    : state === 'loading' || state === 'failed' ? `<span class="pm-avatar-initials">${this.escapeHtml(initials())}</span>` : '';
+                // A kept older photo whose newer one did not come shows as it is (the sentence says it).
+                setImgState(preview, state === 'failed' && dataUrl ? 'none' : state === 'loaded' ? 'none' : state);
+            }
         }
-        if (removeBtn) removeBtn.style.display = dataUrl ? '' : 'none';
-        for (const id of ['photo-rotate-left', 'photo-rotate-right']) {
-            const b = document.getElementById(id);
-            if (b) b.style.display = dataUrl ? '' : 'none';
-        }
-        if (sizeEl) sizeEl.textContent = dataUrl ? `${Math.round(dataUrlByteSize(dataUrl) / 1024)} kB` : '';
+        const shown = !!dataUrl && !waiting;
+        if (removeBtn) removeBtn.style.display = shown ? '' : 'none';
+        // "Edit crop" only beside a portrait (spec 107 §2).
+        const recropBtn = document.getElementById('photo-recrop-btn');
+        if (recropBtn) recropBtn.style.display = shown ? '' : 'none';
+        if (sizeEl) sizeEl.textContent = shown && dataUrl ? `${Math.round(dataUrlByteSize(dataUrl) / 1024)} kB` : '';
+        this.renderPhotoState(state, !!dataUrl);
         // Mirror the photo into the header avatar (falls back to initials).
         this.updateHeaderAvatar();
+        this.updatePortraitOffer();
     },
 
-    /** Rotate the previewed photo 90° (saved only when the modal is saved). */
-    async rotatePersonPhoto(quarterTurns: number): Promise<void> {
-        const img = document.querySelector('#photo-preview img') as HTMLImageElement | null;
-        const current = img?.getAttribute('src');
-        if (!current) return;
-        try {
-            this.setPhotoPreview(await rotatePhotoDataUrl(current, quarterTurns));
-        } catch (e) {
-            console.error('Photo rotate failed:', e);
+    /**
+     * "Portrait from a photo…" (spec 107 §2): a person without a portrait
+     * who has a photo to offer now gets the link beside the header's context,
+     * the header's circle and the empty preview as buttons into the picker.
+     * A person without such photos (or with a portrait) keeps them quiet.
+     */
+    updatePortraitOffer(): void {
+        const id = this.currentId;
+        const offer = !!id && !this.photoModel.value && canEditPortrait(id)
+            && this.portraitPickerModel(id).shown.length > 0;
+        const label = strings.portrait.fromPhoto;
+        const link = document.getElementById('pm-portrait-link');
+        const sep = document.getElementById('pm-portrait-sep');
+        const ctx = document.getElementById('modal-title');
+        if (link) link.hidden = !offer;
+        const ctxShown = !!ctx?.textContent && ctx.style.display !== 'none';
+        if (sep) sep.hidden = !offer || !ctxShown;
+        const row = link?.parentElement;
+        if (row) row.hidden = !offer && !ctxShown;
+        const avatar = document.getElementById('pm-avatar') as HTMLButtonElement | null;
+        if (avatar) {
+            avatar.disabled = !offer;
+            if (offer) {
+                avatar.setAttribute('aria-label', label);
+                avatar.title = label;
+            } else {
+                avatar.removeAttribute('aria-label');
+                avatar.removeAttribute('title');
+            }
+            // Without the offer only a picture (as the circle was before).
+            if (offer) avatar.removeAttribute('aria-hidden');
+            else avatar.setAttribute('aria-hidden', 'true');
+        }
+        // The empty preview of the photo section: a button into the picker too.
+        const preview = document.getElementById('photo-preview');
+        if (preview) {
+            const pick = offer && !preview.querySelector('img, .pm-avatar-initials');
+            preview.classList.toggle('is-pick', pick);
+            if (pick) {
+                preview.setAttribute('role', 'button');
+                preview.tabIndex = 0;
+                preview.setAttribute('aria-label', strings.labels.photoChoose);
+                preview.setAttribute('aria-haspopup', 'dialog');
+            } else {
+                preview.removeAttribute('role');
+                preview.removeAttribute('tabindex');
+                preview.removeAttribute('aria-label');
+                preview.removeAttribute('aria-haspopup');
+            }
         }
     },
 
-    /** Compress the selected file and show it in the preview. */
+    /** The empty preview chosen (a click, Enter, Space): the picker under it. */
+    photoPreviewPick(e: Event): void {
+        const preview = e.currentTarget as HTMLElement | null;
+        if (!preview?.classList.contains('is-pick')) return;
+        if (e instanceof KeyboardEvent) {
+            if (e.key !== 'Enter' && e.key !== ' ') return;
+            e.preventDefault();
+        }
+        this.choosePersonPhoto(preview);
+    },
+
+    /** The sentence under the photo's buttons: on its way (spinner), or did not come with Try again (neutral, §2). */
+    renderPhotoState(state: ImgState, hasPhoto: boolean): void {
+        const actions = document.querySelector('#person-modal .photo-actions');
+        if (!actions) return;
+        actions.querySelectorAll('.photo-state').forEach(el => el.remove());
+        const p = strings.photos;
+        if (state === 'loading' || state === 'refresh') {
+            const line = document.createElement('span');
+            line.className = 'busy-st photo-state';
+            line.setAttribute('role', 'status');
+            line.innerHTML = `${busySpinHtml(12)}${this.escapeHtml(state === 'refresh' ? p.loadingNew : p.loading)}`;
+            actions.appendChild(line);
+        } else if (state === 'failed') {
+            const key = this.photoModel.key;
+            const line = document.createElement('div');
+            line.className = 'busy-msg photo-state';
+            line.setAttribute('role', 'status');
+            line.innerHTML = `<span>${this.escapeHtml(hasPhoto ? p.failedNew : p.failed)}</span>`
+                + `<button type="button" class="link">${this.escapeHtml(strings.busy.retry)}</button>`;
+            line.querySelector('button')!.addEventListener('click', () => { if (key) imageLoads.retry([key]); });
+            actions.appendChild(line);
+        }
+    },
+
+    /**
+     * Images that come after the tree while the person dialog is open (spec
+     * 116 §4.1): the portrait not changed in the dialog takes the one that
+     * came (the typed fields stay as they are); a change of its state (did
+     * not come, Try again) shows at once.
+     */
+    wirePersonModalImages(): void {
+        if (this.personModalImagesWired || typeof window === 'undefined') return;
+        this.personModalImagesWired = true;
+        // The dialog in use (also while the relationships panel is over it: it comes back as it was left).
+        const open = (): boolean => !!this.currentId && !!this.personModalSnapshot && this.photoModel.key === personPhotoKey(this.currentId);
+        window.addEventListener(IMAGES_ARRIVED_EVENT, (e) => {
+            const keys = (e as CustomEvent<ImagesArrivedDetail>).detail?.keys ?? [];
+            const key = this.photoModel.key;
+            if (!open() || !key || !keys.includes(key)) return;
+            const person = DataManager.getPerson(this.currentId!);
+            if (photoArrived(this.photoModel, keys, person?.photo)) {
+                // Not a change made in the dialog: the snapshot follows, so leaving asks nothing.
+                if (this.personModalSnapshot) this.personModalSnapshot.photo = this.photoModel.value ?? '';
+                this.showPhotoModel(true);
+            } else this.showPhotoModel();
+        });
+        window.addEventListener(IMAGES_STATE_EVENT, () => {
+            if (!open() || !this.photoModel.key || this.photoModel.touched) return;
+            // Drawn again only when its look changes (did not come, asked again).
+            if (document.getElementById('photo-preview')?.dataset.look !== photoModelState(this.photoModel)) this.showPhotoModel();
+        });
+    },
+
+    /**
+     * "Choose photo": the photos of the person a portrait can be cut from
+     * (spec 107 "Portrait from a photo"), or straight the file picker when
+     * there are none (and for a person not saved yet).
+     */
+    choosePersonPhoto(anchor: HTMLElement): void {
+        if (this.currentId) {
+            this.openPortraitPicker(this.currentId, anchor, { where: 'dialog' });
+            return;
+        }
+        (document.getElementById('input-photo') as HTMLInputElement | null)?.click();
+    },
+
+    /**
+     * A chosen file opens the portrait editor (spec 107 §1): Done shows the
+     * portrait in the preview and keeps the whole photo and the crop until the
+     * dialog is saved (then an attachment and the portrait's source); Cancel
+     * leaves the dialog as it was.
+     */
     async handlePhotoInput(event: Event): Promise<void> {
         const input = event.target as HTMLInputElement;
         const file = input.files?.[0];
         input.value = '';  // allow re-selecting the same file
         if (!file) return;
+        await this.portraitIntoPersonModal({ source: file, fileName: file.name, replace: true });
+    },
+
+    /** The person as the open form has them now (name, gender, dates): the portrait editor's card preview. */
+    personFromForm(): Person {
+        const value = (id: string): string => (document.getElementById(id) as HTMLInputElement | null)?.value.trim() ?? '';
+        const base = this.currentId ? DataManager.getPerson(this.currentId) : undefined;
+        const gender = value('input-gender');
+        return {
+            ...(base ?? { id: '' as PersonId, partnerships: [], parentIds: [], childIds: [] }),
+            firstName: value('input-firstname'),
+            lastName: value('input-lastname'),
+            gender: isGender(gender) ? gender : 'unknown',
+            birthDate: normalizeDateInput(value('input-birthdate')) || undefined,
+            deathDate: normalizeDateInput(value('input-deathdate')) || undefined,
+        } as Person;
+    },
+
+    /**
+     * The portrait from the editor still in the preview, ready for Save: the
+     * whole photo as an attachment, or the attachment / couple's photo it was
+     * cut from, the portrait's source naming it with its crop (spec 107 §1,
+     * §2, §4). Null once the preview shows something else (removed, another
+     * person's form).
+     */
+    pendingPortraitFor(photo: string | undefined): PendingPortrait | null {
+        const p = this.pendingPortrait;
+        return p && photo && p.photo === photo ? p : null;
+    },
+
+    /** Save the pending portrait's original as the person's attachment (a new file); the source for updatePerson. */
+    attachPendingPortrait(personId: PersonId, pending: PendingPortrait | null): { photoSource?: PortraitSource } {
+        if (!pending) return {};
+        // A research's picture: the tree's file at the person now, in Save's step (1121).
+        if (pending.link) {
+            const origin = linkPortraitFile(personId, pending.link);
+            return origin ? { photoSource: { ...origin, ...pending.crop } } : {};
+        }
+        if (pending.origin) {
+            // Cut from what the tree has: only while it is still there.
+            const person = DataManager.getPerson(personId);
+            return person && portraitOriginImage(person, pending.origin) ? { photoSource: { ...pending.origin, ...pending.crop } } : {};
+        }
+        if (!pending.original) return {};
+        const meta = pending.originalMeta;
+        const att = DataManager.addAttachment(personId, {
+            name: pending.fileName || 'photo.jpg',
+            mimeType: 'image/jpeg',
+            dataUrl: pending.original,
+            sizeBytes: dataUrlByteSize(pending.original),
+            ...(meta ? { original: meta } : {}),
+        });
+        // The file as it was goes to the research as that attachment's original (spec 108 K2.4), once saved.
+        const file = pending.file;
+        if (att && meta && file) setTimeout(() => { void this.sendPortraitOriginal(personId, meta, file); }, 0);
+        return att ? { photoSource: { attachmentId: att.id, ...pending.crop } } : {};
+    },
+
+    /**
+     * "Edit crop" in the dialog (spec 107 §2): the portrait in the preview
+     * over its original — a new file still waiting for Save, or the
+     * attachment / couple's photo the person's portrait names — else within
+     * the finished square, "Choose the photo again…" opening the file picker.
+     */
+    async recropPersonPhoto(): Promise<void> {
+        const photo = this.photoModel.value;
+        if (!photo) return;
+        // Not over a photo still on its way (the button is hidden then, spec 116 §4.3).
+        if (!canRecropPhoto(this.photoModel)) {
+            this.showToast(strings.photos.recropWait);
+            return;
+        }
+        if (this.currentId && !canEditPortrait(this.currentId)) return;
+        const pending = this.pendingPortraitFor(photo);
+        const linked = pending?.link ? portraitLinkImage(pending.link) : null;
+        if (pending?.link && linked) {
+            await this.portraitIntoPersonModal({ source: linked, initial: pending.crop, link: pending.link });
+            return;
+        }
+        if (pending?.original) {
+            await this.portraitIntoPersonModal({ source: pending.original, initial: pending.crop, original: pending.original, fileName: pending.fileName,
+                ...(pending.file ? { file: pending.file } : {}), ...(pending.originalMeta ? { originalMeta: pending.originalMeta } : {}) });
+            return;
+        }
+        const stored = this.currentId ? DataManager.getPerson(this.currentId) : null;
+        const origin = pending ? pending.origin ?? null
+            : stored?.photo === photo && stored.photoSource ? portraitOriginOf(stored.photoSource) : null;
+        const crop = pending ? pending.crop : stored?.photoSource ? portraitCropOf(stored.photoSource) : undefined;
+        const image = stored && origin ? portraitOriginImage(stored, origin) : null;
+        if (image && origin) {
+            await this.portraitIntoPersonModal({ source: image, initial: crop, origin });
+            return;
+        }
+        await this.portraitIntoPersonModal({
+            source: photo,
+            squareOnly: true,
+            onChooseAgain: () => document.getElementById('input-photo')?.click(),
+        });
+    },
+
+    /**
+     * Open the portrait editor over the person dialog and put its portrait
+     * into the preview (saved with the dialog). `origin`: cut from the
+     * person's attachment or the couple's photo; `original`: a new file's
+     * whole photo; neither (squareOnly): no source.
+     */
+    async portraitIntoPersonModal(opts: {
+        source: string | Blob;
+        initial?: PortraitCrop;
+        origin?: PortraitOrigin;
+        original?: string;
+        fileName?: string;
+        squareOnly?: boolean;
+        onChooseAgain?: () => void;
+        /** Another photo for a person with a portrait: Current → New. */
+        replace?: boolean;
+        /** A recrop of a new file still waiting for Save: the file and its original's identity (spec 108 K2.4). */
+        file?: Blob;
+        originalMeta?: MediaOriginal;
+        /** A research's picture: it becomes the tree's file at the person on Save (1121). */
+        link?: PortraitFileLink;
+    }): Promise<void> {
+        const current = this.photoModel.value;
+        let result: Awaited<ReturnType<typeof openPortraitEditor>>;
         try {
-            const dataUrl = await compressPhoto(file);
-            this.setPhotoPreview(dataUrl);
+            result = await openPortraitEditor({
+                source: opts.source,
+                squareOnly: opts.squareOnly,
+                onChooseAgain: opts.onChooseAgain,
+                steps: [{ person: this.personFromForm(), ...(opts.initial ? { initial: opts.initial } : {}), ...(opts.replace && current ? { current } : {}) }],
+            });
         } catch (e) {
             console.error('Photo processing failed:', e);
             this.showAlert(strings.personModal.photoError, 'error');
+            return;
+        }
+        const step = result?.steps[0];
+        if (!result || !step) return;
+        // The person's own choice: Save writes it, and a photo on its way no longer comes over it (spec 116 I2).
+        setModelPhoto(this.photoModel, step.photo);
+        this.showPhotoModel();
+        const original = result.original ?? opts.original;
+        const pending: PendingPortrait | null = opts.squareOnly ? null
+            : opts.link ? { photo: step.photo, crop: step.crop, link: opts.link }
+            : opts.origin ? { photo: step.photo, crop: step.crop, origin: opts.origin }
+            : original ? { photo: step.photo, crop: step.crop, original, fileName: opts.fileName ?? '' }
+            : null;
+        this.pendingPortrait = pending;
+        // The attachment named as the portrait's source shows its tag at once.
+        this.renderAttachmentsList();
+        // A new file: its original's identity, taken while the file is at hand, for a research that keeps it
+        // (spec 108 K2.4) — put on the pending portrait when it is still the one waiting (Save may come first).
+        const file = opts.file ?? (opts.source instanceof Blob ? opts.source : undefined);
+        if (pending?.original && file) {
+            const meta = opts.originalMeta ?? await this.preparePhotoOriginal(file, opts.fileName || (file instanceof File ? file.name : '') || 'photo.jpg', 'portrait');
+            if (meta && this.pendingPortrait === pending) { pending.file = file; pending.originalMeta = meta; }
         }
     },
 
     removePersonPhoto(): void {
-        this.setPhotoPreview(undefined);
+        setModelPhoto(this.photoModel, undefined);
+        this.showPhotoModel();
+        // The Portrait tag leaves the source attachment (spec 107 §4).
+        this.renderAttachmentsList();
     },
 
     /**
@@ -1496,6 +1912,10 @@ export const personModalMethods = uiModule({
         // The suggestion only under the empty field, the choice of the
         // surname in use only under the filled one: never both.
         const suggestion = show && !readOnly && !filled ? this.currentMarriedSuggestion() : null;
+        // Which surname goes where (the maiden name holds the one from birth),
+        // while a woman's married surname is still empty.
+        const hint = document.getElementById('married-surname-hint');
+        if (hint) hint.hidden = !(show && !readOnly && !filled && female);
         this.refreshPrimaryNameChoice(show && filled, readOnly);
         const chip = document.getElementById('married-suggestion');
         const main = document.getElementById('married-suggestion-main');
@@ -1661,6 +2081,8 @@ export const personModalMethods = uiModule({
     },
 
     savePerson(): void {
+        // The tree is being replaced (a load of the research's version): the edit waits, the dialog stays (§2.6).
+        if (TreeEditLock.refuse()) return;
         const firstNameInput = document.getElementById('input-firstname') as HTMLInputElement;
         const lastNameInput = document.getElementById('input-lastname') as HTMLInputElement;
         const genderSelect = document.getElementById('input-gender') as HTMLSelectElement;
@@ -1683,6 +2105,8 @@ export const personModalMethods = uiModule({
             .split(',').map(v => v.trim()).filter(Boolean);
         const refn = (document.getElementById('input-refn') as HTMLInputElement | null)?.value.trim() || '';
         const question = (document.getElementById('input-question') as HTMLInputElement | null)?.value.trim() || '';
+        // The contact: addresses separated by commas, semicolons or spaces.
+        const emails = emailsFromInput((document.getElementById('input-emails') as HTMLInputElement | null)?.value ?? '');
         const occupation = (document.getElementById('input-occupation') as HTMLInputElement | null)?.value.trim() || '';
         const residence = (document.getElementById('input-residence') as HTMLInputElement | null)?.value.trim() || '';
         // Explicit alive/deceased override; a death date already implies deceased.
@@ -1691,9 +2115,13 @@ export const personModalMethods = uiModule({
         // forever (review S2).
         const deceasedChecked = (document.getElementById('input-is-deceased') as HTMLInputElement)?.checked || false;
         const deceasedToggled = !!this.personModalSnapshot && deceasedChecked !== this.personModalSnapshot.deceased;
-        // Current photo from the preview (data URL) or none.
-        const photoImg = document.querySelector('#photo-preview img') as HTMLImageElement | null;
-        const photo = photoImg?.getAttribute('src') || undefined;
+        // The dialog's portrait (never what the preview shows): written only when changed here, so a
+        // photo still on its way is neither emptied nor overwritten with the older one (spec 116 I2).
+        const photo = this.photoModel.value;
+        const photoFields = photoSaveFields(this.photoModel);
+        // A portrait from the editor: its original goes to the attachments, the portrait names it.
+        const pendingPortrait = this.pendingPortraitFor(photo);
+        this.pendingPortrait = null;
 
         if (birthDate === null || deathDate === null) {
             this.clearDialogStack();
@@ -1718,7 +2146,12 @@ export const personModalMethods = uiModule({
         if (this.currentId) {
             // Update existing — person fields and quick events are ONE undo step.
             const id = this.currentId;
-            DataManager.runBatch(strings.undo.editPerson(auditPersonName(DataManager.getPerson(id))), () => {
+            // A satellite's edit carries the form: refused by the main window, the dialog opens again with it (spec 079 §3.4).
+            const modalEl = document.getElementById('person-modal');
+            const draft: PersonDraft | null = DataManager.isWindowCopy() && modalEl
+                ? { kind: 'person', tree: DataManager.getCurrentTreeId() ?? '', personId: id, fields: readFormFields(modalEl) }
+                : null;
+            DataManager.runWithEditContext(draft, () => DataManager.runBatch(strings.undo.editPerson(auditPersonName(DataManager.getPerson(id))), () => {
                 DataManager.updatePerson(id, {
                     firstName,
                     lastName,
@@ -1737,10 +2170,12 @@ export const personModalMethods = uiModule({
                     nameVariants,
                     refn,
                     question,
+                    emails,
                     // A death date implies deceased; otherwise only a toggle speaks.
                     ...(deathDate ? { isDeceased: undefined }
                         : deceasedToggled ? { isDeceased: deceasedChecked } : {}),
-                    photo,
+                    ...photoFields,
+                    ...this.attachPendingPortrait(id, pendingPortrait),
                     story: this.collectStory(DataManager.getPerson(id)?.story)
                 });
                 // Only a quick field the user actually changed touches the
@@ -1751,7 +2186,7 @@ export const personModalMethods = uiModule({
                 if (!snapshot || residence !== snapshot.residence.trim()) {
                     this.syncQuickEvent(id, 'residence', 'place', residence);
                 }
-            });
+            }));
         } else {
             // Create new — create + details + quick events are ONE undo step.
             const story = this.collectStory(undefined);
@@ -1764,8 +2199,8 @@ export const personModalMethods = uiModule({
                     ...(details.marriedSurname && this.primaryNameDraft ? { primaryName: this.primaryNameDraft } : {}),
                 });
                 // Update with extended info if provided
-                if (birthDate || birthPlace || deathDate || deathPlace || notes || refn || question
-                    || photo || story || nameVariants.length > 0 || (deceasedChecked && !deathDate)
+                if (birthDate || birthPlace || deathDate || deathPlace || notes || refn || question || emails.length > 0
+                    || photoFields.photo || story || nameVariants.length > 0 || (deceasedChecked && !deathDate)
                     || Object.values(details).some(Boolean)) {
                     DataManager.updatePerson(created.id, {
                         birthDate,
@@ -1777,9 +2212,11 @@ export const personModalMethods = uiModule({
                         nameVariants,
                         refn,
                         question,
+                        emails,
                         // Ticked while adding = known to be deceased (was ignored).
                         ...(deceasedChecked && !deathDate ? { isDeceased: true } : {}),
-                        photo,
+                        ...photoFields,
+                        ...this.attachPendingPortrait(created.id, pendingPortrait),
                         story
                     });
                 }
@@ -1795,6 +2232,7 @@ export const personModalMethods = uiModule({
             // which is where relatives get added. Non-blocking, auto-dismisses.
             createdFirstId = newPerson.id;
         }
+        photoSaved(this.photoModel);
 
         this.forceCloseModal();
         TreeRenderer.render();
@@ -1873,8 +2311,34 @@ export const personModalMethods = uiModule({
         this.forceCloseModal();
     },
 
+    /**
+     * The person dialog's edit the main window refused (spec 079 §3.4): the
+     * fresh tree is in; the dialog opens again for that person with the fields
+     * as they were typed and the conflict said at its top. Save sends a new
+     * edit. False when the person is not in this tree.
+     */
+    reopenPersonDraft(draft: PersonDraft): boolean {
+        const id = draft.personId as PersonId;
+        if (DataManager.getCurrentTreeId() !== draft.tree || !DataManager.getPerson(id)) return false;
+        this.showEditPersonModal(id);
+        const modal = document.getElementById('person-modal');
+        if (!modal?.classList.contains('active')) return false;
+        writeFormFields(modal, draft.fields);
+        const header = modal.querySelector('.pm-header');
+        if (header) {
+            const notice = document.createElement('p');
+            notice.className = 'form-notice pm-window-conflict';
+            notice.setAttribute('role', 'alert');
+            notice.textContent = strings.win.editConflict;
+            header.after(notice);
+        }
+        return true;
+    },
+
     forceCloseModal(): void {
+        document.querySelectorAll('#person-modal .pm-window-conflict').forEach(n => n.remove());
         this.closePersonModalRodMenu();
+        this.closePortraitPicker(false, 'dialog');
         this.closeResearchConflictPanel({ focus: false });
         this.closeLifelineHistoryPopups();
         this.dropLifelineHistoryToastLift();
@@ -1908,20 +2372,19 @@ export const personModalMethods = uiModule({
         const notes = (document.getElementById('input-notes') as HTMLTextAreaElement)?.value || '';
         const refn = (document.getElementById('input-refn') as HTMLInputElement)?.value || '';
         const question = (document.getElementById('input-question') as HTMLInputElement)?.value || '';
+        const emails = (document.getElementById('input-emails') as HTMLInputElement | null)?.value || '';
         const occupation = (document.getElementById('input-occupation') as HTMLInputElement | null)?.value || '';
         const residence = (document.getElementById('input-residence') as HTMLInputElement | null)?.value || '';
         const nameVariants = (document.getElementById('input-name-variants') as HTMLInputElement | null)?.value || '';
         const deceased = (document.getElementById('input-is-deceased') as HTMLInputElement | null)?.checked ?? false;
-        const photo = (document.querySelector('#photo-preview img') as HTMLImageElement | null)?.getAttribute('src') || '';
-
         const story = this.storySnapshot();
 
         return firstName !== s.firstName || lastName !== s.lastName || gender !== s.gender
             || birthDate !== s.birthDate || birthPlace !== s.birthPlace
             || deathDate !== s.deathDate || deathPlace !== s.deathPlace
-            || notes !== s.notes || refn !== s.refn || question !== s.question
+            || notes !== s.notes || refn !== s.refn || question !== s.question || emails !== s.emails
             || occupation !== s.occupation || residence !== s.residence
-            || nameVariants !== s.nameVariants || deceased !== s.deceased || photo !== s.photo
+            || nameVariants !== s.nameVariants || deceased !== s.deceased || photoChanged(this.photoModel, s.photo)
             || story.storyTitle !== s.storyTitle || story.storyText !== s.storyText
             || this.personDetailsSnapshot() !== s.details
             // A suggestion hidden with × is kept only by saving.
@@ -1967,6 +2430,11 @@ export const personModalMethods = uiModule({
         const primaryNow = person.marriedSurname?.trim() && isPrimaryName(person.primaryName) ? person.primaryName : undefined;
         if (this.primaryNameDraft === this.primaryNameInitial) this.primaryNameDraft = primaryNow;
         this.primaryNameInitial = primaryNow;
+        // A portrait not changed in the dialog follows the data too.
+        if (photoFollowsData(this.photoModel, person.photo)) {
+            snap.photo = this.photoModel.value ?? '';
+            this.showPhotoModel();
+        }
         this.syncGenderSegment();
         this.refreshMarriedSurname();
         this.updateBirthEstimate(person);
@@ -1974,6 +2442,7 @@ export const personModalMethods = uiModule({
         this.updatePersonModalHeader(person, person.isPlaceholder ? strings.personModal.completeTitle : strings.personModal.editTitle);
         this.renderEventsList();
         this.markResearchConflicts(id);
+        this.renderPersonReliability(id);
     },
 
     /**

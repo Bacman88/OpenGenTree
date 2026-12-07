@@ -27,7 +27,8 @@ import type { StromData, TreeId, Person } from '../types.js';
 import { strings } from '../strings.js';
 import { formatFlexDate } from '../dates.js';
 import { uiModule } from './module.js';
-import type { ValidationRowExtra } from './tree-stats.js';
+import type { ValidationRowExtra } from './tree-health-errors-ui.js';
+import { bridgeHereOrMain } from '../windows/window-sat-research.js';
 
 interface TreeVerdicts {
     rid: string;
@@ -37,8 +38,13 @@ interface TreeVerdicts {
     verdicts: Map<string, DuplicateVerdict | null>;
     /** Pairs whose order and setting aside are applied (else only their label shows). */
     settled: Set<string>;
-    /** `loading` — asked, `done` — answered, `off` — not running, refused or no answer (one sentence). */
-    state: 'loading' | 'done' | 'off';
+    /**
+     * `loading` — asked, `done` — answered, `off` — not running or refused (one sentence), `silent` — no answer
+     * within 15 s (a sentence with Try again under the group's head).
+     */
+    state: 'loading' | 'done' | 'off' | 'silent';
+    /** What the last opening asked with (Try again asks it anew). */
+    asked?: { data: StromData; issues: readonly ValidationIssue[] };
     /** Bumped at each opening: a reply of an older one only fills the verdicts in. */
     opening: number;
 }
@@ -76,8 +82,11 @@ export const duplicateVerdictsMethods = uiModule({
     async startDuplicateVerdicts(treeId: string, data: StromData, issues: readonly ValidationIssue[]): Promise<void> {
         const opening = ++openings;
         const rid = researchOf(treeId);
-        const up = !!rid && this.researchBridgeUp(rid) && !!bridgeBase(rid);
-        const mode = verdictsMode({
+        const where = rid ? bridgeHereOrMain(this.researchBridgeUp(rid), bridgeBase(rid)) : 'down';
+        const up = where === 'here';
+        // A window of its own while the main window holds the bridge: the research's verdicts are asked there, so
+        // none are shown here (never "when the research runs" while it runs there).
+        const mode = where === 'main' ? 'none' : verdictsMode({
             research: !!rid,
             bridgeUp: up,
             featureNow: !!rid && up && (this.researchStatusOf(rid)?.features ?? []).includes(DUPLICATES_JUDGE_FEATURE),
@@ -97,6 +106,7 @@ export const duplicateVerdictsMethods = uiModule({
             byTree.set(treeId, entry);
         }
         entry.opening = opening;
+        entry.asked = { data, issues };
         // A new opening: what was got so far takes its place in the order.
         for (const key of entry.verdicts.keys()) entry.settled.add(key);
         if (mode === 'off') {
@@ -114,10 +124,11 @@ export const duplicateVerdictsMethods = uiModule({
         this.redrawDuplicateVerdicts(treeId);
         const base = bridgeBase(rid)!;
         const got = new Map<string, DuplicateVerdict | null>();
-        let failed = false;
+        let failed: false | 'off' | 'silent' = false;
         for (const chunk of judgeRequests(missing)) {
             const reply = await postDuplicates(base, chunk);
-            if (!reply) { failed = true; break; }
+            if (reply === 'timeout') { failed = 'silent'; break; }
+            if (!reply) { failed = 'off'; break; }
             for (const pv of reply.verdicts) got.set(pv.key, pv.verdict);
             // A pair the research left out: no verdict (not asked again for this head).
             for (const [a, b] of chunk) {
@@ -126,9 +137,11 @@ export const duplicateVerdictsMethods = uiModule({
             }
         }
         if (byTree.get(treeId) !== entry) return;
+        // What came before the failure stays (those pairs are not asked again).
+        for (const [key, v] of got) entry.verdicts.set(key, v);
         if (failed) {
-            // As not running; not asked again while this dialog is open.
-            if (entry.opening === opening) entry.state = 'off';
+            // Not running: not asked again while this dialog is open; no answer in time: said, with Try again.
+            if (entry.opening === opening) entry.state = failed;
             this.redrawDuplicateVerdicts(treeId);
             return;
         }
@@ -139,10 +152,24 @@ export const duplicateVerdictsMethods = uiModule({
         this.redrawDuplicateVerdicts(treeId);
     },
 
+    /** Try again after no answer: the same opening's findings asked anew. */
+    retryDuplicateVerdicts(treeId: string): void {
+        const asked = byTree.get(treeId)?.asked;
+        if (asked) void this.startDuplicateVerdicts(treeId, asked.data, asked.issues);
+    },
+
+    /** Under the group's head (validationGroupMsgHtml): no answer in time, said with Try again (§10.3). */
+    duplicateVerdictMsgHtml(type: string, treeId: string): string {
+        if (type !== DUP || byTree.get(treeId)?.state !== 'silent') return '';
+        const esc = (t: string): string => this.escapeHtml(t);
+        return `<div class="busy-msg is-err vq-group-msg" role="alert"><span class="busy-msg__text">${esc(strings.treeManager.verdictsSilent)}</span>`
+            + `<button type="button" class="link busy-msg__retry" data-vq="verdictsRetry" data-focus-key="verdictsRetry">${esc(strings.busy.retry)}</button></div>`;
+    },
+
     /** The group of possible duplicates of this tree's open dialog shows its rows now. */
     duplicateGroupOpenNow(treeId: string): boolean {
-        if (this.treeValidationOpenFor() !== treeId) return false;
-        return !!document.querySelector(`#tree-validation-modal .vq-group[data-type="${DUP}"] .vq-rows`);
+        if (this.healthErrorsOpenFor() !== treeId) return false;
+        return !!document.querySelector(`#health-errors .vq-group[data-type="${DUP}"] .vq-rows`);
     },
 
     /** The group was opened or closed: the verdicts that came meanwhile take their place. */
@@ -153,14 +180,14 @@ export const duplicateVerdictsMethods = uiModule({
     },
 
     redrawDuplicateVerdicts(treeId: string): void {
-        if (this.treeValidationOpenFor() === treeId) void this.refreshTreeValidationDialog(treeId);
+        if (this.healthErrorsOpenFor() === treeId) void this.refreshHealthErrors(treeId);
     },
 
     /** What a possible duplicate shows of the research's verdict (validationRowExtra). */
     duplicateVerdictRowExtra(issue: ValidationIssue, treeId: string, data: StromData): ValidationRowExtra | null {
         if (issue.type !== DUP) return null;
         const entry = byTree.get(treeId);
-        if (!entry || entry.state === 'off') return null;
+        if (!entry || entry.state === 'off' || entry.state === 'silent') return null;
         const found = verdictOf(entry, issue, data);
         if (!found) return null;
         const { v, pair } = found;
@@ -200,6 +227,8 @@ export const duplicateVerdictsMethods = uiModule({
         const entry = byTree.get(treeId);
         if (!entry) return '';
         const s = strings.treeManager;
+        // No answer in time: the sentence under the head says it (duplicateVerdictMsgHtml).
+        if (entry.state === 'silent') return '';
         return entry.state === 'loading' ? s.verdictsLoading : entry.state === 'done' ? s.verdictsAssessed : s.verdictsNoBridge;
     },
 
@@ -213,7 +242,7 @@ export const duplicateVerdictsMethods = uiModule({
             <button type="button" class="vq-aside-head" data-vq="aside" data-type="${esc(type)}"
                 data-focus-key="aside:${esc(type)}" aria-expanded="${open}">
                 <span class="vq-aside-label">${esc(strings.treeManager.verdictsGroup(aside.length))}</span>
-                <span class="vq-chev" aria-hidden="true">${open ? '▼' : '▶'}</span>
+                <span class="vq-chev" aria-hidden="true">${open ? '▼' : '▶\uFE0E'}</span>
             </button>`;
         if (open) {
             for (const issue of aside) {
@@ -230,17 +259,17 @@ export const duplicateVerdictsMethods = uiModule({
     /** Merge… on a pair the research takes for one person: the existing person merge, the two chosen. */
     async mergeDuplicateFromValidation(treeId: string, keepId: string, otherId: string): Promise<void> {
         if (TreeManager.getActiveTreeId() !== treeId) await this.switchToTree(treeId as TreeId);
-        if (TreeManager.getActiveTreeId() !== treeId || this.treeValidationReadOnly(treeId)) return;
-        // The validation stays on the stack: closing the merge brings it back, redrawn.
-        if (this.dialogStack[this.dialogStack.length - 1] !== 'tree-validation-modal') this.pushDialog('tree-validation-modal');
-        this.closeDialogById('tree-validation-modal');
+        if (TreeManager.getActiveTreeId() !== treeId || this.healthReadOnly(treeId)) return;
+        // The report stays on the stack: closing the merge brings it back, redrawn.
+        if (this.dialogStack[this.dialogStack.length - 1] !== 'tree-health-modal') this.pushDialog('tree-health-modal');
+        this.closeDialogById('tree-health-modal');
         this.pushDialog('person-merge-modal');
         this.showPersonMergeDialog(keepId as never, otherId as never);
     },
 
     /** "Load the new version" (merged in the research): the dialogs closed, the research's version loaded as from its menu. */
     async loadNewVersionFromValidation(treeId: string): Promise<void> {
-        this.closeTreeValidationDialog();
+        this.closeTreeHealthReport(false);
         if (this.isTreeOverviewOpen()) this.closeTreeOverview();
         this.closeTreeManagerDialog();
         this.clearDialogStack();

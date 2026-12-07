@@ -1,5 +1,5 @@
 import { test, expect, Page } from '@playwright/test';
-import { openApp, card } from './helpers.js';
+import { openApp, card, mergeCreateNewTree } from './helpers.js';
 
 /**
  * The couple's own events (banns, a census…) in the relationships panel, the
@@ -44,8 +44,8 @@ async function setup(page: Page, width = 1440, height = 900): Promise<void> {
     await page.setViewportSize({ width, height });
     await openApp(page);
     await dropFile(page, ged());
-    await page.locator('.modal-overlay.active').getByText('Import as a new tree', { exact: true }).first().click();
-    await page.locator('.modal-overlay.active button.primary', { hasText: 'Import' }).click();
+    // A dropped GEDCOM file opens the import guide (spec 134 §2): New tree.
+    await mergeCreateNewTree(page, page.locator('#merge-modal'));
     await expect(card(page, 'Jan')).toBeVisible();
 }
 
@@ -126,8 +126,8 @@ test.describe("couple's events", () => {
         await expect(page.locator('#event-editor-title')).toHaveText('Edit couple event');
         await expect(page.locator('#event-editor-subtitle')).toHaveText('Jan Vlk & Marie Dvořáková');
         await expect(page.locator('#event-participants-label')).toHaveText(/^Witnesses and others/);
-        // Its long hint still folds into the label's "?".
-        await expect(page.locator('#event-participants-label .hint-toggle')).toHaveCount(1);
+        // Its "?" stands beside the label and opens the help (061; field-hints.spec.ts).
+        await expect(page.locator('#event-participants-section .field-label-row > .help-mark')).toHaveCount(1);
         await expect(page.locator('#btn-delete-event')).toBeVisible();
         const more = page.locator('#event-details .detail-more');
         await expect(more).toHaveText('+ age, address');
@@ -205,7 +205,7 @@ test.describe("couple's events", () => {
         const lifeline = page.locator('#pm-lifeline-body');
         await expect(lifeline.locator('.pm-lifeline-row.is-link')).toHaveCount(3);
         const banns = lifeline.locator('.pm-lifeline-row.is-link').first();
-        await expect(banns.locator('.pm-lifeline-desc')).toContainText('Banns — Marie Dvořáková · Dolní Lhota');
+        await expect(banns.locator('.pm-lifeline-desc')).toContainText('Banns — wife Marie Dvořáková · Dolní Lhota');
         await expect(banns.locator('.event-details-line')).toHaveText('witnesses Josef Kříž, Václav Dvořák');
         await expect(lifeline.locator('.pm-lifeline-row.is-link').nth(1).locator('.pm-lifeline-year')).toHaveText('1890–1900');
         await expect(lifeline).not.toContainText('Křest dítěte manželů');

@@ -1,5 +1,5 @@
 import { test, expect, Page } from '@playwright/test';
-import { openApp, card, seedSetting, cardBoxesMatchLayout } from './helpers.js';
+import { openApp, card, seedSetting, cardBoxesMatchLayout, mergeCreateNewTree } from './helpers.js';
 
 /**
  * The "Custom" card's labels style, the years under the name, a long name in
@@ -47,8 +47,7 @@ async function setup(page: Page, fields: Record<string, unknown> | null, width =
     if (fields) await seedSetting(page, 'cardFields', fields);
     await openApp(page);
     await dropFile(page, ged(childName));
-    await page.locator('.modal-overlay.active').getByText('Import as a new tree', { exact: true }).first().click();
-    await page.locator('.modal-overlay.active button.primary', { hasText: 'Import' }).click();
+    await mergeCreateNewTree(page, page.locator('#merge-modal'));
     await expect(card(page, (childName ?? 'Anna').split(' ')[0])).toBeVisible();
     await expect.poll(() => page.evaluate(() => document.body.dataset.cardDensity)).toBe('custom');
     await page.evaluate(() => document.fonts.ready);
@@ -405,9 +404,10 @@ test.describe('card presets (U02)', () => {
             expect(Math.abs(allBox.width - panel.width)).toBeLessThan(1);
             expect(Math.round(allBox.height)).toBeGreaterThanOrEqual(44);
             expect(await allBtn.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
-            // The pressed style stands out from the other in either theme.
-            const bg = await host.locator('.card-look-style .segment-btn').evaluateAll(bs => bs.map(b => getComputedStyle(b).backgroundColor));
-            expect(bg[0]).not.toBe(bg[1]);
+            // The pressed style stands out from the other in either theme: its
+            // selection line (an inset ring) and bold label, the fill stays.
+            const look = await host.locator('.card-look-style .segment-btn').evaluateAll(bs => bs.map(b => getComputedStyle(b).boxShadow + ' ' + getComputedStyle(b).fontWeight));
+            expect(look[0]).not.toBe(look[1]);
             expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
             expect(await page.locator('#settings-modal .modal').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
             await page.evaluate(() => window.Strom.UI.setLanguage('en'));
@@ -437,8 +437,7 @@ test.describe('"+1" after the marriage\'s place (U02)', () => {
             await seedSetting(page, 'cardFields', { style, on: ['birth', 'marriage'], place: ['birth', 'marriage'], lines: 2 });
             await openApp(page);
             await dropFile(page, twice());
-            await page.locator('.modal-overlay.active').getByText('Import as a new tree', { exact: true }).first().click();
-            await page.locator('.modal-overlay.active button.primary', { hasText: 'Import' }).click();
+            await mergeCreateNewTree(page, page.locator('#merge-modal'));
             await expect(card(page, 'Jan')).toBeVisible();
             await page.evaluate(() => {
                 const jan = window.Strom.DataManager.getAllPersons().find(p => p.firstName === 'Jan')!;

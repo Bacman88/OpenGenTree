@@ -13,7 +13,7 @@ import { openApp, createFirstPerson, card } from './helpers.js';
 /** Load the built-in sample tree (the Berg family) from the empty state. */
 async function loadSample(page: Page): Promise<void> {
     await openApp(page);
-    await page.getByRole('button', { name: 'Try a sample tree' }).click();
+    await page.getByRole('button', { name: 'Try the small sample' }).click();
     await expect(page.locator('#empty-state')).toBeHidden();
     await expect(card(page, 'Johan')).toBeVisible();
 }
@@ -44,7 +44,7 @@ test('R1: the descendants view exports a non-empty poster SVG with a card per vi
     // Non-empty, and one card rect (Letopis card fill) per laid-out person.
     expect(svg.length).toBeGreaterThan(200);
     expect(svg).toContain('<svg');
-    // (rx 8: the card; the marriage-order pills share the fill at rx 8.5.)
+    // (rx 8: the card; the marriage-order pills share the fill at rx 3.5.)
     const cardCount = (svg.match(/rx="8" fill="#fffdf8"/g) || []).length;
     expect(cardCount).toBe(positionCount);
     // Connections are drawn (parent→child stems) — the poster is not just cards.
@@ -176,16 +176,17 @@ test('R4: Data quality in the tree overview shows all its blocks', async ({ page
     const quality = page.locator('#tree-overview-modal .tov-sec[data-section="quality"]');
     await expect(quality).toHaveAttribute('data-ready', 'true');
 
-    // Five blocks: consistency, completeness, where evidence is missing,
-    // structure, quick actions.
-    await expect(quality.locator('.tov-block')).toHaveCount(5);
-    await expect(quality.locator('.tov-block').nth(2)).toHaveAttribute('data-block', 'evidence');
+    // Six blocks: the tree check (091), consistency, completeness, where
+    // evidence is missing, structure, quick actions.
+    await expect(quality.locator('.tov-block')).toHaveCount(6);
+    await expect(quality.locator('.tov-block').first()).toHaveAttribute('data-block', 'check');
+    await expect(quality.locator('.tov-block').nth(3)).toHaveAttribute('data-block', 'evidence');
     // Completeness: birth date, death date (among the deceased), birthplace, photo
     // (the share with a source is the header's number, not repeated here).
     await expect(quality.locator('.tov-comp-row')).toHaveCount(4);
     // Structure: the unions, all in one family.
     await expect(quality.locator('[data-block="structure"]')).toContainText('All people are connected into one family.');
-    // Quick actions: validation details, clean places, split into families.
+    // Quick actions: data issues, clean places, split into families.
     await expect(quality.locator('[data-block="actions"] .tov-btn')).toHaveCount(3);
 
     // The header counts the real persons in the sample.

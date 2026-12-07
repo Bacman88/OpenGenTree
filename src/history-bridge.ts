@@ -12,8 +12,13 @@
  * JSON, no cookies) like the other writes; replies typed; never throws.
  */
 
-import { cleanText, isResearchHead, researchPersonRef, researchSchemeUrl, withAppVersion, type ResearchExperiment } from './research-link.js';
+import {
+    cleanText, isResearchHead, researchPersonRef, researchSchemeUrl, withAppVersion, type ResearchExperiment, type ResearchHypothesesDecide,
+    sanitizeBooksSettings, sanitizeWholeArchive, researchTaskRef, researchBookRef, type LiveWholeArchive, sanitizeCensus, sanitizeIntakeSetting, sanitizeSortSetting, type LiveBooksSettings, type LiveCensus, type LiveIntakeSetting,
+    type LiveSortSetting, type SortConfirm,
+} from './research-link.js';
 import { writeHeldOfRefusal, type ResearchWriteHeld } from './research-write-held.js';
+import { READ_TASK_NAMES, READ_TASK_SETTING_PATH, readTaskSettingBody, sanitizeTaskSetting, type ReadTaskSetting } from './research-read-task.js';
 import {
     HISTORY_ALIGN_PLAN_RE, HISTORY_ALIGN_UNDO_RE, HISTORY_KINDS, HISTORY_LIMITS, HISTORY_PLACE_ID_RE, HISTORY_REGION_RE,
     parseHistoryAlignPreview, parseHistoryDeleted, parseHistoryKindList, parseHistoryPayload, parseHistoryText, parsePlaceRegions,
@@ -21,8 +26,8 @@ import {
     type HistoryPayload, type HistoryPlaceRegion,
 } from './history.js';
 
-/** How long a read of the events may take (a large tree: up to 8 MB). */
-export const HISTORY_READ_TIMEOUT_MS = 20_000;
+/** How long a read of the events may take (§10.3 of the waiting buttons: 15 s, a large tree's 8 MB included). */
+export const HISTORY_READ_TIMEOUT_MS = 15_000;
 /** How long a write may take (the research commits it). */
 export const HISTORY_WRITE_TIMEOUT_MS = 15_000;
 
@@ -40,10 +45,15 @@ function bridgeCode(body: unknown): string {
     return typeof r?.code === 'string' && /^[a-z0-9.-]{1,40}$/.test(r.code) ? r.code : '';
 }
 
-async function request(url: string, init: RequestInit, timeoutMs: number): Promise<{ status: number; text: string } | null> {
+/** What `request` gives when its time ran out (no answer within the limit: the result is not known). */
+const TIMED_OUT = '\u0000timeout';
+
+/** `timed`: the limit's end is told apart (TIMED_OUT), else it is no answer (null) as a network failure. */
+async function request(url: string, init: RequestInit, timeoutMs: number, timed = false): Promise<{ status: number; text: string } | null> {
     if (typeof fetch !== 'function') return null;
     const ctl = typeof AbortController === 'function' ? new AbortController() : null;
-    const timer = ctl ? setTimeout(() => ctl.abort(), timeoutMs) : null;
+    let late = false;
+    const timer = ctl ? setTimeout(() => { late = true; ctl.abort(); }, timeoutMs) : null;
     try {
         const res = await fetch(withAppVersion(url), {
             mode: 'cors', credentials: 'omit', cache: 'no-store', ...init, signal: ctl?.signal,
@@ -55,7 +65,7 @@ async function request(url: string, init: RequestInit, timeoutMs: number): Promi
         }
         return { status: res.status, text: await res.text() };
     } catch {
-        return null;
+        return late && timed ? { status: 0, text: TIMED_OUT } : null;
     } finally {
         if (timer) clearTimeout(timer);
     }
@@ -69,11 +79,15 @@ function jsonOf(text: string): unknown {
 
 export type HistoryReadResult =
     | { ok: true; payload: HistoryPayload }
-    /** network: no answer; too-big: over 8 MB (the cache stays); invalid: not a reply the app reads; refused: any other status. */
-    | { ok: false; code: 'network' | 'too-big' | 'invalid' | 'refused'; status: number };
+    /**
+     * network: the bridge not reached; timeout: no answer within the limit; too-big: over 8 MB (the cache stays);
+     * invalid: not a reply the app reads; refused: any other status.
+     */
+    | { ok: false; code: 'network' | 'timeout' | 'too-big' | 'invalid' | 'refused'; status: number };
 
 /** The reply to `GET /history`, typed. `rev`: `/status.history.rev` the read was made for. */
 export function historyReadReply(status: number, text: string, cachedAt: string, rev?: string): HistoryReadResult {
+    if (text === TIMED_OUT) return { ok: false, code: 'timeout', status };
     if (text === '\u0000too-big') return { ok: false, code: 'too-big', status };
     if (status < 200 || status >= 300) return { ok: false, code: 'refused', status };
     if (text.length > HISTORY_LIMITS.bytes || new TextEncoder().encode(text).length > HISTORY_LIMITS.bytes) {
@@ -85,7 +99,7 @@ export function historyReadReply(status: number, text: string, cachedAt: string,
 
 /** Read the events of the time (`base`: the bridge's address with its token). */
 export async function fetchBridgeHistory(base: string, opts: { rev?: string; timeoutMs?: number; now?: () => Date } = {}): Promise<HistoryReadResult> {
-    const res = await request(`${base}/history`, { method: 'GET' }, opts.timeoutMs ?? HISTORY_READ_TIMEOUT_MS);
+    const res = await request(`${base}/history`, { method: 'GET' }, opts.timeoutMs ?? HISTORY_READ_TIMEOUT_MS, true);
     if (!res) return { ok: false, code: 'network', status: 0 };
     return historyReadReply(res.status, res.text, (opts.now?.() ?? new Date()).toISOString(), opts.rev);
 }
@@ -247,7 +261,7 @@ export async function postBridgeExperimentsOff(base: string, features: readonly 
  * - `held`: sealed elsewhere / not downloaded / disk full; `busy`: 503 research.busy (or 409 busy);
  * - `network`: no answer; `unknown`: anything else (an older bridge).
  */
-export type HistoryWriteError = 'invalid' | 'gone' | 'off' | 'archive' | 'done' | 'retracted' | 'skipped' | 'link' | 'held' | 'busy' | 'network' | 'unknown';
+export type HistoryWriteError = 'invalid' | 'gone' | 'off' | 'archive' | 'done' | 'retracted' | 'skipped' | 'link' | 'held' | 'busy' | 'network' | 'timeout' | 'unknown';
 
 export interface HistoryWriteRefusal {
     ok: false;
@@ -327,9 +341,16 @@ function headsOf(body: unknown): { head: string; parent: string } {
 }
 
 async function postWrite(base: string, path: string, body: unknown, timeoutMs?: number): Promise<{ status: number; body: unknown } | null> {
+    const res = await postWriteTimed(base, path, body, timeoutMs);
+    return res === 'timeout' ? null : res;
+}
+
+/** A write that tells the limit apart (`timeout`: no answer within it, the write may have gone through). */
+async function postWriteTimed(base: string, path: string, body: unknown, timeoutMs?: number): Promise<{ status: number; body: unknown } | null | 'timeout'> {
     const res = await request(`${base}${path}`, {
         method: 'POST', headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: JSON.stringify(body),
-    }, timeoutMs ?? HISTORY_WRITE_TIMEOUT_MS);
+    }, timeoutMs ?? HISTORY_WRITE_TIMEOUT_MS, true);
+    if (res?.text === TIMED_OUT) return 'timeout';
     return res ? { status: res.status, body: jsonOf(res.text) } : null;
 }
 
@@ -497,7 +518,8 @@ export async function postBridgeMap(base: string, body: HistoryMapBody, features
         const note = body.note !== undefined ? historyMapNote(body.note) : '';
         send = { place: body.place, redo: true, ...(note ? { note } : {}) };
     }
-    const res = await postWrite(base, '/history/map', send);
+    const res = await postWriteTimed(base, '/history/map', send);
+    if (res === 'timeout') return { ...NETWORK, code: 'timeout' };
     return res ? mapReply(res.status, res.body, features) : NETWORK;
 }
 
@@ -535,6 +557,506 @@ export async function postBridgeStories(base: string, history: boolean, features
     return res ? storiesReply(res.status, res.body, features, check) : NETWORK;
 }
 
+// ==================== WHO DECIDES HYPOTHESES (spec 060) ====================
+
+/**
+ * Why `POST /hypotheses {decide}` did not go:
+ * - `link`: 403 `hypotheses.link` — the research confirms the choice in its terminal (`link`, the agent);
+ * - `archive`: 409 `hypotheses.archive`; `invalid`: 400; `busy`: 503 research.busy;
+ * - `held`: sealed elsewhere / not downloaded / disk full; `network`: no answer; `unknown`: anything else.
+ */
+export type HypothesesDecideError = 'link' | 'archive' | 'invalid' | 'busy' | 'held' | 'network' | 'unknown';
+
+export type HypothesesDecideResult =
+    | { ok: true; decide?: ResearchHypothesesDecide }
+    | { ok: false; code: HypothesesDecideError; status: number; reason: string; bridgeCode: string; link?: string; held?: ResearchWriteHeld };
+
+/**
+ * The research's `hypotheses` link when it is the one the app would build for this tree (the same scheme
+ * and tree, `decide` one of the fixed values, nothing else); rebuilt from those parameters, else null.
+ */
+function saidHypothesesLink(said: string, tree: string, scheme?: string): string | null {
+    const m = /^([a-z0-9-]+):\/\/hypotheses\?([^#]*)$/.exec(said);
+    if (!m) return null;
+    const q = new URLSearchParams(m[2]);
+    if ([...q.keys()].sort().join() !== 'decide,tree' || q.get('tree') !== tree) return null;
+    const decide = q.get('decide');
+    if (decide !== 'person' && decide !== 'agent') return null;
+    const built = researchSchemeUrl('hypotheses', { tree, decide }, scheme);
+    return built && built.startsWith(`${m[1]}://`) ? built : null;
+}
+
+/** The reply to `POST /hypotheses {decide}`, typed (`check`: the tree and scheme its link is checked for). */
+export function hypothesesDecideReply(status: number, body: unknown, features: readonly string[] | null | undefined,
+    sent: ResearchHypothesesDecide, check: { tree: string; scheme?: string }): HypothesesDecideResult {
+    const r = asRecord(body) ?? {};
+    if (status >= 200 && status < 300) {
+        return { ok: true, ...(r.decide === 'agent' || r.decide === 'person' ? { decide: r.decide } : {}) };
+    }
+    const reason = bridgeSentence(body);
+    const code = bridgeCode(body);
+    const out = (c: HypothesesDecideError, extra: { link?: string; held?: ResearchWriteHeld } = {}): HypothesesDecideResult =>
+        ({ ok: false, code: c, status, reason, bridgeCode: code, ...extra });
+    if (status === 403 && code === 'hypotheses.link') {
+        const params = asRecord(r.params);
+        const said = typeof r.link === 'string' ? r.link : typeof params?.link === 'string' ? params.link : '';
+        const url = (said && saidHypothesesLink(said, check.tree, check.scheme))
+            || researchSchemeUrl('hypotheses', { tree: check.tree, decide: sent }, check.scheme) || '';
+        return out('link', url ? { link: url } : {});
+    }
+    const held = writeHeldOfRefusal(code, r.error, features, r.params);
+    if (held) return out('held', { held });
+    if (status === 400) return out('invalid');
+    if (status === 409 && code === 'hypotheses.archive') return out('archive');
+    if (status === 503 || code === 'research.busy' || code === 'busy') return out('busy');
+    return out('unknown');
+}
+
+/**
+ * Who decides the research's hypotheses: `person` is written at once; `agent` the research confirms in its
+ * terminal (403 `hypotheses.link` with its link) — nothing written here.
+ */
+export async function postBridgeHypotheses(base: string, decide: ResearchHypothesesDecide, features: readonly string[] | null | undefined,
+    check: { tree: string; scheme?: string }): Promise<HypothesesDecideResult> {
+    const res = await postWrite(base, '/hypotheses', { decide });
+    return res ? hypothesesDecideReply(res.status, res.body, features, decide, check) : { ok: false, code: 'network', status: 0, reason: '', bridgeCode: '' };
+}
+
+// ==================== TASK FROM A NEW READING (spec 059 §4) ====================
+
+/**
+ * Why `POST /sourceTask {sourceTask}` did not go: `archive` 409 `sourceTask.archive`; `invalid` 400;
+ * `busy` 503 research.busy; `held` sealed elsewhere / not downloaded / disk full; `network` no answer; `unknown` anything else.
+ */
+export type ReadTaskSettingError = 'archive' | 'invalid' | 'busy' | 'held' | 'network' | 'unknown';
+
+export type ReadTaskSettingResult =
+    | { ok: true; value?: ReadTaskSetting }
+    | { ok: false; code: ReadTaskSettingError; status: number; reason: string; bridgeCode: string; held?: ResearchWriteHeld };
+
+/** The reply to `POST /sourceTask`, typed: the value the research says it keeps now. */
+export function readTaskSettingReply(status: number, body: unknown, features: readonly string[] | null | undefined): ReadTaskSettingResult {
+    const r = asRecord(body) ?? {};
+    if (status >= 200 && status < 300) {
+        const value = sanitizeTaskSetting(r[READ_TASK_NAMES.settingValue]);
+        return { ok: true, ...(value ? { value } : {}) };
+    }
+    const reason = bridgeSentence(body);
+    // The research's codes of this route are camelCase (`sourceTask.archive`).
+    const code = typeof r.code === 'string' && /^[A-Za-z0-9.-]{1,40}$/.test(r.code) ? r.code : '';
+    const out = (c: ReadTaskSettingError, extra: { held?: ResearchWriteHeld } = {}): ReadTaskSettingResult =>
+        ({ ok: false, code: c, status, reason, bridgeCode: code, ...extra });
+    const held = writeHeldOfRefusal(code, r.error, features, r.params);
+    if (held) return out('held', { held });
+    if (status === 400) return out('invalid');
+    if (status === 409 && code === 'sourceTask.archive') return out('archive');
+    if (status === 503 || code === 'research.busy' || code === 'busy') return out('busy');
+    return out('unknown');
+}
+
+/** The research's setting "Task from a new reading": written at once (`tree`: the research's tree, kept for the log). */
+export async function postBridgeReadTask(base: string, value: ReadTaskSetting, features: readonly string[] | null | undefined,
+    _check: { tree: string }): Promise<ReadTaskSettingResult> {
+    const res = await postWrite(base, READ_TASK_SETTING_PATH, readTaskSettingBody(value));
+    return res ? readTaskSettingReply(res.status, res.body, features) : { ok: false, code: 'network', status: 0, reason: '', bridgeCode: '' };
+}
+
+// ==================== BOOKS (spec 105 §4) ====================
+
+/** One setting of the books written at once: a number of tasks, the downloaded book first, or back to the default. */
+export type BooksSettingBody = { minTasks: number | 'default' } | { sameBook: 'yes' | 'no' | 'default' };
+
+/**
+ * Why `POST /books` did not go: `archive` 409 directions.archive (the tree became an archive); `invalid` 400
+ * books.body; `busy` 503 research.busy; `locked` 423; `held` sealed elsewhere / not downloaded / disk full;
+ * `full` 507 without the feature of a held write; `network` no answer; `unknown` anything else (500 books.failed).
+ */
+export type BooksSettingError = 'archive' | 'invalid' | 'busy' | 'locked' | 'held' | 'full' | 'network' | 'unknown';
+
+export type BooksSettingResult =
+    | { ok: true; settings?: LiveBooksSettings }
+    | { ok: false; code: BooksSettingError; status: number; reason: string; bridgeCode: string; held?: ResearchWriteHeld };
+
+/** The reply to `POST /books`, typed: the settings the research keeps now. */
+export function booksSettingReply(status: number, body: unknown, features: readonly string[] | null | undefined): BooksSettingResult {
+    const r = asRecord(body) ?? {};
+    if (status >= 200 && status < 300) {
+        const settings = sanitizeBooksSettings(asRecord(r.books)?.settings);
+        return { ok: true, ...(settings ? { settings } : {}) };
+    }
+    const reason = bridgeSentence(body);
+    const code = typeof r.code === 'string' && /^[A-Za-z0-9.-]{1,40}$/.test(r.code) ? r.code : '';
+    const out = (c: BooksSettingError, extra: { held?: ResearchWriteHeld } = {}): BooksSettingResult =>
+        ({ ok: false, code: c, status, reason, bridgeCode: code, ...extra });
+    const held = writeHeldOfRefusal(code, r.error, features, r.params);
+    if (held) return out('held', { held });
+    if (status === 400) return out('invalid');
+    if (status === 409 && (code === 'directions.archive' || code === 'books.archive')) return out('archive');
+    if (status === 503 || code === 'research.busy' || code === 'busy') return out('busy');
+    if (status === 423 || code === 'locked') return out('locked');
+    if (status === 507 || code === 'disk.full') return out('full');
+    return out('unknown');
+}
+
+/** A setting of the books (`POST <token>/books`), written at once; the reply carries the settings kept now. */
+export async function postBridgeBooks(base: string, body: BooksSettingBody, features: readonly string[] | null | undefined): Promise<BooksSettingResult> {
+    const res = await postWrite(base, '/books', body);
+    return res ? booksSettingReply(res.status, res.body, features) : { ok: false, code: 'network', status: 0, reason: '', bridgeCode: '' };
+}
+
+// ==================== THE WHOLE BOOK OF AN ARCHIVE (spec 105 K6.2, K6.4) ====================
+
+/** The person's word on an archive's whole book: it is there for them, it is not, or as the archive's terms say. */
+export type WholeHave = boolean | 'default';
+
+/**
+ * Why `POST /books/whole` or `/books/fix` did not go: `gone` 404 books.whole.archive (no such archive any more) or
+ * 409 books.whole.none (strom's list says no whole book of it); `archive` 409 directions.archive (the tree became an
+ * archive); `changed` 409 books.fix.changed (the tasks changed since the preview: preview again, `stamp` the new
+ * one); `none` 409 books.fix.none (nothing to set right); `invalid` 400; `busy` 503 research.busy; `locked` 423;
+ * `held` sealed elsewhere / not downloaded / disk full; `full` 507; `network` no answer; `unknown` anything else.
+ */
+export type WholeWriteError = 'gone' | 'archive' | 'changed' | 'none' | 'invalid' | 'busy' | 'locked' | 'held' | 'full' | 'network' | 'unknown';
+
+export type WholeWriteRefusal = { ok: false; code: WholeWriteError; status: number; reason: string; bridgeCode: string; held?: ResearchWriteHeld; stamp?: string };
+
+export type WholeSetResult =
+    | { ok: true; archive: LiveWholeArchive | null; changed: boolean; fix: number; head: string; parent: string }
+    | WholeWriteRefusal;
+
+/** One task the fix sets right (the research's words now and after, in the research's language). */
+export interface WholeFixChange {
+    task: string;
+    book: string;
+    to: 'whole' | 'images';
+    by: 'words' | 'undo';
+    images?: string;
+    was: string;
+    text: string;
+}
+
+/** A task the fix leaves as it is (its words want the whole book, it waits for no images: strom does not know which). */
+export interface WholeFixLeft { task: string; book: string; why: string }
+
+export interface WholeFixPreview {
+    archive: string;
+    have: boolean;
+    stamp: string;
+    changes: WholeFixChange[];
+    left: WholeFixLeft[];
+    undoable: string[];
+}
+
+export type WholeFixPreviewResult = { ok: true; preview: WholeFixPreview } | WholeWriteRefusal;
+export type WholeFixApplyResult = { ok: true; done: string[]; changes: WholeFixChange[]; head: string; parent: string } | WholeWriteRefusal;
+export type WholeFixUndoResult = { ok: true; undone: string[]; changed: string[]; head: string; parent: string } | WholeWriteRefusal;
+
+/** Most tasks of a preview kept (the rest is not shown; the research sets them right all the same). */
+const MAX_FIX_TASKS = 500;
+
+function wholeRefusal(status: number, body: unknown, features: readonly string[] | null | undefined): WholeWriteRefusal {
+    const r = asRecord(body) ?? {};
+    const reason = bridgeSentence(body);
+    const code = typeof r.code === 'string' && /^[A-Za-z0-9.-]{1,40}$/.test(r.code) ? r.code : '';
+    const out = (c: WholeWriteError, extra: { held?: ResearchWriteHeld; stamp?: string } = {}): WholeWriteRefusal =>
+        ({ ok: false, code: c, status, reason, bridgeCode: code, ...extra });
+    const held = writeHeldOfRefusal(code, r.error, features, r.params);
+    if (held) return out('held', { held });
+    if (code === 'books.whole.archive' || code === 'books.whole.none' || status === 404) return out('gone');
+    if (code === 'directions.archive') return out('archive');
+    if (code === 'books.fix.changed') {
+        const stamp = cleanText(r.stamp, 200);
+        return out('changed', stamp ? { stamp } : {});
+    }
+    if (code === 'books.fix.none') return out('none');
+    if (status === 400) return out('invalid');
+    if (status === 503 || code === 'research.busy' || code === 'busy') return out('busy');
+    if (status === 423 || code === 'locked') return out('locked');
+    if (status === 507 || code === 'disk.full') return out('full');
+    return out('unknown');
+}
+
+const NO_ANSWER: WholeWriteRefusal = { ok: false, code: 'network', status: 0, reason: '', bridgeCode: '' };
+
+const headOf = (v: unknown): string => isResearchHead(v) ? v as string : '';
+
+/** The reply to `POST /books/whole`, typed. */
+export function wholeSetReply(status: number, body: unknown, features: readonly string[] | null | undefined): WholeSetResult {
+    if (status < 200 || status >= 300) return wholeRefusal(status, body, features);
+    const r = asRecord(body) ?? {};
+    return {
+        ok: true, archive: sanitizeWholeArchive(r.archive), changed: r.changed === true,
+        fix: typeof r.fix === 'number' && Number.isFinite(r.fix) && r.fix > 0 ? Math.floor(r.fix) : 0, head: headOf(r.head), parent: headOf(r.parent),
+    };
+}
+
+/**
+ * The person's word on an archive's whole book (`POST <token>/books/whole {archive, have}`, exactly these keys):
+ * for every book of the archive on this computer. Only from the app's own control, the person's click.
+ */
+export async function postBridgeBooksWhole(base: string, archive: string, have: WholeHave, features: readonly string[] | null | undefined): Promise<WholeSetResult> {
+    const res = await postWrite(base, '/books/whole', { archive, have });
+    return res ? wholeSetReply(res.status, res.body, features) : NO_ANSWER;
+}
+
+function fixChange(value: unknown): WholeFixChange | null {
+    const r = asRecord(value);
+    const task = researchTaskRef(r?.task);
+    const book = researchBookRef(r?.book);
+    if (!r || !task || !book || (r.to !== 'whole' && r.to !== 'images')) return null;
+    const images = cleanText(r.images, 200);
+    return {
+        task, book, to: r.to, by: r.by === 'undo' ? 'undo' : 'words', ...(images ? { images } : {}),
+        was: cleanText(r.was, 2000), text: cleanText(r.text, 2000),
+    };
+}
+
+function fixLeft(value: unknown): WholeFixLeft | null {
+    const r = asRecord(value);
+    const task = researchTaskRef(r?.task);
+    const book = researchBookRef(r?.book);
+    if (!r || !task || !book) return null;
+    return { task, book, why: cleanText(r.why, 40) || 'images-unknown' };
+}
+
+function listOf<T>(value: unknown, one: (v: unknown) => T | null): T[] {
+    const out: T[] = [];
+    for (const raw of Array.isArray(value) ? value : []) {
+        if (out.length >= MAX_FIX_TASKS) break;
+        const x = one(raw);
+        if (x) out.push(x);
+    }
+    return out;
+}
+
+const tasksOf = (value: unknown): string[] => [...new Set(listOf(value, researchTaskRef))];
+
+/** The reply to `POST /books/fix {do: preview}`, typed (nothing written). */
+export function wholeFixPreviewReply(status: number, body: unknown, features: readonly string[] | null | undefined): WholeFixPreviewResult {
+    if (status < 200 || status >= 300) return wholeRefusal(status, body, features);
+    const r = asRecord(body) ?? {};
+    const stamp = cleanText(r.stamp, 200);
+    if (!stamp) return { ...NO_ANSWER, code: 'unknown', status };
+    return {
+        ok: true,
+        preview: {
+            archive: cleanText(r.archive, 253), have: r.have === true, stamp,
+            changes: listOf(r.changes, fixChange), left: listOf(r.left, fixLeft), undoable: tasksOf(r.undoable),
+        },
+    };
+}
+
+/** The reply to `POST /books/fix {do: apply}`, typed. */
+export function wholeFixApplyReply(status: number, body: unknown, features: readonly string[] | null | undefined): WholeFixApplyResult {
+    if (status < 200 || status >= 300) return wholeRefusal(status, body, features);
+    const r = asRecord(body) ?? {};
+    // `done` are the tasks set right (their ids; a change object counts by its task), `changes` what changed.
+    const done = tasksOf(Array.isArray(r.done) ? r.done.map(d => typeof d === 'string' ? d : asRecord(d)?.task) : []);
+    return { ok: true, done, changes: listOf(r.changes, fixChange), head: headOf(r.head), parent: headOf(r.parent) };
+}
+
+/** The reply to `POST /books/fix {do: undo}`, typed. */
+export function wholeFixUndoReply(status: number, body: unknown, features: readonly string[] | null | undefined): WholeFixUndoResult {
+    if (status < 200 || status >= 300) return wholeRefusal(status, body, features);
+    const r = asRecord(body) ?? {};
+    return { ok: true, undone: tasksOf(r.undone), changed: tasksOf(r.changed), head: headOf(r.head), parent: headOf(r.parent) };
+}
+
+/** What setting the archive's tasks right would change (`POST /books/fix {archive, do: preview}`); nothing is written. */
+export async function postBridgeBooksFixPreview(base: string, archive: string, features: readonly string[] | null | undefined): Promise<WholeFixPreviewResult> {
+    const res = await postWrite(base, '/books/fix', { archive, do: 'preview' });
+    return res ? wholeFixPreviewReply(res.status, res.body, features) : NO_ANSWER;
+}
+
+/** The archive's tasks set right as the preview showed them (`{do: apply, stamp}`); only the person's confirmation sends it. */
+export async function postBridgeBooksFixApply(base: string, archive: string, stamp: string, features: readonly string[] | null | undefined): Promise<WholeFixApplyResult> {
+    const res = await postWrite(base, '/books/fix', { archive, do: 'apply', stamp });
+    return res ? wholeFixApplyReply(res.status, res.body, features) : NO_ANSWER;
+}
+
+/** The archive's tasks set right before put back as they were (`{do: undo}`); those changed since stay. */
+export async function postBridgeBooksFixUndo(base: string, archive: string, features: readonly string[] | null | undefined): Promise<WholeFixUndoResult> {
+    const res = await postWrite(base, '/books/fix', { archive, do: 'undo' });
+    return res ? wholeFixUndoReply(res.status, res.body, features) : NO_ANSWER;
+}
+
+// ==================== CENSUS RECORDS (spec 106) ====================
+
+/**
+ * Why `POST /census {on}` did not go: `invalid` 400 census.body; `archive` 409 census.archive (an archive, or a
+ * research waiting for its agent); `held` sealed elsewhere / not downloaded / disk full (each with its feature);
+ * `full` 507 without the feature of a held write; `locked` 423 (written by a newer tree); `busy` 503 research.busy;
+ * `network` no answer; `unknown` anything else (500 census.failed: the bridge's sentence, if any, in `reason`).
+ */
+export type CensusWriteError = 'archive' | 'invalid' | 'busy' | 'locked' | 'held' | 'full' | 'network' | 'unknown';
+
+export type CensusWriteResult =
+    | { ok: true; census: LiveCensus | null; head: string; parent: string }
+    | { ok: false; code: CensusWriteError; status: number; reason: string; bridgeCode: string; held?: ResearchWriteHeld };
+
+/** The reply to `POST /census`, typed: the state the research keeps now (null: not said validly) and its commit. */
+export function censusReply(status: number, body: unknown, features: readonly string[] | null | undefined): CensusWriteResult {
+    const r = asRecord(body) ?? {};
+    if (status >= 200 && status < 300) return { ok: true, census: sanitizeCensus(r.census), ...headsOf(body) };
+    const reason = bridgeSentence(body);
+    const code = bridgeCode(body);
+    const out = (c: CensusWriteError, extra: { held?: ResearchWriteHeld } = {}): CensusWriteResult =>
+        ({ ok: false, code: c, status, reason, bridgeCode: code, ...extra });
+    const held = writeHeldOfRefusal(code, r.error, features, r.params);
+    if (held) return out('held', { held });
+    if (status === 400) return out('invalid');
+    if (status === 409 && code === 'census.archive') return out('archive');
+    if (status === 503 || code === 'research.busy' || code === 'busy') return out('busy');
+    if (status === 423 || code === 'locked') return out('locked');
+    if (status === 507 || code === 'disk.full') return out('full');
+    return out('unknown');
+}
+
+/** Census records on or off for this research (`POST <token>/census {"on": bool}`), written at once, no terminal. */
+export async function postBridgeCensus(base: string, on: boolean, features: readonly string[] | null | undefined): Promise<CensusWriteResult> {
+    const res = await postWrite(base, '/census', { on });
+    return res ? censusReply(res.status, res.body, features) : { ok: false, code: 'network', status: 0, reason: '', bridgeCode: '' };
+}
+
+// ==================== SORTING OF BATCHES (spec 130) ====================
+
+/**
+ * Why `POST /intake {auto}` did not go: `invalid` 400 intake.body; `archive` 409 intake.archive (an archive, or a
+ * research waiting for its agent); `held` sealed elsewhere / not downloaded / disk full (each with its feature);
+ * `full` 507 without the feature of a held write; `locked` 423; `busy` 503 research.busy; `network` no answer;
+ * `unknown` anything else (500 intake.failed: the bridge's sentence, if any, in `reason`).
+ */
+export type IntakeWriteError = CensusWriteError;
+
+export type IntakeWriteResult =
+    | { ok: true; intake: LiveIntakeSetting | null; head: string; parent: string }
+    | { ok: false; code: IntakeWriteError; status: number; reason: string; bridgeCode: string; held?: ResearchWriteHeld };
+
+/** The reply to `POST /intake`, typed: the setting the research keeps now (null: not said validly) and its commit. */
+export function intakeReply(status: number, body: unknown, features: readonly string[] | null | undefined): IntakeWriteResult {
+    const r = asRecord(body) ?? {};
+    if (status >= 200 && status < 300) return { ok: true, intake: sanitizeIntakeSetting(r.intake), ...headsOf(body) };
+    const reason = bridgeSentence(body);
+    const code = bridgeCode(body);
+    const out = (c: IntakeWriteError, extra: { held?: ResearchWriteHeld } = {}): IntakeWriteResult =>
+        ({ ok: false, code: c, status, reason, bridgeCode: code, ...extra });
+    const held = writeHeldOfRefusal(code, r.error, features, r.params);
+    if (held) return out('held', { held });
+    if (status === 400) return out('invalid');
+    if (status === 409 && code === 'intake.archive') return out('archive');
+    if (status === 503 || code === 'research.busy' || code === 'busy') return out('busy');
+    if (status === 423 || code === 'locked') return out('locked');
+    if (status === 507 || code === 'disk.full') return out('full');
+    return out('unknown');
+}
+
+/** Batches sorted by the agent by themselves, or not (`POST <token>/intake {"auto": bool}`), written at once, no terminal. */
+export async function postBridgeIntake(base: string, auto: boolean, features: readonly string[] | null | undefined): Promise<IntakeWriteResult> {
+    const res = await postWrite(base, '/intake', { auto });
+    return res ? intakeReply(res.status, res.body, features) : { ok: false, code: 'network', status: 0, reason: '', bridgeCode: '' };
+}
+
+// ==================== SORTING WITHOUT ASKING (spec 102 U8) ====================
+
+/**
+ * Why `POST /settings/sort {confirm}` did not go: `raise` 403 sort.raise (`no` is the person's in the research's
+ * terminal: `command`, when it looks like one); `invalid` 400 sort.body; `archive` 409 sort.archive (an archive, or
+ * a research waiting for its agent); the rest as `POST /intake` (500 sort.failed: `unknown` with the bridge's sentence).
+ */
+export type SortConfirmWriteError = IntakeWriteError | 'raise';
+
+/**
+ * Who a refused raise to `no` came from (spec 123 P2): `device` a device of the research's gateway (switching on goes
+ * only on the research's computer), `browser` not the app's page in a browser (the terminal's command then).
+ */
+export type ConfirmRaiseReason = 'device' | 'browser';
+
+export type SortConfirmWriteResult =
+    | { ok: true; sort: LiveSortSetting | null; head: string; parent: string }
+    | {
+        ok: false; code: SortConfirmWriteError; status: number; reason: string; bridgeCode: string; held?: ResearchWriteHeld; command?: string;
+        raiseReason?: ConfirmRaiseReason;
+    };
+
+/** A 403 `*.raise`'s extras: the terminal's command (only when it looks like one of the research's) and who it came from. */
+function raiseExtras(r: Record<string, unknown>): { command?: string; raiseReason?: ConfirmRaiseReason } {
+    const command = cleanText(r.command, 120);
+    return {
+        ...(/^strom [A-Za-z0-9 ._=-]{1,100}$/.test(command) ? { command } : {}),
+        ...(r.reason === 'device' || r.reason === 'browser' ? { raiseReason: r.reason } : {}),
+    };
+}
+
+/** The reply to `POST /settings/sort`, typed: the setting the research keeps now (null: not said validly) and its commit. */
+export function sortConfirmReply(status: number, body: unknown, features: readonly string[] | null | undefined): SortConfirmWriteResult {
+    const r = asRecord(body) ?? {};
+    if (status >= 200 && status < 300) return { ok: true, sort: sanitizeSortSetting(r.sort), ...headsOf(body) };
+    const reason = bridgeSentence(body);
+    const code = bridgeCode(body);
+    const out = (c: SortConfirmWriteError, extra: { held?: ResearchWriteHeld; command?: string; raiseReason?: ConfirmRaiseReason } = {}): SortConfirmWriteResult =>
+        ({ ok: false, code: c, status, reason, bridgeCode: code, ...extra });
+    if (status === 403 && code === 'sort.raise') return out('raise', raiseExtras(r));
+    const held = writeHeldOfRefusal(code, r.error, features, r.params);
+    if (held) return out('held', { held });
+    if (status === 400) return out('invalid');
+    if (status === 409 && code === 'sort.archive') return out('archive');
+    if (status === 503 || code === 'research.busy' || code === 'busy') return out('busy');
+    if (status === 423 || code === 'locked') return out('locked');
+    if (status === 507 || code === 'disk.full') return out('full');
+    return out('unknown');
+}
+
+/**
+ * Sort with the agent without asking for the cost, or asking again (`POST <token>/settings/sort {"confirm": …}`),
+ * no terminal. `ask` is written from anywhere; `no` only with `sort.confirm.app` from the app's page on the research's
+ * computer (spec 123 P2), else 403 `sort.raise` with the terminal's command and `reason`.
+ */
+export async function postBridgeSortConfirm(base: string, confirm: SortConfirm, features: readonly string[] | null | undefined): Promise<SortConfirmWriteResult> {
+    const res = await postWrite(base, '/settings/sort', { confirm });
+    return res ? sortConfirmReply(res.status, res.body, features) : { ok: false, code: 'network', status: 0, reason: '', bridgeCode: '' };
+}
+
+// ==================== STARTING THE AGENT WITHOUT CONFIRMING (spec 123 P2) ====================
+
+/**
+ * Why `POST /settings/run {confirm}` did not go: `raise` 403 run.raise (with `command` and `reason`); `invalid` 400
+ * run.body; `archive` 409 run.archive (an archive, or a research waiting for its agent); `busy` 503 research.busy;
+ * `network` no answer; `unknown` anything else (403 app.only, 500 run.failed: the bridge's sentence in `reason`).
+ */
+export type RunConfirmWriteError = 'raise' | 'invalid' | 'archive' | 'busy' | 'network' | 'unknown';
+
+/** The computer's setting written: no commit (the user's config, not the tree), so no `head`. */
+export type RunConfirmWriteResult =
+    | { ok: true; confirm: SortConfirm | null }
+    | { ok: false; code: RunConfirmWriteError; status: number; reason: string; bridgeCode: string; command?: string; raiseReason?: ConfirmRaiseReason };
+
+/** The reply to `POST /settings/run`, typed: the value the computer keeps now (null: not said validly). */
+export function runConfirmReply(status: number, body: unknown, _features?: readonly string[] | null): RunConfirmWriteResult {
+    const r = asRecord(body) ?? {};
+    if (status >= 200 && status < 300) {
+        const run = asRecord(r.run);
+        return { ok: true, confirm: run?.confirm === 'ask' || run?.confirm === 'no' ? run.confirm : null };
+    }
+    const reason = bridgeSentence(body);
+    const code = bridgeCode(body);
+    const out = (c: RunConfirmWriteError, extra: { command?: string; raiseReason?: ConfirmRaiseReason } = {}): RunConfirmWriteResult =>
+        ({ ok: false, code: c, status, reason, bridgeCode: code, ...extra });
+    if (status === 403 && code === 'run.raise') return out('raise', raiseExtras(r));
+    if (status === 400) return out('invalid');
+    if (status === 409 && code === 'run.archive') return out('archive');
+    if (status === 503 || code === 'research.busy' || code === 'busy') return out('busy');
+    return out('unknown');
+}
+
+/**
+ * The app's actions that start the agent ask in the research's terminal first (`ask`) or start at once (`no`), for
+ * all researches of the computer (`POST <token>/settings/run {"confirm": …}`), no terminal.
+ */
+export async function postBridgeRunConfirm(base: string, confirm: SortConfirm, features: readonly string[] | null | undefined): Promise<RunConfirmWriteResult> {
+    const res = await postWrite(base, '/settings/run', { confirm });
+    return res ? runConfirmReply(res.status, res.body, features) : { ok: false, code: 'network', status: 0, reason: '', bridgeCode: '' };
+}
+
 // ==================== KINDS OF EVENTS (spec 035) ====================
 
 /** Whose value `POST /history/kinds` writes: this research's own (`tree`) or the default of the computer's researches. */
@@ -560,7 +1082,7 @@ export interface HistoryKindsState {
  * - `archive`: 409 history.archive; `busy`: 503 research.busy; `held`: sealed elsewhere / not downloaded / disk full;
  * - `failed`: 500 history.kinds.failed / history.align.failed; `network`: no answer; `unknown`: anything else.
  */
-export type HistoryKindsError = 'link' | 'changed' | 'invalid' | 'gone' | 'undone' | 'archive' | 'busy' | 'held' | 'failed' | 'network' | 'unknown';
+export type HistoryKindsError = 'link' | 'changed' | 'invalid' | 'gone' | 'undone' | 'archive' | 'busy' | 'held' | 'failed' | 'network' | 'timeout' | 'unknown';
 
 export interface HistoryKindsRefusal {
     ok: false;
@@ -681,7 +1203,8 @@ export async function postHistoryKinds(base: string, body: HistoryKindsBody, fea
     const send = 'inherit' in body
         ? { scope: 'tree', inherit: true }
         : { kinds: HISTORY_KINDS.filter(k => body.kinds.includes(k)), scope: body.scope };
-    const res = await postWrite(base, '/history/kinds', send);
+    const res = await postWriteTimed(base, '/history/kinds', send);
+    if (res === 'timeout') return { ...KINDS_NETWORK, code: 'timeout' };
     return res ? historyKindsReply(res.status, res.body, features, body, check) : KINDS_NETWORK;
 }
 

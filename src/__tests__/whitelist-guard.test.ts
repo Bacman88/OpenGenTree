@@ -36,8 +36,10 @@ import { extractSubtree } from '../subtree.js';
 import { decomposeIntoFamilies, seedIdsFor } from '../split-families.js';
 import {
     StromData, Person, Partnership, PersonId, PartnershipId, TreeId,
-    toPersonId, toPartnershipId, LAST_FOCUSED, STROM_DATA_VERSION,
 } from '../types.js';
+import { toPersonId, toPartnershipId } from '../ids.js';
+import { LAST_FOCUSED } from '../model-values.js';
+import { STROM_DATA_VERSION } from '../version.js';
 
 const ALICE = toPersonId('p_alice');
 const BOB = toPersonId('p_bob');
@@ -71,18 +73,38 @@ function fullTree(): Required<StromData> {
         version: STROM_DATA_VERSION,
         persons: {
             // Alice holds the full page the source excerpt was cut from.
-            [ALICE]: { ...person(ALICE, 'Alice'), attachments: [{
+            [ALICE]: { ...person(ALICE, 'Alice'), importId: 'I1', importedValues: { firstName: { from: 'I1', value: 'Alice' } }, addedAt: '2026-11-01T08:30:00.000Z',
+            // Her portrait cut from that page, turned and straightened (spec 107, data v23).
+            photo: 'data:image/jpeg;base64,AA==', photoSource: { attachmentId: 'att1', region: { x: 0.2, y: 0.1, w: 0.3, h: 0.3 }, quarterTurns: 1, angle: 3.5 },
+            // One census of both (spec 085, data v20; its main citation, spec 095, v21): the share, a role of one's own, a godparent's own
+            // record of a part at a baptism, a participant once rejected as Bob.
+            events: [
+                { id: 'ev_census_a', type: 'census', date: '1921-02-15', place: 'Kolín', age: '38', sourceIds: ['s1'], citationMain: { sourceIds: 's1' }, shareId: 'SH7K2QX' },
+                { id: 'ev_god_a', type: 'godparent', date: '1909-03-14', roleAt: { role: 'godparent', personId: BOB, eventType: 'baptism', eventId: 'ev_bapt_b' } },
+                { id: 'ev_wit_a', type: 'weddingWitness', roleAt: { role: 'witness', partnershipId: UNION, eventType: 'marriage', eventId: 'marriage' } },
+                { id: 'ev_bapt_a', type: 'baptism', participants: [{ id: 'pt1', role: 'godparent', name: 'Bob Novak', linkRejected: [BOB] }] },
+            ] },
+            [BOB]: { ...person(BOB, 'Bob'), events: [
+                { id: 'ev_census_b', type: 'census', date: '1921-02-15', place: 'Kolín', age: '42', sourceIds: ['s1'], citationMain: { sourceIds: 's1' }, shareId: 'SH7K2QX', shareRole: 'lodger' },
+                { id: 'ev_bapt_b', type: 'baptism', date: '1909-03-14' },
+            ] },
+        },
+        // The tree's files (data v24, spec 102): Alice's page, a document of the source too.
+        media: {
+            att1: {
                 id: 'att1', name: 'page-57.jpg', mimeType: 'image/jpeg',
                 dataUrl: 'data:image/jpeg;base64,AA==', sizeBytes: 1,
                 original: { sha256: 'b'.repeat(64), name: 'page-57.tif', mimeType: 'image/tiff', bytes: 148_000_000, orientation: 6 },
-            }] },
-            [BOB]: person(BOB, 'Bob'),
+                title: 'Page 57', kind: 'record', addedAt: '2026-11-01T08:31:00.000Z',
+                places: [{ personId: ALICE }, { sourceId: 's1' }],
+            },
         },
-        partnerships: { [UNION]: partnership() },
+        // The couple's photo (spec 107, data v23).
+        partnerships: { [UNION]: { ...partnership(), importId: 'I1', photo: 'data:image/png;base64,iVBORw0KGgo=', photoOriginalName: 'wedding.png', photoDate: '1924-06-14' } },
         sources: {
             s1: {
                 id: 's1', title: 'Parish register, Kolín', quality: 3,
-                transcript: 'Jan, syn Josefa', recordDate: '1865-03-12', refn: 'S0042',
+                transcript: 'Jan, syn Josefa', recordDate: '1865-03-12', refn: 'S0042', events: ['BIRT', 'CHR'],
                 excerpts: [{
                     id: 'exc1', dataUrl: 'data:image/jpeg;base64,AA==', width: 10, height: 4,
                     sizeBytes: 1, fromAttachmentId: 'att1', region: { x: 0.1, y: 0.2, w: 0.5, h: 0.1 },
@@ -108,8 +130,45 @@ function fullTree(): Required<StromData> {
         surnameVariants: [['Fíšek', 'Fyšek', 'Fischek']],
         surnameRejections: [{ forms: ['Lhoták', 'Lhota'], id: 'sg_lhotak_lhota', at: '2026-10-20T10:00:00.000Z' }],
         qualityDismissed: [{ kind: 'possibleDuplicate', persons: [ALICE, BOB].sort(), at: '2026-10-21T09:00:00.000Z', sync: 'sent' }],
+        healthReports: [{
+            id: 'hr-1', at: '2026-11-28T10:00:00.000Z', scope: { kind: 'tree' }, ai: [], persons: 2,
+            errors: { errors: 0, warnings: 1, traces: 0 }, sources: [{ id: 'errors', state: 'found', count: 1 }], steps: [],
+        }],
         lineageOverrides: { founders: [BOB], notCarriers: [ALICE] },
+        tableViews: [{
+            id: 'tv-1', name: 'Births 1840–1870', rowType: 'persons', columns: [{ id: 'name', width: 240 }, { id: 'bDate' }], pinned: 1,
+            collapsedGroups: ['birth'], coverageRow: false, filter: { op: 'and', items: [{ chip: 'deceased' }] },
+            sort: [{ col: 'bDate', dir: -1 }], unions: { collapsed: true, except: [ALICE] },
+            scope: { listId: 'pl-1' }, group: { by: 'rod', collapsed: ['r1'] }, updated: '2026-11-10T09:00:00.000Z',
+        }],
+        // Lists of people (spec 084, data v22): a fixed checklist with its rule of origin, the ready-made one deleted.
+        personLists: [{
+            id: 'pl-1', name: 'Archive request', dynamic: false, rule: { kind: 'ancestors', personId: ALICE, generations: 3, personName: 'Alice' },
+            personIds: [ALICE], removed: [BOB], sort: 'manual', checklist: true, done: [ALICE], updated: '2026-11-12T10:00:00.000Z',
+        }],
+        personListsDropped: ['added30'],
         researchAsOf: '2026-09-20',
+        researchDirections: {
+            complete: true,
+            lines: [{ id: 'G0001', name: 'Line one', kind: 'ancestors', focus: 'P0001', state: 'active' }],
+            branches: [{ id: 'B-P0004', person: 'P0004', via: { person: 'P0002', rel: 'sibling' }, nearest: 'G0001', mode: 'occasional' }],
+        },
+        imports: [{ id: 'I1', program: 'Rodokmenář 5', version: '5.2', fileDate: '12 MAR 2024', at: '2026-11-08', file: 'rodokmen.ged', encoding: 'windows-1250' }],
+        // The merges into the tree (spec 134 §0.3, data v26): one partly undone, with its changes and prints.
+        merges: [{
+            id: 'mp-1', at: '2026-11-20T10:00:00.000Z',
+            source: { kind: 'ged', label: 'rodokmen.ged', program: 'Rodokmenář 5', importId: 'I1', persons: 2 },
+            target: { name: 'Tree', newTree: false },
+            counts: { joined: 1, added: 1, skipped: 0, pending: 0, total: 2, fieldChanges: 1, fieldFills: 0, differencesKept: 0, alongside: 0, partnerships: 0, links: 1, sourcesJoined: 0 },
+            state: 'partial', added: [BOB], joined: [[ALICE, 'I-1' as PersonId]],
+            fields: [{ person: ALICE, field: 'birthPlace', before: '', after: 'Kolín' }],
+            partnerships: [], sources: ['s1'], places: ['kolin'], media: [],
+            edits: [{ in: 'persons', id: ALICE, key: 'birthPlace', after: 'Kolín' }],
+            prints: { [BOB]: 'abc123' }, backupId: 'snap-1', sentToResearch: 'I0412',
+            undone: [{ at: '2026-11-21T10:00:00.000Z', items: ['s:s1'] }],
+        }],
+        // What was said about houses (spec 030, data v27): a name and a house joined under its old number.
+        houses: { 'kolin|12': { name: 'U Lípy', merged: ['kolin|7'] } },
         defaultPersonId: LAST_FOCUSED,
         defaultView: 'last',
         lastFocusPersonId: ALICE,
@@ -309,7 +368,7 @@ type EditedByUpdatePerson =
     | 'firstName' | 'lastName' | 'titleBefore' | 'titleAfter' | 'marriedSurname' | 'primaryName' | 'dismissedMarriedSuggestion' | 'gender' | 'nameVariants'
     | 'birthDate' | 'birthPlace' | 'birthAddress' | 'deathDate' | 'deathPlace'
     | 'deathCause' | 'deathAge' | 'deathAddress'
-    | 'notes' | 'refn' | 'question' | 'isDeceased' | 'isLocked' | 'photo' | 'story';
+    | 'notes' | 'refn' | 'question' | 'emails' | 'isDeceased' | 'isLocked' | 'photo' | 'photoSource' | 'story';
 
 /**
  * Fields updatePerson deliberately does NOT touch, and who owns them instead.
@@ -327,13 +386,31 @@ type OwnedElsewhere =
     | 'sourceIds'           // citePerson / uncitePerson
     | 'birthSourceIds'      // citePerson / uncitePerson with the birth
     | 'deathSourceIds'      // citePerson / uncitePerson with the death
-    | 'attachments'         // addAttachment / removeAttachment
     | 'photoOriginalName'   // set with the photo itself (import / upload)
+    | 'photoDate'           // GEDCOM import only (G8): the portrait's date from the file, dropped with a new photo
     | 'refnType'            // GEDCOM import only; updatePerson drops it with a changed refn
     | 'research'            // written by Strom Research only (GEDCOM import), never edited
     | 'birthStatus'         // the research's status of the birth (GEDCOM import), never edited
+    | 'birthAge'            // a Strom file's BIRT > AGE (GEDCOM import), kept for the way back, never edited
     | 'deathStatus'         // …and of the death
-    | 'gedcomDates';        // GEDCOM import only; a changed date simply has no entry
+    | 'nameStatus'          // …and of the name (GEDCOM import, 066 K6.3), never edited
+    | 'marriedNameStatus'   // …and of the name after marriage
+    | 'gedcomDates'         // GEDCOM import only; a changed date simply has no entry
+    | 'importId'            // GEDCOM import only (spec 066): the import the person came from
+    | 'importedValues'      // GEDCOM import only: an edit ends the mark by changing the value
+    | 'importedParents'     // GEDCOM import only: the parent links from the file
+    | 'originalIds'         // GEDCOM import only (K3.2): the person's ids in the loaded files
+    | 'gedcomExtra'         // GEDCOM import only (G8): another program's own tags, for "Back to {prog}"
+    | 'alsoChildOf'         // GEDCOM import only (066): a second family that also lists the person as a child
+    | 'marriedFirstName'    // GEDCOM import only (066): the married name's own given names; goes with the married surname
+    | 'citationQuay'        // GEDCOM import only (spec 077): a citation's own QUAY; follows its list (merge, removal)
+    | 'citationMain'        // setCitationMain (spec 095): the main citation of the birth / death; follows its list (merge, removal)
+    | 'researchOrigins'     // written by Strom Research only (GEDCOM import), never edited
+    | 'confirmed'           // confirmFact / unconfirmFact (spec 065); a changed value ends it by itself
+    | 'researchVerify'      // written by Strom Research only (GEDCOM import, spec 065), never edited
+    | 'addedAt'             // written when the person comes into the tree (spec 084 §8), never edited
+    | 'changedAt'           // stamped by the DataManager on every edit of the person (spec 136 D4), never edited
+    | 'marriageOrderManual'; // setMarriageOrder / clearMarriageOrder (spec 152), with the order of `partnerships`
 
 /**
  * Compile-time proof that the two lists together cover Person exactly. Add a
@@ -393,9 +470,13 @@ describe('updatePerson applies every field it owns', () => {
         notes: 'Kept bees.',
         refn: 'box 12/1880',
         question: 'Who were her parents?',
+        // The contact (data v26, spec 134 K0.10).
+        emails: ['hromoslav@example.org', 'h.ozubec@example.org'],
         isDeceased: true,
         isLocked: true,
         photo: 'data:image/png;base64,iVBORw0KGgo=',
+        // Saved with the portrait from the crop editor (spec 107); its original is the person's attachment (given below).
+        photoSource: { attachmentId: 'att-src', region: { x: 0.1, y: 0, w: 0.5, h: 1 }, angle: -2.5, mirror: true },
         story: {
             kind: 'vypraveni',
             title: 'Včelařka z Kolína',
@@ -408,8 +489,19 @@ describe('updatePerson applies every field it owns', () => {
 
     const { isLocked: _lock, ...editable } = edits;
 
-    it('writes back every one of them', () => {
+    /** A new person holding the image photoSource above names as its original. */
+    function createWithOriginal(): Person {
         const created = DataManager.createPerson({ firstName: 'Jan', lastName: 'Novak', gender: 'male' });
+        const att = DataManager.addAttachment(created.id, { name: 'studio.jpg', mimeType: 'image/png', dataUrl: 'data:image/png;base64,iVBORw0KGgo=', sizeBytes: 8 })!;
+        // The record under the id photoSource names (StromData.media is keyed by it).
+        const media = DataManager.getData().media!;
+        delete media[att.id];
+        media['att-src'] = { ...att, id: 'att-src' };
+        return created;
+    }
+
+    it('writes back every one of them', () => {
+        const created = createWithOriginal();
         DataManager.updatePerson(created.id, editable);
 
         const saved = DataManager.getPerson(created.id);
@@ -426,12 +518,36 @@ describe('updatePerson applies every field it owns', () => {
     });
 
     it('survives a load with all of them intact', () => {
-        const created = DataManager.createPerson({ firstName: 'Jan', lastName: 'Novak', gender: 'male' });
+        const created = createWithOriginal();
         DataManager.updatePerson(created.id, editable);
 
         // The two whitelists in one go: edited, then carried through a load.
         const reloaded = migrateData(structuredClone(DataManager.getData()));
         expect(reloaded.persons[created.id]).toEqual(DataManager.getPerson(created.id));
+    });
+
+    it('a new photo drops the date the old one came with from a file; other edits keep it', () => {
+        const created = DataManager.createPerson({ firstName: 'Jan', lastName: 'Novak', gender: 'male' });
+        const p = DataManager.getData().persons[created.id];
+        p.photo = 'data:image/png;base64,AAAA';
+        p.photoDate = '24 JUL 2007';
+        DataManager.updatePerson(created.id, { notes: 'Kept bees.', photo: 'data:image/png;base64,AAAA' });
+        expect(DataManager.getPerson(created.id)?.photoDate).toBe('24 JUL 2007');
+        DataManager.updatePerson(created.id, { photo: 'data:image/png;base64,BBBB' });
+        expect(DataManager.getPerson(created.id)?.photoDate).toBeUndefined();
+    });
+
+    it('the married name’s own given names stay through other edits, go with the married surname or an edited given name', () => {
+        const created = DataManager.createPerson({ firstName: 'Libuna', lastName: 'Šťovíková', gender: 'female', marriedSurname: 'Ozubcová' });
+        const p = DataManager.getData().persons[created.id];
+        p.marriedFirstName = 'Libuna Mlhoslava';
+        DataManager.updatePerson(created.id, { firstName: 'Libuna', marriedSurname: 'Ozubcová', notes: 'Kept bees.' });
+        expect(DataManager.getPerson(created.id)?.marriedFirstName).toBe('Libuna Mlhoslava');
+        DataManager.updatePerson(created.id, { firstName: 'Libunka' });
+        expect(DataManager.getPerson(created.id)?.marriedFirstName).toBeUndefined();
+        DataManager.getData().persons[created.id].marriedFirstName = 'Libuna Mlhoslava';
+        DataManager.updatePerson(created.id, { marriedSurname: '' });
+        expect(DataManager.getPerson(created.id)?.marriedFirstName).toBeUndefined();
     });
 });
 
@@ -447,6 +563,9 @@ describe('updatePerson applies every field it owns', () => {
  */
 const FOCUS_FIELDS: (keyof StromData)[] =
     ['defaultPersonId', 'defaultView', 'lastFocusPersonId', 'lastFocusDepthUp', 'lastFocusDepthDown'];
+
+const skipAll = (data: StromData): MergeState['decisions'] =>
+    new Map(Object.keys(data.persons).map(id => [id as PersonId, { type: 'skip' as const }]));
 
 describe('merge keeps every tree-level field', () => {
     beforeEach(() => {
@@ -478,7 +597,9 @@ describe('merge keeps every tree-level field', () => {
             existingData: fullTree(),
             incomingData: incoming,
             matches: [], unmatchedExisting: [], unmatchedIncoming: [],
-            decisions: new Map(), conflictResolutions: new Map(), phase: 'executing',
+            // Only the registries matter here: the incoming persons are skipped
+            // (left out by a decision, never silently lost — spec 134 K0.2).
+            decisions: skipAll(incoming), conflictResolutions: new Map(), phase: 'executing',
         };
         const result = await executeMerge(state);
         expect(result.success).toBe(true);
@@ -500,7 +621,9 @@ describe('merge keeps every tree-level field', () => {
             existingData: fullTree(),
             incomingData: incoming,
             matches: [], unmatchedExisting: [], unmatchedIncoming: [],
-            decisions: new Map(), conflictResolutions: new Map(), phase: 'executing',
+            // Only the registries matter here: the incoming persons are skipped
+            // (left out by a decision, never silently lost — spec 134 K0.2).
+            decisions: skipAll(incoming), conflictResolutions: new Map(), phase: 'executing',
         };
         const result = await executeMerge(state);
         expect(result.mergedData.placeRecords?.['L0012']).toEqual(fullTree().placeRecords['L0012']);

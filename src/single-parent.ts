@@ -10,7 +10,9 @@
  * one left behind with nothing to stand for goes. Pure: works on the data.
  */
 
-import { StromData, Person, PersonId, PartnershipId, Partnership, oppositeGender } from './types.js';
+import { personMediaCount } from './media.js';
+import { StromData, Person, PersonId, PartnershipId, Partnership } from './types.js';
+import { oppositeGender } from './model-values.js';
 
 /**
  * A stand-in and nothing more: no name, no data of its own, no parents —
@@ -24,7 +26,7 @@ export function isPurePlaceholder(data: StromData, id: PersonId): boolean {
     if (p.parentIds.length > 0) return false;
     const own: (keyof Person)[] = ['birthDate', 'birthPlace', 'deathDate', 'deathPlace', 'deathCause', 'notes', 'photo', 'refn', 'question'];
     if (own.some(k => { const v = p[k]; return typeof v === 'string' ? v.trim() !== '' : v !== undefined && v !== null && v !== false; })) return false;
-    if ((p.events?.length ?? 0) > 0 || (p.attachments?.length ?? 0) > 0) return false;
+    if ((p.events?.length ?? 0) > 0 || personMediaCount(data, id) > 0) return false;
     if ((p.sourceIds?.length ?? 0) + (p.birthSourceIds?.length ?? 0) + (p.deathSourceIds?.length ?? 0) > 0) return false;
     return true;
 }
@@ -116,6 +118,8 @@ export function fillPlaceholder(data: StromData, placeholderId: PersonId, parent
         } else if (all) {
             if (u.person1Id === placeholderId) u.person1Id = parentId;
             else u.person2Id = parentId;
+            // (No more one parent alone, see Partnership.noCouple.)
+            delete u.noCouple;
             if (!parent.partnerships.includes(uid)) parent.partnerships.push(uid);
             stand.partnerships = stand.partnerships.filter(x => x !== uid);
         } else {

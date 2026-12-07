@@ -11,7 +11,7 @@ OpenGenTree ma własną nazwę, logo i lekko zmienioną paletę, ale układ i dz
 | Pasek (komputer) | „Strom” + miedziana kropka | znak + „OpenGenTree” | `prepare-public.mjs` |
 | Pasek (telefon) | ikona drzewa Stroma | znak OpenGenTree | `prepare-public.mjs` |
 | „O programie” | logo i nazwa Stroma, „Stworzył” | znak, „OpenGenTree <wersja>”, „Fork aplikacji Strom, autor oryginału:” | `prepare-public.mjs`, `src/ogt/branding.ts` |
-| Wersja w „O programie” | wersja Stroma (3.21.2) | wersja OpenGenTree (`src/ogt/version.ts`, start 0.1.0); wersja Stroma w linii o forku | `branding.ts`, `prepare-public.mjs` |
+| Wersja w „O programie” | wersja Stroma (np. 3.36.0) | wersja OpenGenTree (`src/ogt/version.ts`, start 0.1.0); wersja Stroma w linii o forku | `branding.ts`, `prepare-public.mjs` |
 | Pierwszy link w „O programie” | stromapp.info | opengentree.smart-ant.pl (stromapp.info w linii o forku) | `prepare-public.mjs` |
 | „Co nowego” | lista zmian Stroma | `docs/ogt/CHANGELOG.md` | `branding.ts` |
 | Linia o wsparciu | „Strom jest bezpłatny…” | „OpenGenTree bazuje na bezpłatnej aplikacji open source Strom. Możesz wesprzeć jej autora.” (link „Postaw kawę” do autora Stroma zostaje) | `branding.ts` |
