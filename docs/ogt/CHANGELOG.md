@@ -21,6 +21,8 @@ Na bazie Strom 3.36.0 (wcześniej 3.21.2). Wszystkie dodatki OpenGenTree działa
 
 - Tytuł okna przeglądarki mówi „… – OpenGenTree” (nowy Strom ustawia go sam, z nazwą drzewa).
 - Poprawka szybkości wyszukiwania osób z 0.4.0 jest już w samym Stromie — używamy jego wersji.
+- **Rodowód Sołectwa Strzebiń zawsze na liście drzew** — także przy własnym drzewie; po dodaniu ze znaczkiem „wzorcowe”. Otwiera się wycentrowany na osobie startowej.
+- Przygotowanie Rodowodu: opcja `--anonimizuj-zyjacych` dla eksportu z pełnymi danymi osób żyjących (zamiana na „Osoba prywatna”).
 
 ## 0.4.2 — 2026-11-04
 

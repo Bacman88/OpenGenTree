@@ -28,6 +28,41 @@ function tree(persons: Person[], unions: Partnership[] = []): StromData {
 const OPTS = { causeCutoffYear: 1980, reviewFromYear: 1925, currentYear: 2026 };
 
 describe('preparing a reference tree', () => {
+    it('OGT-072: turns possibly living persons into private links and drops what only they used', () => {
+        const input = tree([
+            P('g', 'Franciszek', 'Maniura', { birthDate: '1900', deathDate: '1970', isDeceased: true, childIds: ['l' as PersonId], partnerships: [] }),
+            P('l', 'Jan', 'Maniura', { birthDate: '1988-04-20', birthPlace: 'Koszęcin', notes: 'mieszka w Strzebiniu',
+                parentIds: ['g' as PersonId], partnerships: ['u1' as PartnershipId], sourceIds: ['s1'], childIds: ['c' as PersonId] }),
+            P('w', 'Anna', 'Nowak', { gender: 'female', birthDate: '1990', partnerships: ['u1' as PartnershipId], childIds: ['c' as PersonId] }),
+            P('c', 'Ewa', 'Maniura', { gender: 'female', birthDate: '2015', parentIds: ['l' as PersonId, 'w' as PersonId] }),
+            P('d', 'Rajmund', 'König', { birthDate: '1964', isDeceased: true }),
+        ], [U('u1', 'l', 'w', ['c'], { startDate: '2012-06-01', startPlace: 'Koszęcin', note: 'ślub' } as Partial<Partnership>)]);
+        (input as StromData).sources = { s1: { id: 's1', title: 'Akt urodzenia 1988' } } as unknown as StromData['sources'];
+        const { data, report } = prepareReferenceData(input, { ...OPTS, anonymizeLiving: true });
+        expect(report.anonymized).toBe(3);
+        expect(report.problems).toEqual([]);
+        for (const id of ['l', 'w', 'c']) {
+            const p = data.persons[id as PersonId];
+            expect(p.firstName).toBe('Osoba');
+            expect(p.lastName).toBe('prywatna');
+            expect(Object.keys(p).sort()).toEqual(['childIds', 'firstName', 'gender', 'id', 'lastName', 'parentIds', 'partnerships'].filter(k => k in p).sort());
+        }
+        expect(data.persons['l' as PersonId].parentIds).toEqual(['g']);          // relations kept
+        expect(data.persons['d' as PersonId].firstName).toBe('Rajmund');         // marked deceased: stays
+        const u = data.partnerships['u1' as PartnershipId] as unknown as Record<string, unknown>;
+        expect(u.startDate).toBeUndefined();
+        expect(u.note).toBeUndefined();
+        expect(data.sources?.s1).toBeUndefined();                                // cited only by a living person
+        expect(JSON.stringify(data)).not.toContain('Koszęcin');
+        expect(input.persons['l' as PersonId].firstName).toBe('Jan');           // the input is not changed
+    });
+
+    it('without anonymizeLiving a possibly living person still blocks publishing', () => {
+        const { report } = prepareReferenceData(tree([P('l', 'Jan', 'Maniura', { birthDate: '1988' })]), OPTS);
+        expect(report.anonymized).toBe(0);
+        expect(report.problems.some(p => p.startsWith('Możliwie żyjąca'))).toBe(true);
+    });
+
     it('removes the cause of deaths from 1980 on and keeps older ones', () => {
         const input = tree([
             P('a', 'Jan', 'Krus', { birthDate: '1910', deathDate: '1985-03-01', deathCause: 'zawał', isDeceased: true }),

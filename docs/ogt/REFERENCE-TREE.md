@@ -18,6 +18,8 @@ Drzewo wzorcowe to opublikowane drzewo, które użytkownik dodaje do swoich drze
    node scripts/ogt/make-reference-tree.mjs ścieżka/do/pliku.ged --version 2026-11-03
    ```
 
+   Eksport z MyHeritage z **pełnymi danymi osób żyjących** (bez ich ukrycia) wymaga opcji `--anonimizuj-zyjacych` (OGT-072): każda osoba możliwie żyjąca staje się „Osoba prywatna” — zostaje tylko płeć i powiązania; jej związki tracą daty, miejsca i notatki, pliki tracą przypisanie do niej, a źródła cytowane wyłącznie przez takie osoby są usuwane. Bez tej opcji osoba możliwie żyjąca blokuje publikację. Osoby oznaczone w MyHeritage jako zmarłe (bez daty śmierci) zostają jawne.
+
    Opcje: `--out` (domyślnie `reference-out/`, poza gitem), `--id` (`rodowod-strzebin`), `--name`, `--cause-cutoff` (domyślnie 1980), `--review-from` (domyślnie 1925), `--focus` (osoba startowa: `auto` albo identyfikator osoby). Wersja musi rosnąć z każdą publikacją (data, a przy kilku w jednym dniu np. `2026-11-03b`).
 3. Skrypt czyta GEDCOM parserem Stroma (te same reguły co import w aplikacji) i:
    - usuwa przyczynę zgonu u osób zmarłych od 1980 r. (także w wydarzeniach zgonu i pogrzebu);
@@ -32,7 +34,9 @@ Drzewo wzorcowe to opublikowane drzewo, które użytkownik dodaje do swoich drze
 ## W aplikacji
 
 - Drzewo otwiera się na osobie startowej z manifestu (`focus`).
+- **Lista drzew** (przycisk z nazwą drzewa w lewym górnym rogu): stała pozycja „Rodowód Sołectwa Strzebiń · drzewo wzorcowe · otwórz” nad „Importuj…”, także gdy użytkownik ma własne drzewa; po dodaniu Rodowód jest na liście ze znaczkiem „wzorcowe” (OGT-073). Nie w trybie przeglądania ani na urządzeniu sieci domowej. Na telefonie (arkusz Drzewa) — jeszcze nie.
 - Menu nowego drzewa → **„Rodowód Sołectwa Strzebiń”**; także odnośnik na ekranie startowym obok „Wypróbuj drzewo przykładowe”.
+- Po otwarciu widok jest centrowany na osobie startowej (Strom 3.36 zostawiał przesunięcie z poprzedniego drzewa).
 - Plik jest pobierany w całości i sprawdzany (rozmiar, SHA-256, liczba osób z manifestu), dopiero potem zapisany jako drzewo — zablokowane blokadą drzewa Stroma i oznaczone jako wzorcowe (`localStorage`: `ogt-reference-trees`).
 - **Odblokowanie jest niemożliwe**: zamiast tego okno z wyborem „Zapisz kopię do edycji” albo „Usuń z listy”. Kopia to zwykłe, edytowalne drzewo („… (moja kopia)”).
 - **Smart Matches**: Strom porównuje osoby z każdym widocznym drzewem użytkownika, więc drzewo wzorcowe jest porównywane automatycznie, ze słownikiem wariantów (OGT-040). Przy osobie, która jest też we wzorcu, pojawia się znaczek ⇄ z nazwą drzewa wzorcowego i powodem dopasowania.
@@ -51,6 +55,17 @@ Drzewo wzorcowe to opublikowane drzewo, które użytkownik dodaje do swoich drze
 | Osoba startowa | Wawrzyniec Świerc (1740–1804, Boronów) — 417 potomków |
 
 W Chrome: dodanie drzewa, odmowa edycji i odblokowania, kopia edytowalna, dopasowanie osoby zapisanej jako „Manjura”, „Strzebin O/S” do Józefa Fryderyka Maniury we wzorcu, odrzucenie uszkodzonej aktualizacji, przyjęcie poprawnej.
+
+## Sprawdzone na danych z 2026-12-07
+
+| | |
+| --- | --- |
+| Osoby / związki / źródła | 9 062 / 2 962 / 3 516 (249 źródeł usuniętych — cytowane tylko przez osoby żyjące) |
+| Zanonimizowane osoby możliwie żyjące | 1 791 |
+| Usunięte przyczyny zgonu (zgon od 1980) | 30 |
+| Do przeglądu | 510 tekstów, 159 oznaczonych |
+| Rozmiar pliku | ok. 5,2 MB, pobranie i zapis z listy drzew ok. 1,5 s |
+| Osoba startowa | Wawrzyniec Świerc — 791 potomków |
 
 ## Ograniczenia
 
