@@ -59,6 +59,7 @@ type Texts = {
     menuDesc: string; loading: string; added: string; opened: string; failed: string; offline: string;
     lockedTitle: string; lockedBody: string; copy: string; remove: string; cancel: string;
     copySuffix: string; copied: string; removeConfirm: string; updated: string;
+    switcherAdd: string; switcherTag: string; switcherTagTitle: string;
 };
 const TEXTS: Record<'pl' | 'en', Texts> = {
     pl: {
@@ -72,8 +73,11 @@ const TEXTS: Record<'pl' | 'en', Texts> = {
         lockedBody: 'To drzewo wzorcowe jest tylko do odczytu i nie można go odblokować. Możesz zapisać jego edytowalną kopię albo usunąć je ze swojej listy.',
         copy: 'Zapisz kopię do edycji', remove: 'Usuń z listy', cancel: 'Anuluj',
         copySuffix: ' (moja kopia)', copied: 'Zapisano edytowalną kopię drzewa.',
-        removeConfirm: 'Usunąć drzewo wzorcowe z Twojej listy? Możesz je dodać ponownie z menu nowego drzewa.',
+        removeConfirm: 'Usunąć drzewo wzorcowe z Twojej listy? Możesz je dodać ponownie z listy drzew.',
         updated: 'Zaktualizowano drzewo wzorcowe',
+        switcherAdd: 'drzewo wzorcowe · otwórz',
+        switcherTag: 'wzorcowe',
+        switcherTagTitle: 'Drzewo wzorcowe tylko do odczytu; osoby z Twoich drzew są z nim porównywane',
     },
     en: {
         menuDesc: 'A read-only reference tree: compare your own tree with it, or save an editable copy',
@@ -86,8 +90,11 @@ const TEXTS: Record<'pl' | 'en', Texts> = {
         lockedBody: 'This reference tree is read-only and cannot be unlocked. You can save an editable copy or remove it from your list.',
         copy: 'Save a copy to edit', remove: 'Remove from list', cancel: 'Cancel',
         copySuffix: ' (my copy)', copied: 'An editable copy of the tree was saved.',
-        removeConfirm: 'Remove the reference tree from your list? You can add it again from the new-tree menu.',
+        removeConfirm: 'Remove the reference tree from your list? You can add it again from the tree list.',
         updated: 'Reference tree updated',
+        switcherAdd: 'reference tree · open',
+        switcherTag: 'reference',
+        switcherTagTitle: 'A read-only reference tree; people in your trees are compared with it',
     },
 };
 const t = (): Texts => (getCurrentLanguage() === 'pl' ? TEXTS.pl : TEXTS.en);
@@ -173,15 +180,19 @@ export function verifyTreeBytes(manifest: ReferenceManifest, bytes: ArrayBuffer,
 
 // ---------- the app's UI, reached at call time ----------
 
-type RendererLike = { setFocus?(id: string): void; resetFocusHistory?(): void };
+type RendererLike = { setFocus?(id: string): void | Promise<void>; resetFocusHistory?(): void; centerForViewMode?(): void };
 function renderer(): RendererLike {
     return ((window as unknown as { Strom?: { TreeRenderer?: RendererLike } }).Strom?.TreeRenderer) ?? {};
 }
 /** Open the tree on the manifest's start person, when it is in the data. */
 function focusStart(manifest: Pick<ReferenceManifest, 'focus'>, data: StromData): void {
     if (!manifest.focus || !(data.persons as Record<string, unknown>)[manifest.focus]) return;
-    renderer().setFocus?.(manifest.focus);
-    renderer().resetFocusHistory?.();
+    const r = renderer();
+    const done = r.setFocus?.(manifest.focus);
+    r.resetFocusHistory?.();
+    // Strom 3.36 keeps the pan from the tree before: the start person can be
+    // off screen in a wide tree. Center once the new focus is drawn (OGT-073).
+    void Promise.resolve(done).then(() => requestAnimationFrame(() => renderer().centerForViewMode?.()));
 }
 
 type UiLike = {
@@ -392,6 +403,55 @@ function installMenu(): void {
 }
 
 /**
+ * OGT-073: the reference trees always in the tree switcher. Not added yet: a
+ * row that opens (downloads) it, above Import…; added: its own row gets a
+ * quiet "reference" tag. Strom rebuilds the dropdown's HTML on every change,
+ * so the rows are put back each time it does. Only where the switcher offers
+ * Import… (not in view mode or on a device of the home network).
+ */
+function decorateSwitcher(dropdown: HTMLElement): void {
+    const importRow = dropdown.querySelector('#tree-switcher-import');
+    if (!importRow) return;
+    const divider = importRow.previousElementSibling?.classList.contains('tree-switcher-divider') ? importRow.previousElementSibling : importRow;
+    for (const def of REFERENCE_TREES) {
+        const existing = treeOfReference(def.id);
+        if (existing) {
+            const row = dropdown.querySelector<HTMLElement>(`[data-tree-id="${existing}"]`);
+            if (row && !row.querySelector('.ogt-reference-tag')) {
+                const tag = document.createElement('span');
+                tag.className = 'tree-sample-tag ogt-reference-tag';
+                tag.textContent = t().switcherTag;
+                tag.title = t().switcherTagTitle;
+                row.querySelector('.tree-item-name')?.after(tag);
+            }
+            continue;
+        }
+        if (dropdown.querySelector(`.ogt-reference-switch[data-ref="${def.id}"]`)) continue;
+        const row = document.createElement('div');
+        row.className = 'tree-switcher-item sel-opt ogt-reference-switch';
+        row.dataset.ref = def.id;
+        row.dataset.selForm = 'row';
+        row.setAttribute('role', 'menuitem');
+        row.tabIndex = 0;
+        row.title = t().menuDesc;
+        row.innerHTML = '<span class="tree-item-check"></span><span class="tree-item-name"></span><span class="tree-sample-tag ogt-reference-tag"></span>';
+        row.querySelector('.tree-item-name')!.textContent = def.name;
+        row.querySelector('.ogt-reference-tag')!.textContent = t().switcherAdd;
+        const open = () => { dropdown.classList.remove('active'); void openReferenceTree(def); };
+        row.addEventListener('click', open);
+        row.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } });
+        divider.before(row);
+    }
+}
+
+function installSwitcher(): void {
+    const dropdown = document.getElementById('tree-switcher-dropdown');
+    if (!dropdown) return;
+    decorateSwitcher(dropdown);
+    new MutationObserver(() => decorateSwitcher(dropdown)).observe(dropdown, { childList: true });
+}
+
+/**
  * Run once the app has read its trees: Strom marks the page `html.app-loading`
  * until the startup tree is read (main.ts). Before that the tree index is
  * empty, and pruning would forget every reference tree.
@@ -410,6 +470,7 @@ function whenAppReady(run: () => void): void {
 export function installReferenceTrees(): void {
     guardLock();
     installMenu();
+    installSwitcher(); // OGT-073
     whenAppReady(() => {
         pruneRecords();
         if (Object.keys(readRecords()).length) setTimeout(() => void checkReferenceUpdates(), UPDATE_DELAY_MS);

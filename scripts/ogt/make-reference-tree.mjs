@@ -4,7 +4,7 @@
  *   node scripts/ogt/make-reference-tree.mjs <file.ged> [--out reference-out]
  *        [--id rodowod-strzebin] [--name "Rodowód Sołectwa Strzebiń"]
  *        [--version 2026-11-03] [--cause-cutoff 1980] [--review-from 1925]
- *        [--focus auto|<person id>]
+ *        [--focus auto|<person id>] [--anonimizuj-zyjacych]
  *
  * Reads the GEDCOM with Strom's own parser (the same rules as the app's
  * import), removes causes of recent deaths, checks privacy, and writes into
@@ -31,7 +31,8 @@ function fail(message) {
 
 // ---------- arguments ----------
 const args = process.argv.slice(2);
-const input = args.find(a => !a.startsWith('--') && !args[args.indexOf(a) - 1]?.startsWith('--'));
+const FLAGS = new Set(['--anonimizuj-zyjacych']);
+const input = args.find(a => !a.startsWith('--') && !(args[args.indexOf(a) - 1]?.startsWith('--') && !FLAGS.has(args[args.indexOf(a) - 1])));
 const opt = (name, fallback) => {
     const i = args.indexOf(`--${name}`);
     return i >= 0 && args[i + 1] ? args[i + 1] : fallback;
@@ -44,6 +45,7 @@ const version = opt('version', new Date().toISOString().slice(0, 10));
 const causeCutoffYear = +opt('cause-cutoff', '1980');
 const reviewFromYear = +opt('review-from', '1925');
 const focusArg = opt('focus', 'auto');
+const anonymizeLiving = args.includes('--anonimizuj-zyjacych'); // OGT-072
 if (!/^[a-z0-9-]+$/.test(id)) fail(`--id must be lower-case letters, digits and dashes: ${id}`);
 
 // ---------- Strom's parser and our checks, bundled like scripts/bundle.js does ----------
@@ -69,7 +71,7 @@ const converted = lib.convertToStrom(lib.parseGedcom(text));
 const source = converted.data ?? converted;
 if (!source?.persons || !Object.keys(source.persons).length) fail('no persons read from the GEDCOM');
 
-const { data, report } = lib.prepareReferenceData(source, { causeCutoffYear, reviewFromYear });
+const { data, report } = lib.prepareReferenceData(source, { causeCutoffYear, reviewFromYear, anonymizeLiving });
 data.version = lib.STROM_DATA_VERSION;
 
 // ---------- write ----------
@@ -79,6 +81,7 @@ writeFileSync(reviewPath, lib.reviewMarkdown(report, name));
 
 console.log(`Osoby: ${report.persons}, związki: ${report.partnerships}, źródła: ${report.sources}`);
 console.log(`Osoby prywatne (łączniki): ${report.privateLinks}; z notatkami: ${report.personsWithNotes}; ur. od 1950: ${report.bornFrom1950}`);
+if (anonymizeLiving) console.log(`Zanonimizowane osoby możliwie żyjące → „Osoba prywatna”: ${report.anonymized}`);
 console.log(`Usunięte przyczyny zgonu (zgon od ${causeCutoffYear}): ${report.removedCauses.length}`);
 console.log(`Do przeglądu: ${report.review.filter(r => r.flags.length).length} oznaczonych, ${report.review.length} razem → ${reviewPath}`);
 

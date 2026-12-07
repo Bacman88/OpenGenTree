@@ -14,7 +14,7 @@
  * together. They must carry nothing but their name, sex and relations.
  */
 
-import { Person, Partnership, StromData } from '../types.js';
+import { MediaPlace, Person, PersonId, Partnership, PartnershipId, StromData } from '../types.js';
 import { isLivingPerson, inferBirthUpperBounds } from '../privacy.js';
 
 export interface PrepareOptions {
@@ -24,6 +24,12 @@ export interface PrepareOptions {
     reviewFromYear: number;
     /** The year living status is judged against (default: now). */
     currentYear?: number;
+    /**
+     * Turn every possibly living person into a private link ("Osoba prywatna":
+     * sex and relations only), as MyHeritage does in an export with living
+     * people hidden (OGT-072). Off: a possibly living person blocks publishing.
+     */
+    anonymizeLiving?: boolean;
 }
 
 export const DEFAULT_PREPARE_OPTIONS: PrepareOptions = { causeCutoffYear: 1980, reviewFromYear: 1925 };
@@ -45,6 +51,8 @@ export interface PrepareReport {
     removedCauses: { name: string; deathYear: number }[];
     /** Undated persons taken as deceased from their parents' birth years (listed for review). */
     deceasedByParents: string[];
+    /** Persons turned into private links by anonymizeLiving (OGT-072). */
+    anonymized: number;
     /** Blocking problems: the file must not be published while any remain. */
     problems: string[];
     /** Everything a person reads before publishing; flagged items first. */
@@ -90,13 +98,74 @@ function nameOf(p: Person | undefined): string {
 }
 
 /**
+ * Possibly living persons by Strom's own rule, except those whose parents were
+ * born so long ago that they cannot be alive (listed in `deceasedByParents`).
+ */
+function possiblyLiving(data: StromData, persons: Person[], skip: Set<PersonId>, currentYear: number, deceasedByParents: string[]): Person[] {
+    const bounds = inferBirthUpperBounds(data);
+    const out: Person[] = [];
+    for (const p of persons) {
+        if (skip.has(p.id) || p.isPlaceholder || isNameless(p)) continue;
+        if (!isLivingPerson(p, currentYear, bounds)) continue;
+        const parentYears = (p.parentIds ?? []).map(id => yearOf(data.persons[id]?.birthDate)).filter((y): y is number => y !== null);
+        const latestBirth = parentYears.length ? Math.max(...parentYears) + MAX_PARENT_AGE : null;
+        if (latestBirth !== null && latestBirth + MAX_AGE < currentYear) {
+            deceasedByParents.push(`${nameOf(p)} (${p.id}): rodzice ur. ${parentYears.join(', ')}`);
+            continue;
+        }
+        out.push(p);
+    }
+    return out;
+}
+
+/**
+ * OGT-072: replace a person with a private link — name "Osoba prywatna", sex
+ * and relations kept, everything else dropped; their unions keep only the
+ * people and children; files lose the places that point at them.
+ */
+function anonymizePersons(data: StromData, ids: Set<PersonId>): void {
+    for (const id of ids) {
+        const p = data.persons[id];
+        const kept: Record<string, unknown> = { id: p.id, firstName: 'Osoba', lastName: 'prywatna', gender: p.gender };
+        for (const key of ['partnerships', 'parentIds', 'childIds'] as const) {
+            if ((p as unknown as Record<string, unknown>)[key] !== undefined) kept[key] = (p as unknown as Record<string, unknown>)[key];
+        }
+        data.persons[id] = kept as unknown as Person;
+    }
+    for (const [uid, u] of Object.entries(data.partnerships) as [PartnershipId, Partnership][]) {
+        if (!ids.has(u.person1Id) && !ids.has(u.person2Id)) continue;
+        const kept: Record<string, unknown> = {};
+        for (const key of PRIVATE_UNION_ALLOWED) {
+            const v = (u as unknown as Record<string, unknown>)[key];
+            if (v !== undefined) kept[key] = v;
+        }
+        data.partnerships[uid] = kept as unknown as Partnership;
+    }
+    // Files: drop the places on these people and their unions; a file left with no place goes.
+    const unionIds = new Set(Object.values(data.partnerships).filter(u => ids.has(u.person1Id) || ids.has(u.person2Id)).map(u => u.id as string));
+    const hidden = (pl: MediaPlace): boolean =>
+        ('personId' in pl && ids.has(pl.personId)) || ('partnershipId' in pl && unionIds.has(pl.partnershipId as string));
+    for (const [mid, m] of Object.entries(data.media ?? {})) {
+        if (!m.places.some(hidden)) continue;
+        const rest = m.places.filter(pl => !hidden(pl));
+        if (rest.length) m.places = rest;
+        else delete data.media![mid];
+    }
+    // Sources nothing cites any more (cited only by these people) go too.
+    const rest = JSON.stringify([data.persons, data.partnerships, data.media ?? {}]);
+    for (const sid of Object.keys(data.sources ?? {})) {
+        if (!rest.includes(`"${sid}"`)) delete data.sources![sid];
+    }
+}
+
+/**
  * Prepare a copy of the data for publishing and report on it. The input is
  * not changed.
  */
 export function prepareReferenceData(input: StromData, options: PrepareOptions = DEFAULT_PREPARE_OPTIONS): { data: StromData; report: PrepareReport } {
     const data: StromData = JSON.parse(JSON.stringify(input));
-    const persons = Object.values(data.persons) as Person[];
-    const unions = Object.values(data.partnerships) as Partnership[];
+    let persons = Object.values(data.persons) as Person[];
+    let unions = Object.values(data.partnerships) as Partnership[];
     const currentYear = options.currentYear ?? new Date().getFullYear();
     const problems: string[] = [];
     const removedCauses: PrepareReport['removedCauses'] = [];
@@ -114,8 +183,21 @@ export function prepareReferenceData(input: StromData, options: PrepareOptions =
         if (removed) removedCauses.push({ name: nameOf(p), deathYear });
     }
 
+    // 1b. OGT-072: possibly living persons become private links (when asked).
+    const deceasedByParents: string[] = [];
+    let anonymized = 0;
+    if (options.anonymizeLiving) {
+        const already = new Set(persons.filter(isPrivateLink).map(p => p.id));
+        const ids = new Set(possiblyLiving(data, persons, already, currentYear, deceasedByParents).map(p => p.id));
+        anonymizePersons(data, ids);
+        anonymized = ids.size;
+        persons = Object.values(data.persons) as Person[];
+        unions = Object.values(data.partnerships) as Partnership[];
+    }
+
     // 2. Private links: kept, but nothing beyond name, sex and relations.
     const privateIds = new Set(persons.filter(isPrivateLink).map(p => p.id));
+    const living = options.anonymizeLiving ? [] : possiblyLiving(data, persons, privateIds, currentYear, deceasedByParents);
     for (const p of persons) {
         if (!privateIds.has(p.id)) continue;
         for (const [key, value] of Object.entries(p)) {
@@ -134,19 +216,7 @@ export function prepareReferenceData(input: StromData, options: PrepareOptions =
     //    marriages; a child of the 1860s with no name and no date has neither,
     //    so the parents decide too: no one is born more than 60 years after a
     //    parent's own birth. Such persons are listed for review, not blocked.
-    const bounds = inferBirthUpperBounds(data);
-    const deceasedByParents: string[] = [];
-    for (const p of persons) {
-        if (privateIds.has(p.id) || p.isPlaceholder || isNameless(p)) continue;
-        if (!isLivingPerson(p, currentYear, bounds)) continue;
-        const parentYears = (p.parentIds ?? []).map(id => yearOf(data.persons[id]?.birthDate)).filter((y): y is number => y !== null);
-        const latestBirth = parentYears.length ? Math.max(...parentYears) + MAX_PARENT_AGE : null;
-        if (latestBirth !== null && latestBirth + MAX_AGE < currentYear) {
-            deceasedByParents.push(`${nameOf(p)} (${p.id}): rodzice ur. ${parentYears.join(', ')}`);
-            continue;
-        }
-        problems.push(`Możliwie żyjąca: ${nameOf(p)} (${p.id}), ur. ${p.birthDate ?? '—'}`);
-    }
+    for (const p of living) problems.push(`Możliwie żyjąca: ${nameOf(p)} (${p.id}), ur. ${p.birthDate ?? '—'}`);
 
     // 4. Review report: notes, event notes, union notes, sources.
     const relativesOfPrivate = new Set<string>();
@@ -200,6 +270,7 @@ export function prepareReferenceData(input: StromData, options: PrepareOptions =
         privateLinks: privateIds.size,
         removedCauses,
         deceasedByParents,
+        anonymized,
         problems,
         review,
     };
