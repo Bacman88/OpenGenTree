@@ -7,10 +7,11 @@
 
 import { strings } from '../strings.js';
 import type { SatelliteKind, WindowRole } from './window-role.js';
+import { BRAND_NAME } from '../ogt/branding.js'; // OGT-070: the app's name in window titles
 
 /** The app's name in titles. */
 export function appTitleName(beta: boolean): string {
-    return beta ? 'Strom Beta' : 'Strom';
+    return beta ? `${BRAND_NAME} Beta` : BRAND_NAME; // OGT-070 (upstream: 'Strom')
 }
 
 /** A satellite's view as its title names it. */
